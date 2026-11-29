@@ -24,13 +24,14 @@
     "rotation",
     "workarounds"
   ],
-  "homepage": "https://github.com/jeryjs/pi-keyrouter#readme",
+  "homepage": "https://github.com/jeryjs/pi-monorepo/tree/main/packages/pi-keyrouter#readme",
   "bugs": {
-    "url": "https://github.com/jeryjs/pi-keyrouter/issues"
+    "url": "https://github.com/jeryjs/pi-monorepo/issues"
   },
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/jeryjs/pi-keyrouter.git"
+    "url": "git+https://github.com/jeryjs/pi-monorepo.git",
+    "directory": "packages/pi-keyrouter"
   },
   "license": "MIT",
   "author": "jeryjs (https://github.com/jeryjs)",
