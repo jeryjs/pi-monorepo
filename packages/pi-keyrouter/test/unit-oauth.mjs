@@ -404,6 +404,22 @@ try {
 		(keysSweepCfg.warnings ?? []).some((w) => /"sweepRefresh" applies only to "accounts" pools/.test(w)),
 	);
 
+	// leases: cross-process coordination is on by default and can be turned off
+	// per provider, for either pool kind.
+	writeFileSync(
+		cfgFile,
+		JSON.stringify({
+			providers: [
+				{ name: "leased", keys: [{ name: "a", value: "sk-1" }] },
+				{ name: "unleased", accounts: [{ name: "a", credential: VALID }], leases: false },
+			],
+		}),
+		"utf8",
+	);
+	const leasesCfg = loadConfig();
+	check("leases are on by default", leasesCfg.providers[0]?.leases === true);
+	check("leases: false turns them off for one provider", leasesCfg.providers[1]?.leases === false);
+
 	// An OAuth pool with no usable accounts is KEPT, so `/keyrouter add` can
 	// put the first account into it. It installs nothing until it has one.
 	writeFileSync(cfgFile, JSON.stringify({ providers: [{ name: "cline", accounts: [] }] }), "utf8");

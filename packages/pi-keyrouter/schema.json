@@ -196,6 +196,11 @@
           "type": "boolean",
           "default": false,
           "description": "Refresh this pool's idle OAuth accounts at session start so their tokens do not remain expired until a request needs one. Opt in per pool. Only applies to accounts pools."
+        },
+        "leases": {
+          "type": "boolean",
+          "default": true,
+          "description": "Coordinate this pool with other pi processes through lease files. On by default. Set false to make this provider ignore leases entirely: it neither claims an entry nor skips one claimed by another process, and an OAuth sweep does not take the provider-wide sweep claim. Applies to both pool kinds."
         }
       },
       "oneOf": [

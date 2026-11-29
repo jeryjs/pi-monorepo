@@ -1131,6 +1131,7 @@ function normalize(input: Partial<KeyRouterConfig>): KeyRouterConfig {
 				rotationTriggers,
 				strategy: normalizeStrategy(raw.strategy, "keys" satisfies PoolKind, raw.name, warnings),
 				sweepRefresh: false,
+				leases: raw.leases !== false,
 				active: typeof raw.active === "string" ? raw.active : undefined,
 			});
 			continue;
@@ -1182,6 +1183,7 @@ function normalize(input: Partial<KeyRouterConfig>): KeyRouterConfig {
 			// says so: see TODO.md for what still has to be fixed before it can be
 			// recommended.
 			sweepRefresh: raw.sweepRefresh === true,
+			leases: raw.leases !== false,
 			identityPath: identityPath.ok ? identityPath.path : undefined,
 			active: typeof raw.active === "string" ? raw.active : undefined,
 		});

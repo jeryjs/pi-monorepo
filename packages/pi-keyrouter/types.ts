@@ -125,6 +125,15 @@ export interface ProviderConfig {
 	 * tokens to refresh.
 	 */
 	sweepRefresh?: boolean;
+	/**
+	 * Coordinate this pool with other pi processes through lease files. On by
+	 * default. Set false to make this provider ignore leases entirely: it neither
+	 * claims an entry nor skips an entry another process has claimed, and its
+	 * idle-account sweep no longer takes the provider-wide sweep claim. Disable
+	 * it when several processes must deliberately share one credential, or when
+	 * the lease directory cannot be written. Applies to both pool kinds.
+	 */
+	leases?: boolean;
 }
 
 /**

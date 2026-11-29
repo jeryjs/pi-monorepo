@@ -232,6 +232,18 @@ const CONFIGS = {
 	"abc-resume": {
 		providers: [{ name: "krtest", active: "B", keys: [{ name: "A", value: "sk-a" }, { name: "B", value: "sk-b" }] }],
 	},
+	// The same pool with leases turned off for this provider: a claim held by
+	// another process must be ignored, so the run starts on the first entry.
+	"abc-no-leases": {
+		...POOL(["A", "sk-a"], ["B", "sk-b"], ["C", "sk-c"]),
+		providers: [
+			{
+				name: "krtest",
+				leases: false,
+				keys: [{ name: "A", value: "sk-a" }, { name: "B", value: "sk-b" }, { name: "C", value: "sk-c" }],
+			},
+		],
+	},
 	// `active` naming an entry that no longer exists: must fall back to the first
 	// entry rather than pick something arbitrary or fail.
 	"abc-stale-active": {
@@ -576,6 +588,24 @@ const cases = [
 			["exactly one request", keys.length === 1],
 			["it used sk-b (the leased entry was skipped)", keys[0] === "sk-b", keys.join(",")],
 			["trace: bootstrap krtest -> B", traceHas(trace, "bootstrap krtest -> B")],
+		],
+	},
+	{
+		name: "leased-entry-is-ignored-when-leases-are-off",
+		config: "abc-no-leases",
+		// The same live claim as the case above, but this provider opted out of
+		// leases: it must not skip the claimed entry.
+		before: () => {
+			const leaseDir = join(AGENT_DIR, "extensions", ".pi-keyrouter-leases");
+			mkdirSync(leaseDir, { recursive: true });
+			writeFileSync(join(leaseDir, "krtest.A.lease"), `${process.ppid}\n`, "utf8");
+		},
+		plan: { default: "ok", text: "PONG" },
+		expect: ({ keys, trace, pi }) => [
+			["pi printed PONG", pi.code === 0 && /PONG/.test(pi.stdout)],
+			["exactly one request", keys.length === 1],
+			["it used sk-a (the leased entry was not skipped)", keys[0] === "sk-a", keys.join(",")],
+			["trace: bootstrap krtest -> A", traceHas(trace, "bootstrap krtest -> A")],
 		],
 	},
 	{

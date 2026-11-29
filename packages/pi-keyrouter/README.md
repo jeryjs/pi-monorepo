@@ -254,13 +254,23 @@ tokenharbor (keys, active: primary, installed: yes, source: runtime)
 A manual `/keyrouter account` pin overrides the lease: you asked for that credential explicitly,
 so the pool installs it even when another process holds the claim.
 
-**OAuth pools do not use leases.** pi's credential store holds exactly one credential per provider
+**OAuth pools do not use entry leases.** pi's credential store holds exactly one credential per provider
 id — `~/.pi/agent/auth.json` is `{ [providerId]: credential }` — and every process reads the same
 file, so two processes cannot hold two different accounts for one provider: there is no slot to
 lease. Spreading OAuth accounts across concurrent processes needs a distinct provider id per
 account, which is the architecture keyrouter deliberately does not use (it never registers
 providers). Run those processes against different provider ids, or give them separate agent homes,
 when they need different accounts.
+
+An OAuth pool does take the provider-wide **sweep claim** while it refreshes idle accounts, so two
+sessions never exchange the same rotating refresh token.
+
+**Disabling leases per provider.** Add `"leases": false` to a provider entry. That provider then
+neither reads nor writes lease files: it does not claim an entry, it does not skip an entry another
+process has claimed, and its OAuth sweep skips the sweep claim. Use it when several processes must
+deliberately share the same credential (the lease would otherwise spread them off it), or when the
+lease directory is not writable. The trade-off is exactly what the lease prevents: concurrent
+processes can pile onto one credential and hit the same rate limit together.
 
 ---
 
@@ -338,6 +348,11 @@ holds them and swaps them in.
   one of them is needed. It is **opt-in per pool**: one provider that needs it says so, and every other
   pool keeps its tokens untouched. The exchange is not race-free yet (see `TODO.md`), so it is off by
   default; enable it only for a pool that has actually gone stale.
+- `leases` (default `true`) coordinates this pool with other pi processes through the lease files
+  described under [Leases](#leases--one-credential-per-concurrent-worker). Set it to `false` to make
+  this provider ignore leases entirely: it neither claims an entry nor skips an entry another process
+  has claimed, and an OAuth sweep does not take the provider-wide sweep claim. Applies to both pool
+  kinds.
 
 **How it works.** keyrouter installs an account with pi's own credential store
 (`runtime.credentials.modify`), so pi's file lock, cache and revision counter all stay coherent.

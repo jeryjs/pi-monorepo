@@ -20,6 +20,18 @@ and the project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [1.10.0] — 2026-11-29
+
+### Added
+
+- **Per-provider lease opt-out.** A provider entry can now set `"leases": false` to make keyrouter
+  ignore the credential leases for that pool: it neither claims an entry nor skips an entry another
+  pi process has claimed, and its OAuth sweep no longer takes the provider-wide sweep claim. Leases
+  stay on by default, preserving the cross-process coordination described in the README. Disable
+  them when several processes must deliberately share one credential, or when the lease directory is
+  not writable; the trade-off is that concurrent processes can pile onto the same credential and hit
+  the same rate limit together.
+
 ## [1.9.0] — 2026-11-07
 
 ### Added
@@ -645,7 +657,8 @@ The last release of the original line, and the version this fork started from.
   `rate-limited` or `unauthorized` with a cooldown, plus clearing the override
   and surfacing the real error once all keys are exhausted.
 
-[Unreleased]: https://github.com/jeryjs/pi-keyrouter/compare/v1.9.0...HEAD
+[Unreleased]: https://github.com/jeryjs/pi-keyrouter/compare/v1.10.0...HEAD
+[1.10.0]: https://github.com/jeryjs/pi-keyrouter/compare/v1.9.0...v1.10.0
 [1.9.0]: https://github.com/jeryjs/pi-keyrouter/compare/v1.8.0...v1.9.0
 [1.8.0]: https://github.com/jeryjs/pi-keyrouter/compare/v1.7.0...v1.8.0
 [1.7.0]: https://github.com/jeryjs/pi-keyrouter/compare/v1.6.1...v1.7.0

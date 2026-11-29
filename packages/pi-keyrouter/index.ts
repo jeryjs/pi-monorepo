@@ -240,6 +240,12 @@ interface ProviderRuntime {
 	 * (see TODO.md). Only OAuth pools can have it.
 	 */
 	sweepRefresh: boolean;
+	/**
+	 * Whether this pool takes part in cross-process leases. On by default; a
+	 * config with `leases: false` turns off both entry claims and the sweep
+	 * claim for this provider.
+	 */
+	leases: boolean;
 	strategy: RotationStrategy;
 	/** Entries for both kinds: the shared rotation machinery operates on these. */
 	keys: KeyState[];
@@ -372,6 +378,7 @@ export default function keyRouterExtension(pi: ExtensionAPI): void {
 				})),
 			),
 			sweepRefresh: providerCfg.kind === "oauth" && providerCfg.sweepRefresh === true,
+			leases: providerCfg.leases !== false,
 			strategy: providerCfg.strategy ?? "failover",
 			keys:
 				providerCfg.kind === "oauth"
@@ -564,7 +571,7 @@ export default function keyRouterExtension(pi: ExtensionAPI): void {
 	 */
 	function leasedIndices(rt: ProviderRuntime): ReadonlySet<number> {
 		const leased = new Set<number>(rt.busy);
-		if (rt.kind === "keys") {
+		if (rt.kind === "keys" && rt.leases) {
 			for (const index of leasedByOthers(rt.providerId, rt.keys.map((key) => key.name))) {
 				leased.add(index);
 			}
@@ -581,7 +588,7 @@ export default function keyRouterExtension(pi: ExtensionAPI): void {
 	 * pick prefers a different entry.
 	 */
 	function takeLease(rt: ProviderRuntime, index: number): void {
-		if (rt.kind !== "keys" || index < 0) return;
+		if (!rt.leases || rt.kind !== "keys" || index < 0) return;
 		const name = rt.keys[index]?.name;
 		if (!name) return;
 		if (rt.claimedName !== undefined && rt.claimedName !== name) {
@@ -607,7 +614,7 @@ export default function keyRouterExtension(pi: ExtensionAPI): void {
 	 * its claim must not stay on the entry it failed to install.
 	 */
 	function restoreLease(rt: ProviderRuntime, entryName: string | undefined): void {
-		if (rt.kind !== "keys") return;
+		if (!rt.leases || rt.kind !== "keys") return;
 		releaseCurrentLease(rt);
 		if (entryName !== undefined && claimLease(rt.providerId, entryName)) {
 			rt.claimedName = entryName;
@@ -1282,7 +1289,7 @@ export default function keyRouterExtension(pi: ExtensionAPI): void {
 			// another live session refreshing the same provider would consume the
 			// same rotating refresh token and race this process's whole-config
 			// write-back. A skipped provider is trace-only.
-			if (!claimSweepLease(rt.providerId)) {
+			if (rt.leases && !claimSweepLease(rt.providerId)) {
 				trace(`sweep skip ${rt.providerId} (another session is sweeping it)`);
 				continue;
 			}
@@ -1296,7 +1303,7 @@ export default function keyRouterExtension(pi: ExtensionAPI): void {
 					// Renew the provider claim as the sweep progresses. Re-claiming
 					// our own claim refreshes its timestamp; if it was taken over,
 					// stop before exchanging another refresh token.
-					if (!claimSweepLease(rt.providerId)) {
+					if (rt.leases && !claimSweepLease(rt.providerId)) {
 						trace(`sweep stop ${rt.providerId} (sweep claim lost)`);
 						break;
 					}
@@ -1341,7 +1348,7 @@ export default function keyRouterExtension(pi: ExtensionAPI): void {
 				}
 			} finally {
 				sweepingProviders.delete(rt.providerId);
-				releaseSweepLease(rt.providerId);
+				if (rt.leases) releaseSweepLease(rt.providerId);
 			}
 		}
 	}
@@ -1921,7 +1928,7 @@ export default function keyRouterExtension(pi: ExtensionAPI): void {
 						// claim: "this-session" is this process, a pid is another pi
 						// process, "in-flight" is one of our requests still running.
 						const inFlight = rt.busy.filter((index) => index === ki).length;
-						const owner = rt.kind === "keys" ? leaseOwner(rt.providerId, k.name) : undefined;
+						const owner = rt.kind === "keys" && rt.leases ? leaseOwner(rt.providerId, k.name) : undefined;
 						const lease =
 							inFlight > 0
 								? ` lease=in-flight(${inFlight})`
