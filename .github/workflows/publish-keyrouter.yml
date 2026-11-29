@@ -26,7 +26,7 @@ jobs:
         with:
           node-version: "24"
           package-manager-cache: false
-      - run: npm ci
+      - run: npm ci --workspaces=false
       - run: npx tsc --noEmit -p tsconfig.json
       - name: Tag matches package.json
         if: startsWith(github.ref, 'refs/tags/')
@@ -58,5 +58,5 @@ jobs:
           node-version: "24"
           registry-url: https://registry.npmjs.org
           package-manager-cache: false
-      - run: npm ci
+      - run: npm ci --workspaces=false
       - run: npm publish --provenance --access public
