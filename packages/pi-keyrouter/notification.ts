@@ -22,8 +22,6 @@
 import type { ExtensionUIContext } from "@earendil-works/pi-coding-agent";
 import type { NotificationLevel, RotationEvent, RotationReason } from "./types.ts";
 
-const ROTATION_WIDGET_KEY = "keyrouter-rotation";
-
 /**
  * Whether a rotation deserves a visible line at this notification level.
  * `undefined` means the setting was absent — the historical "all".
@@ -144,19 +142,5 @@ export function notifyOAuthUnsupported(ui: ExtensionUIContext, detail: string): 
 		);
 	} catch {
 		// silent
-	}
-}
-
-/**
- * Clear the rotation widget if it exists. Kept as a no-op for backward
- * compatibility with callers that previously expected a Box widget
- * here. New code should not rely on a widget — use ui.notify instead.
- */
-export function clearRotationWidget(_ui: ExtensionUIContext): void {
-	try {
-		_ui.setWidget(ROTATION_WIDGET_KEY, undefined);
-	} catch {
-		// ignore — session may have ended, or setWidget may not exist on
-		// this ExtensionUIContext variant
 	}
 }

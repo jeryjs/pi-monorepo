@@ -92,6 +92,26 @@ import {
 	pickStrategyNext,
 	recordUse,
 } from "./rotation.ts";
+import {
+	DEFAULT_TTL_MS,
+	EXHAUSTION_CAP_MS,
+	exhaustionDeadline,
+	formatAmount,
+	formatQuotaFooter,
+	formatQuotaTable,
+	formatRemaining,
+	isSnapshotFresh,
+	mergeSnapshots,
+	primaryBucket,
+	quotaHasSource,
+	readSnapshotFromHeaders,
+	type QuotaRow,
+} from "./quota.ts";
+// `quota-probe.ts` is the only module in the quota feature that can reach the
+// network, so it is imported DYNAMICALLY and only from `probeEngine`. This
+// type-only import is erased at compile time, so it creates no runtime edge to
+// that module: a pool with no quota never loads it.
+import type { QuotaProbes } from "./quota-probe.ts";
 import type {
 	AccountEntry,
 	KeyRouterConfig,
@@ -100,6 +120,7 @@ import type {
 	OAuthCredential,
 	PoolKind,
 	ProviderConfig as ProviderPoolConfig,
+	QuotaConfig,
 	RotationEvent,
 	RotationReason,
 	RotationTriggerReason,
@@ -247,6 +268,21 @@ interface ProviderRuntime {
 	 */
 	leases: boolean;
 	strategy: RotationStrategy;
+	/**
+	 * How this pool's quota numbers are read, straight from the config's `quota`
+	 * block. Absent for a pool that declares none, and that absence is the gate
+	 * every quota branch in this file starts with — a pool without quota keeps
+	 * exactly the code path it had before the feature existed.
+	 */
+	quota?: QuotaConfig;
+	/** Whether the reading is shown as a status line while this pool is active. */
+	quotaFooter: boolean;
+	/**
+	 * Why the last endpoint probe produced nothing. Kept per POOL rather than per
+	 * entry because an unreachable usage endpoint is a property of the provider,
+	 * not of the credential that asked.
+	 */
+	quotaError?: string;
 	/** Entries for both kinds: the shared rotation machinery operates on these. */
 	keys: KeyState[];
 	/**
@@ -306,6 +342,9 @@ interface ProviderRuntime {
 /** Hidden custom-message type used to request the extra retry turn. */
 const CONTINUATION_CUSTOM_TYPE = "pi-keyrouter.retry";
 
+/** Footer status key for the quota reading (`ctx.ui.setStatus`). */
+const QUOTA_STATUS_KEY = "keyrouter-quota";
+
 export default function keyRouterExtension(pi: ExtensionAPI): void {
 	let config: KeyRouterConfig | undefined;
 	const runtimes = new Map<string, ProviderRuntime>();
@@ -319,6 +358,14 @@ export default function keyRouterExtension(pi: ExtensionAPI): void {
 	 * whose refresh the sweep is mid-way through — see `sweepIdleAccounts`.
 	 */
 	const sweepingProviders = new Set<string>();
+	/**
+	 * The quota probe engine, created on first use and never before.
+	 *
+	 * `undefined` until a pool with an "endpoint" quota source actually needs to
+	 * fetch, which is what keeps the feature free for everyone else: no config,
+	 * or header-only readings, means this module is never even evaluated.
+	 */
+	let probes: QuotaProbes | undefined;
 	let uiCtx: ExtensionUIContext | undefined;
 	/** Providers whose config error we have already reported once. */
 	const skipReported = new Set<string>();
@@ -380,6 +427,9 @@ export default function keyRouterExtension(pi: ExtensionAPI): void {
 			sweepRefresh: providerCfg.kind === "oauth" && providerCfg.sweepRefresh === true,
 			leases: providerCfg.leases !== false,
 			strategy: providerCfg.strategy ?? "failover",
+			// Absent unless the pool declares a `quota` block — see `ProviderRuntime`.
+			quota: providerCfg.quota,
+			quotaFooter: providerCfg.quota?.footer === true,
 			keys:
 				providerCfg.kind === "oauth"
 					? initAccountStates(providerCfg.accounts ?? [])
@@ -1498,6 +1548,12 @@ export default function keyRouterExtension(pi: ExtensionAPI): void {
 		installedAccounts.clear();
 		// The claims go with the entries they were taken for.
 		releaseLeases();
+		// So does the probe history: `probes` is keyed by provider+entry and was
+		// built from the config being replaced, so after a reload it can name entries
+		// the new config no longer has — and `shouldProbe` would read an ATTEMPT time
+		// the new config never made. Cached results only: in-flight requests
+		// self-clean and still store what they return.
+		probes?.clear();
 		config = loadConfig(ctx.cwd);
 		runtimes.clear();
 		skipReported.clear();
@@ -1523,10 +1579,245 @@ export default function keyRouterExtension(pi: ExtensionAPI): void {
 				key.lastStatus = old.lastStatus;
 				key.cooldownUntil = old.cooldownUntil;
 				key.overloadedUntil = old.overloadedUntil;
+				// A quota reading is learned state too: dropping it would un-bench an
+				// entry this session had already found spent.
+				key.quota = old.quota;
+				key.quotaExhaustedUntil = old.quotaExhaustedUntil;
 				key.uses = old.uses;
 				key.failures = old.failures;
 			}
 		}
+	}
+
+	// -------------------------------------------------------------------------
+	// Quota: readings, the status line, and this extension's only networking
+	// -------------------------------------------------------------------------
+	//
+	// What a config with NO `quota` block pays for this section, exhaustively:
+	//
+	//   - nothing at import time. The PURE engine (`quota.ts`) is a STATIC import
+	//     like every other module here and does no top-level work — it declares
+	//     constants and functions and stops — so its cost is the bytes it
+	//     occupies, not a side effect;
+	//   - nothing that can reach the provider. `quota-probe.ts` is the ONLY module
+	//     in this file loaded with `await import()`; the only caller is
+	//     `probeEngine`, and ITS only caller is a `refreshQuota` pass that already
+	//     passed both the `rt.quota` test and `quotaHasSource(cfg, "endpoint")`. A
+	//     headers-only pool therefore never evaluates the networking module, and a
+	//     quota-free config never even gets that far;
+	//   - four hook call sites, each a guard plus a `rt.quota` miss:
+	//     `captureHeaderQuota` per response, `refreshQuotaInBackground` per turn
+	//     and at session start (it leaves through `hasEndpointQuota`, a loop of
+	//     misses), and `renderQuotaFooter` on `model_select`. Nothing else in the
+	//     file calls into this section.
+	//
+	// Two rules hold for everything below:
+	//   - every function here starts from the pool's `rt.quota` and bails out
+	//     without it: `renderQuotaFooter` clears the status key it alone owns and
+	//     returns, `captureHeaderQuota` returns before parsing anything,
+	//     `refreshQuota` skips the pool, and the background caller leaves early;
+	//   - nothing here is ever awaited by a pi hook that is waiting on us: a
+	//     reading only influences the NEXT decision.
+
+	/** The probe engine, loaded on first use so a quota-free config never pays for it. */
+	async function probeEngine(): Promise<QuotaProbes> {
+		probes ??= new (await import("./quota-probe.ts")).QuotaProbes();
+		return probes;
+	}
+
+	/**
+	 * Whether some pool has quota it has to FETCH.
+	 *
+	 * Response headers arrive on their own, so a headers-only config needs neither
+	 * a refresh call nor the probe module. Checked at the two hooks that would
+	 * otherwise start work on every turn.
+	 */
+	function hasEndpointQuota(): boolean {
+		for (const rt of runtimes.values()) {
+			const cfg = rt.quota;
+			if (cfg && quotaHasSource(cfg, "endpoint")) return true;
+		}
+		return false;
+	}
+
+	/**
+	 * The freshness window for this pool's endpoint readings, for the STALE
+	 * marker in `/keyrouter quota`.
+	 *
+	 * Deciding whether to PROBE is no longer this file's business —
+	 * `QuotaProbes.shouldProbe` throttles on the last attempt and asks its own
+	 * `endpointTtl`. This copy only labels a number the table already has, which
+	 * is why it is restated here instead of imported: loading the network module
+	 * to render a read-only table would defeat the laziness it exists for. The
+	 * rule and the default are that module's, verbatim.
+	 */
+	function endpointTtlMs(cfg: QuotaConfig): number {
+		const ttl = cfg.endpoint?.ttlMs;
+		return typeof ttl === "number" && ttl >= 0 ? ttl : DEFAULT_TTL_MS;
+	}
+
+	/**
+	 * Render — or clear — the quota status line for the provider in effect.
+	 *
+	 * The line follows the ACTIVE pool only: switching models hands the footer to
+	 * the new provider, and a provider without a quota footer clears it rather
+	 * than leaving another pool's numbers on screen. Cheap by construction (the
+	 * first `rt.quota` miss returns) and never throws: a status line is not worth
+	 * breaking a turn over.
+	 */
+	function renderQuotaFooter(ctx: ExtensionContext): void {
+		try {
+			const providerId = activeProviderId(ctx);
+			const rt = providerId ? runtimes.get(providerId) : undefined;
+			const cfg = rt?.quota;
+			const snapshot = rt && rt.currentIndex >= 0 ? rt.keys[rt.currentIndex]?.quota : undefined;
+			const text =
+				cfg && rt?.quotaFooter ? formatQuotaFooter(snapshot, cfg.status, Date.now()) : undefined;
+			if (!text) {
+				ctx.ui.setStatus(QUOTA_STATUS_KEY, undefined);
+				return;
+			}
+			let styled = text;
+			try {
+				styled = ctx.ui.theme.fg("dim", text);
+			} catch {
+				// A UI without a theme still gets the plain text.
+			}
+			ctx.ui.setStatus(QUOTA_STATUS_KEY, styled);
+		} catch {
+			// No usable UI (print mode, headless) — the reading is stored regardless.
+		}
+	}
+
+	/**
+	 * Store a reading parsed from THIS response's headers.
+	 *
+	 * The hot path of the whole feature: an object lookup inside a handler that
+	 * already runs. No await, no import, no request — the reading describes the
+	 * response that just happened, which makes it fresher than any probe.
+	 */
+	function captureHeaderQuota(ctx: ExtensionContext, headers: Record<string, string>): void {
+		const providerId = activeProviderId(ctx);
+		const rt = providerId ? runtimes.get(providerId) : undefined;
+		const cfg = rt?.quota;
+		if (!rt || !cfg || rt.currentIndex < 0) return;
+		if (!quotaHasSource(cfg, "headers")) return;
+		const key = rt.keys[rt.currentIndex];
+		if (!key) return;
+		const now = Date.now();
+		const snapshot = readSnapshotFromHeaders(cfg, headers, now);
+		if (!snapshot) return;
+		// MERGED, never assigned: a header map is partial by nature (a provider puts
+		// only a few allowances in headers), so a plain assignment would erase every
+		// bucket only the endpoint has seen — and a pool may declare both sources.
+		key.quota = mergeSnapshots(key.quota, snapshot, now);
+		// Recomputed from the MERGED reading: the primary bucket may come from
+		// either source.
+		key.quotaExhaustedUntil = exhaustionDeadline(key.quota, now, EXHAUSTION_CAP_MS);
+		renderQuotaFooter(ctx);
+	}
+
+	/**
+	 * Refresh endpoint readings and store them on the pool entries.
+	 *
+	 * Fire-and-forget from every hook: a probe result only affects the NEXT
+	 * decision, so no request ever waits for one. The throttle AND the
+	 * single-flight live in `QuotaProbes` (`shouldProbe` and its in-flight map); a
+	 * second guard here would only duplicate what it already decides.
+	 *
+	 * Only the entry in effect is probed unless the pool asked for `scope: "all"`
+	 * or the caller is a sweep — one request per entry is a real cost at the
+	 * provider, and `quota-first` ordering is the only thing that needs them all.
+	 * Attempts run one after another on purpose: a sweep that fires N parallel
+	 * requests is exactly what a provider throttles.
+	 */
+	async function refreshQuota(
+		ctx: ExtensionContext,
+		opts?: { force?: boolean; sweep?: boolean },
+	): Promise<void> {
+		if (!config) return;
+		const now = Date.now();
+		let refreshed = false;
+		for (const rt of runtimes.values()) {
+			const cfg = rt.quota;
+			if (!cfg || !quotaHasSource(cfg, "endpoint")) continue;
+			const everyEntry = cfg.endpoint?.scope === "all" || opts?.sweep === true;
+			const targets: (KeyState | undefined)[] = everyEntry
+				? rt.keys
+				: rt.currentIndex >= 0
+					? [rt.keys[rt.currentIndex]]
+					: [];
+			if (targets.length === 0) continue;
+			// Reached only when a probe is actually on the table — this is the one
+			// place the probe module is ever loaded.
+			const engine = await probeEngine();
+			// The pool's error is aggregated over the WHOLE pass: one entry failing
+			// must not be overwritten by the next entry succeeding, and the FIRST
+			// failure is the diagnostic the user needs. `attempted` separates "a clean
+			// pass" from "a pass that asked nobody anything" — a pass the throttle
+			// skipped entirely is no evidence either way.
+			let firstError: string | undefined;
+			let attempted = 0;
+			for (const entry of targets) {
+				if (!entry) continue;
+				// The gate is about ATTEMPTS, not readings — which is why it lives in
+				// the probe engine: an endpoint that fails stores no snapshot, so asking
+				// "is my reading young" would retry it on EVERY turn_end, an unbounded
+				// request loop against a broken provider. `shouldProbe` throttles on the
+				// last attempt (success or failure) and refuses to duplicate one already
+				// in flight; its TTL is the same one the readings are judged by.
+				// `force` is the user explicitly asking for fresh numbers.
+				if (
+					!opts?.force &&
+					!engine.shouldProbe(rt.providerId, entry.name, cfg, entry.quota, now)
+				) {
+					continue;
+				}
+				attempted += 1;
+				const result = await engine.probe(
+					{ providerId: rt.providerId, poolKind: rt.kind, entry, cfg },
+					now,
+				);
+				if (!result.snapshot) {
+					// Keep the previous reading: a broken endpoint degrades to the old
+					// numbers instead of blanking them.
+					firstError ??= result.error ?? "no reading";
+					trace(`quota ${rt.providerId} ${entry.name}: ${result.error ?? "no reading"}`);
+					continue;
+				}
+				// Merged, not replaced: the endpoint knows buckets headers never carry,
+				// and the header reading may be the newer of the two.
+				entry.quota = mergeSnapshots(entry.quota, result.snapshot, now);
+				// Recompute from scratch on the MERGED reading, because the primary may
+				// come from either source: a fresh reading that is NOT exhausted has to
+				// clear a deadline an older one set.
+				entry.quotaExhaustedUntil = exhaustionDeadline(entry.quota, now, EXHAUSTION_CAP_MS);
+				refreshed = true;
+			}
+			// Only a pass that actually asked something may speak for the pool: it
+			// clears the error when nothing failed, and otherwise keeps that first
+			// failure. A different entry's success never clears it.
+			if (attempted > 0) rt.quotaError = firstError;
+		}
+		// The status line is a projection of what was just stored, so it is refreshed
+		// here rather than in each caller.
+		if (refreshed) renderQuotaFooter(ctx);
+	}
+
+	/**
+	 * Start a refresh without waiting for it.
+	 *
+	 * The only call shape there is: a probe must never delay or fail a request, so
+	 * this is where the `void` and the trace-only `catch` live, once.
+	 */
+	function refreshQuotaInBackground(
+		ctx: ExtensionContext,
+		opts?: { force?: boolean; sweep?: boolean },
+	): void {
+		if (!hasEndpointQuota()) return;
+		void refreshQuota(ctx, opts).catch((error) => {
+			trace(`quota refresh error ${error instanceof Error ? error.message : String(error)}`);
+		});
 	}
 
 	pi.on("session_start", async (_event, ctx) => {
@@ -1545,6 +1836,9 @@ export default function keyRouterExtension(pi: ExtensionAPI): void {
 		void sweepIdleAccounts(ctx).catch((error) => {
 			trace(`sweep error ${error instanceof Error ? error.message : String(error)}`);
 		});
+		// Quota numbers for this session, forced: a snapshot left over from a
+		// previous session is no evidence about this one.
+		refreshQuotaInBackground(ctx, { force: true });
 	});
 
 	// Lazy bootstrap: also fire on every turn. This handles /reload (which
@@ -1573,6 +1867,13 @@ export default function keyRouterExtension(pi: ExtensionAPI): void {
 		rt.busy.push(rt.currentIndex);
 	});
 
+	// A different model/provider is now in effect. Only the pool serving it owns
+	// the quota line, so it is re-rendered here — and cleared for a provider that
+	// has no quota footer (or no quota at all).
+	pi.on("model_select", async (_event, ctx) => {
+		renderQuotaFooter(ctx);
+	});
+
 	// Success clears a key's cooldown without touching rotation position, so a
 	// rate-limited key can re-enter the pool instead of being stuck forever.
 	pi.on("after_provider_response", async (event, ctx) => {
@@ -1583,6 +1884,10 @@ export default function keyRouterExtension(pi: ExtensionAPI): void {
 			const leased = runtimes.get(leaseProvider);
 			if (leased && leased.busy.length > 0) leased.busy.shift();
 		}
+		// Quota from response headers, read BEFORE the cooldown guards below: those
+		// are about cooldown bookkeeping, while a 429 is precisely the response
+		// whose quota headers matter most. Synchronous and fetch-free by design.
+		if (config) captureHeaderQuota(ctx, event.headers);
 		if (!config || !event.status || event.status >= 400) return;
 		const providerId = activeProviderId(ctx);
 		if (!providerId) return;
@@ -1770,8 +2075,12 @@ export default function keyRouterExtension(pi: ExtensionAPI): void {
 	// Backstop: the turn is over, so none of its requests is in flight any
 	// more. Anything left in a busy list (a request that never produced a
 	// response) is released here.
-	pi.on("turn_end", async () => {
+	pi.on("turn_end", async (_event, ctx) => {
 		for (const rt of runtimes.values()) rt.busy.length = 0;
+		// A turn boundary is the other moment a reading can change: there are no
+		// timers in this feature, so freshness is only ever decided here and at
+		// session_start.
+		refreshQuotaInBackground(ctx);
 	});
 
 	pi.on("session_shutdown", async () => {
@@ -1797,6 +2106,16 @@ export default function keyRouterExtension(pi: ExtensionAPI): void {
 		// here would let another session sweep the same provider in parallel.
 		releaseLeases();
 		releaseOwnLeases(sweepingProviders);
+		// The status line is ours to remove; pi would otherwise keep showing the
+		// last reading after the pools it belonged to are gone.
+		if (uiCtx) {
+			try {
+				uiCtx.setStatus(QUOTA_STATUS_KEY, undefined);
+			} catch {
+				// Shutdown must not fail over a status line.
+			}
+		}
+		probes?.clear();
 		runtimes.clear();
 		skipReported.clear();
 		permanentSkip.clear();
@@ -1941,8 +2260,106 @@ export default function keyRouterExtension(pi: ExtensionAPI): void {
 							`    ${marker} ${k.name}  uses=${k.uses} fails=${k.failures} status=${k.lastStatus}${avail}${expiry}${lease}`,
 						);
 					}
+					// How much of the pool's primary allowance is left, when the active entry
+					// has a reading. One line per pool: the detail lives in
+					// `/keyrouter quota`, this is the answer to "am I about to run out?".
+					const reading = rt.keys[rt.currentIndex]?.quota;
+					if (reading) {
+						const primary = primaryBucket(reading);
+						const usage =
+							primary?.usedPct === undefined
+								? `remaining ${formatAmount(primary?.remaining, primary?.unit ?? "")}`
+								: `${Math.round(primary.usedPct)}% used`;
+						const bucket = primary ? ` (${primary.id})` : "";
+						const resets =
+							primary?.resetAt === undefined
+								? ""
+								: `, resets in ${formatRemaining(primary.resetAt - Date.now())}`;
+						lines.push(
+							`    quota: ${usage}${bucket}${resets}, ${reading.source}` +
+								(primary?.exhausted ? ", EXHAUSTED" : ""),
+						);
+					}
 				}
 				ctx.ui.notify(lines.join("\n"), "info");
+				return;
+			}
+			if (sub === "quota") {
+				// Read-only view, like `status`: it never rotates, never installs a
+				// credential, and prints what the pool has already learned. `--all` is the
+				// one form that spends requests, and it spends them because the user asked
+				// for fresh numbers.
+				const flags = parsed.args.filter((arg) => arg.startsWith("--"));
+				const wanted = parsed.args.find((arg) => !arg.startsWith("--"));
+				if (flags.some((flag) => flag !== "--all")) {
+					ctx.ui.notify(`🔑 keyrouter: usage — /keyrouter ${parsed.usage}`, "warning");
+					return;
+				}
+				if (!config || runtimes.size === 0) await activate(ctx);
+				// `configName` is matched too: the resolved id can be a canonicalized form
+				// (`z-ai` -> `zai`) while the user typed the name from their config.
+				const wantedId = wanted ? resolveProviderId(ctx.modelRegistry, wanted) : undefined;
+				const quotaPools = [...runtimes.values()].filter((rt) => rt.quota !== undefined);
+				const pools = quotaPools.filter(
+					(rt) =>
+						wantedId === undefined || rt.providerId === wantedId || rt.configName === wanted,
+				);
+				if (pools.length === 0) {
+					ctx.ui.notify(
+						wanted
+							? `🔑 keyrouter: "${wanted}" is not an active pool with a quota block.` +
+									(quotaPools.length > 0
+										? ` Pools with quota: ${quotaPools.map((rt) => rt.providerId).join(", ")}.`
+										: "")
+							: `🔑 keyrouter: no pool declares quota — add a "quota" block to a provider in ${configPath()}.`,
+						"warning",
+					);
+					return;
+				}
+				// Awaited on purpose: the table the user gets must be the one they waited
+				// for. Everywhere else the refresh is fire-and-forget.
+				if (flags.includes("--all")) await refreshQuota(ctx, { force: true, sweep: true });
+				const now = Date.now();
+				const lines: string[] = [];
+				let missing = false;
+				for (const rt of pools) {
+					// `pools` was filtered on this, so it is present; held in a local for the
+					// per-entry staleness check below.
+					const cfg = rt.quota;
+					// A per-pool probe failure is reported once, on the pool's own line: it is
+					// a property of the provider, not of any one entry.
+					lines.push(
+						`  ${rt.providerId} (${rt.kind})` +
+							(rt.quotaError ? ` — last probe failed: ${rt.quotaError}` : ""),
+					);
+					// The probe module is only consulted if it was ever loaded: a pool whose
+					// readings all came from headers has no probe history to report.
+					const rows: QuotaRow[] = rt.keys.map((key, index) => ({
+						name: key.name,
+						active: index === rt.currentIndex,
+						snapshot: key.quota,
+						error: probes?.lastResult(rt.providerId, key.name)?.error,
+						// A number that is hours old must not read as a live one, so a reading
+						// past the pool's TTL is marked. Only a pool with an ENDPOINT source has a
+						// TTL to be stale against: a header reading describes the response that
+						// just happened and is never "due for a fetch".
+						stale:
+							key.quota !== undefined &&
+							cfg !== undefined &&
+							quotaHasSource(cfg, "endpoint") &&
+							!isSnapshotFresh(key.quota, endpointTtlMs(cfg), now),
+					}));
+					if (rows.some((row) => row.snapshot === undefined)) missing = true;
+					lines.push(...formatQuotaTable(rows, now));
+				}
+				if (missing) {
+					lines.push(
+						"  cached readings only — /keyrouter quota" +
+							(wanted ? ` ${wanted}` : "") +
+							" --all fetches fresh ones.",
+					);
+				}
+				ctx.ui.notify(`🔑 keyrouter: quota\n${lines.join("\n")}`, "info");
 				return;
 			}
 			if (sub === "reload") {
@@ -2140,7 +2557,13 @@ export default function keyRouterExtension(pi: ExtensionAPI): void {
 				const warnings: string[] = [];
 				// The pool's WRITTEN name, matching the loader's own warnings (config
 				// vocabulary), not the possibly-canonicalized id.
-				const effective = normalizeStrategy(token, rt.kind, rt.configName, warnings);
+				const effective = normalizeStrategy(token, rt.kind, rt.configName, warnings, {
+					hasQuota: rt.quota !== undefined,
+					// The block itself, not just its presence: `quota-first` can only order
+					// the pool when the readings cover it, which depends on the declared
+					// sources and scope (see `normalizeStrategy`).
+					quota: rt.quota,
+				});
 				for (const w of warnings) ctx.ui.notify(`🔑 keyrouter: ${w}`, "warning");
 
 				const previous = rt.strategy;
@@ -2727,6 +3150,7 @@ export function planOAuthAddition(args: {
 /** Subcommands accepted by `/keyrouter`, in usage order. */
 export const SUBCOMMANDS = [
 	"status",
+	"quota",
 	"reload",
 	"reset",
 	"account",
@@ -2741,6 +3165,11 @@ export const COMMAND_HELP = [
 	{
 		usage: "status [provider]",
 		description: "show live pool state, optionally filtered to one provider",
+	},
+	{
+		usage: "quota [provider] [--all]",
+		description:
+			"show quota readings for pools that declare them; --all probes every entry first",
 	},
 	{ usage: "reload", description: "re-read the config file" },
 	{ usage: "reset", description: "hand providers back to pi's own credentials" },
@@ -2769,7 +3198,8 @@ export const COMMAND_HELP = [
 
 /** Description shown for `/keyrouter` in pi's command autocomplete. */
 export const COMMAND_DESCRIPTION =
-	"manage credential pools — /keyrouter status [provider], /keyrouter reload, " +
+	"manage credential pools — /keyrouter status [provider], " +
+	"/keyrouter quota [provider] [--all], /keyrouter reload, " +
 	"/keyrouter reset, /keyrouter account <provider> [name|index], " +
 	"/keyrouter strategy <provider> [strategy], /keyrouter add <provider> [name], " +
 	"/keyrouter remove <provider> <name|index], " +
@@ -2815,7 +3245,9 @@ export function parseCommandArgs(args: string): {
 	const usage =
 		sub === "status"
 			? "status [provider]"
-			: sub === "account"
+			: sub === "quota"
+				? "quota [provider] [--all]"
+				: sub === "account"
 				? "account <provider> [name|index]"
 				: sub === "strategy"
 					? "strategy <provider> [strategy]"
@@ -2847,6 +3279,7 @@ const NOTIFICATION_DESCRIPTIONS: Record<NotificationLevel, string> = {
 /** Descriptions shown next to each subcommand in the completion menu. */
 const SUBCOMMAND_DESCRIPTIONS: Record<string, string> = {
 	status: "[provider] — show live pool state, optionally filtered",
+	quota: "[provider] [--all] — show quota readings; --all probes every entry",
 	reload: "reload — re-read the config file",
 	reset: "reset — hand providers back to pi's own credentials",
 	account: "<provider> [name|index] — pin a specific key or account",
@@ -2861,6 +3294,7 @@ const STRATEGY_DESCRIPTIONS: Record<string, string> = {
 	failover: "stay on the current entry until it fails",
 	"round-robin": "advance one entry at every turn boundary",
 	"stalest-first": "pick the account whose token expires soonest",
+	"quota-first": "spend the allowance whose window resets soonest",
 	random: "pick a uniformly random available entry",
 };
 
@@ -2917,6 +3351,7 @@ export function commandCompletions(
 	}
 	if (
 		sub !== "status" &&
+		sub !== "quota" &&
 		sub !== "account" &&
 		sub !== "strategy" &&
 		sub !== "add" &&
@@ -2943,15 +3378,17 @@ export function commandCompletions(
 	const pool = pools.find((candidate) => candidate.name === done[1]);
 	if (!pool) return null;
 
-	if (sub === "status") return null;
+	if (sub === "status" || sub === "quota") return null;
 
 	if (sub === "strategy") {
-		// `stalest-first` is not offered for a keys pool: it orders by token
-		// expiry, which keys do not have, so the menu never suggests a choice
-		// that would only degrade (see `normalizeStrategy`).
+		// Neither option is offered where it cannot mean anything: `stalest-first`
+		// orders by token expiry, which a keys pool does not have, and
+		// `quota-first` orders by a reading a pool without a `quota` block never
+		// has (see `normalizeStrategy`).
 		return items(
 			[...STRATEGIES]
 				.filter((value) => !(value === "stalest-first" && pool.kind === "keys"))
+				.filter((value) => !(value === "quota-first" && pool.quota === undefined))
 				.filter((value) => value.startsWith(current))
 				.map((value) => ({
 					value: `strategy ${pool.name} ${value}`,
