@@ -65,10 +65,11 @@
     "quota-probe.ts"
   ],
   "scripts": {
-    "test": "node test/fake-openai-server.mjs --selftest && node test/unit-oauth.mjs && node test/unit-identity.mjs && node test/run.mjs",
+    "test": "node test/fake-openai-server.mjs --selftest && node test/unit-oauth.mjs && node test/unit-identity.mjs && node test/unit-quota.mjs && node test/run.mjs",
     "test:e2e": "node test/run.mjs",
     "test:unit": "node test/unit-oauth.mjs",
     "test:identity": "node test/unit-identity.mjs",
+    "test:quota": "node test/unit-quota.mjs",
     "test:probe": "node test/verify-runtime-credentials.mjs",
     "typecheck": "bun x tsc --noEmit -p tsconfig.json"
   },

@@ -550,8 +550,8 @@ check("configPath honours the override", configPath() === process.env.PI_KEYROUT
 // through automatic rotation.
 // ---------------------------------------------------------------------------
 check(
-	"SUBCOMMANDS lists all eight",
-	SUBCOMMANDS.join(",") === "status,reload,reset,account,strategy,add,remove,notifications",
+	"SUBCOMMANDS lists all nine",
+	SUBCOMMANDS.join(",") === "status,quota,reload,reset,account,strategy,add,remove,notifications",
 );
 
 const bare = parseCommandArgs("");
@@ -827,7 +827,7 @@ const labels = (prefix) => (compl(prefix) ?? []).map((item) => item.label);
 // Subcommands.
 check(
 	"an empty prefix offers every subcommand",
-	labels("").join() === "status,reload,reset,account,strategy,add,remove,notifications",
+	labels("").join() === "status,quota,reload,reset,account,strategy,add,remove,notifications",
 );
 check("a partial subcommand narrows the list", labels("re").join() === "reload,reset,remove");
 check("subcommands are case-insensitive", labels("RE").join() === "reload,reset,remove");
@@ -913,7 +913,7 @@ check("a null-ish prefix is safe", commandCompletions("", []).length === SUBCOMM
 // not be.
 check(
 	"a whitespace-only prefix still offers subcommands",
-	labels("  ").join() === "status,reload,reset,account,strategy,add,remove,notifications",
+	labels("  ").join() === "status,quota,reload,reset,account,strategy,add,remove,notifications",
 );
 check("a tab counts as a separator", compl("account\t").map((i) => i.label).join() === "cline,tokenharbor");
 check("an unknown subcommand offers nothing", compl("notacommand ") === null);

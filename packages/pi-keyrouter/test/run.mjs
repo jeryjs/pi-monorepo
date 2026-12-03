@@ -259,6 +259,80 @@ const CONFIGS = {
 		],
 	},
 
+	// --- quota wiring (driven over RPC, see runPiRpc) ------------------------
+	// A headers-only quota: the reading comes from the response that just
+	// happened, so this pool must make NO separate usage request. The footer is
+	// left at its DEFAULT on purpose: a remaining-only bucket is the shape whose
+	// default used to print a dangling "%".
+	"quota-headers": {
+		...POOL(["A", "sk-a"], ["B", "sk-b"]),
+		providers: [
+			{
+				name: "krtest",
+				keys: [{ name: "A", value: "sk-a" }, { name: "B", value: "sk-b" }],
+				quota: {
+					from: ["headers"],
+					headers: {
+						requestsLeft: "x-ratelimit-remaining-requests",
+						requestsReset: "x-ratelimit-reset-requests",
+					},
+					quotas: [
+						{
+							id: "requests",
+							primary: true,
+							kind: "count",
+							unit: "count",
+							remaining: "requestsLeft",
+							resetAt: "requestsReset",
+							resetFormat: "duration",
+						},
+					],
+					footer: true,
+				},
+			},
+		],
+	},
+	// An endpoint-only quota whose usage URL fails. `scope: "all"` makes every
+	// turn_end sweep the whole pool, so a throttle that is not working is loud.
+	"quota-endpoint-down": {
+		...POOL(["A", "sk-a"], ["B", "sk-b"], ["C", "sk-c"]),
+		providers: [
+			{
+				name: "krtest",
+				keys: [
+					{ name: "A", value: "sk-a" },
+					{ name: "B", value: "sk-b" },
+					{ name: "C", value: "sk-c" },
+				],
+				quota: {
+					from: ["endpoint"],
+					endpoint: { url: `${BASE}/__quota/usage`, scope: "all", ttlMs: 60_000, authFrom: "key" },
+					quotas: [{ id: "requests", primary: true, usedPct: "used_pct", resetAt: "reset_at" }],
+				},
+			},
+		],
+	},
+	// BOTH sources. The endpoint knows `endpoint_only`, which headers never
+	// carry; the headers report a FRESHER number for `hdr`.
+	"quota-both-sources": {
+		...POOL(["A", "sk-a"], ["B", "sk-b"]),
+		providers: [
+			{
+				name: "krtest",
+				keys: [{ name: "A", value: "sk-a" }, { name: "B", value: "sk-b" }],
+				quota: {
+					from: ["headers", "endpoint"],
+					headers: { headerUsed: "x-ratelimit-used-percent" },
+					endpoint: { url: `${BASE}/__quota/usage`, scope: "active", ttlMs: 60_000, authFrom: "key" },
+					quotas: [
+						{ id: "hdr", primary: true, usedPct: "headerUsed" },
+						{ id: "endpoint_only", usedPct: "ep_used", resetAt: "ep_reset" },
+					],
+				},
+			},
+		],
+	},
+
 	// --- OAuth account pools (provider `kroauth`, OAuth-only) ----------------
 	accounts: ACCOUNTS(OAUTH_ACCOUNTS),
 	"accounts-3": ACCOUNTS(OAUTH_ACCOUNTS_3),
@@ -356,6 +430,23 @@ async function serverRequestLog() {
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
+/**
+ * The environment every pi child runs with, minus per-case overrides.
+ * Factored so `runPi` and `runPiRpc` cannot drift on the isolation wiring.
+ */
+function piBaseEnv() {
+	return {
+		PI_CODING_AGENT_DIR: AGENT_DIR,
+		PI_KEYROUTER_CONFIG: KEYROUTER_CONFIG,
+		PI_KEYROUTER_TRACE: TRACE,
+		PI_OFFLINE: "1",
+		PI_SKIP_VERSION_CHECK: "1",
+		PI_TELEMETRY: "0",
+		PI_CACHE_WARMING: "off",
+		KR_FAKE_BASE: BASE,
+	};
+}
+
 // ---------------------------------------------------------------------------
 // pi
 // ---------------------------------------------------------------------------
@@ -379,19 +470,7 @@ async function runPi(extraEnv) {
 		"--thinking", "off",
 		"-p", "Reply with exactly: PONG",
 	];
-	const env = {
-		...process.env,
-		PI_CODING_AGENT_DIR: AGENT_DIR,
-		PI_KEYROUTER_CONFIG: KEYROUTER_CONFIG,
-		PI_KEYROUTER_TRACE: TRACE,
-		PI_OFFLINE: "1",
-		PI_SKIP_VERSION_CHECK: "1",
-		PI_TELEMETRY: "0",
-		PI_CACHE_WARMING: "off",
-		KR_FAKE_BASE: BASE,
-		...(opts.env ?? {}),
-		...extraEnv,
-	};
+	const env = { ...process.env, ...piBaseEnv(), ...(opts.env ?? {}), ...extraEnv };
 	return new Promise((done) => {
 		// stdin must be closed, not piped: pi merges stdin content into the prompt
 		// (`git diff | pi --print ...`), so an open pipe hangs the child forever.
@@ -421,6 +500,128 @@ async function runPi(extraEnv) {
 	});
 }
 
+/**
+ * Run one headless RPC session, driven by `prompts` in order.
+ *
+ * Print mode gives one prompt and no UI, which is enough for rotation but not
+ * for the quota WIRING: the per-turn throttle is only observable across several
+ * turns in ONE process, and the footer/table only exist as `ui.setStatus` /
+ * `ui.notify` calls. RPC mode exposes both as JSONL on stdout — the same events
+ * the TUI consumes — so a case can assert on what the user would have seen.
+ *
+ * `opts.bootUsageHits` waits for the session_start pass (which is FORCED) to
+ * finish before the first prompt, so "one sweep at boot" cannot be mistaken for
+ * "one sweep per turn".
+ */
+async function runPiRpc(prompts, extraEnv, opts = {}) {
+	const args = [
+		...PI_PREFIX,
+		"-e", EXTENSION_ENTRY,
+		...(opts.extensions ?? []).flatMap((path) => ["-e", path]),
+		"--no-session",
+		"--no-tools",
+		"--provider", opts.provider ?? "krtest",
+		"--model", opts.model ?? "fake-gpt",
+		"--thinking", "off",
+		"--mode", "rpc",
+	];
+	const env = { ...process.env, ...piBaseEnv(), ...(opts.env ?? {}), ...extraEnv };
+	return new Promise((done) => {
+		const child = spawn(PI_CMD, args, {
+			env,
+			cwd: FIXTURE,
+			windowsHide: true,
+			stdio: ["pipe", "pipe", "pipe"],
+		});
+		let stdout = "";
+		let stderr = "";
+		let timedOut = false;
+		let buffered = "";
+		const events = [];
+		const onLine = (line) => {
+			if (!line.trim()) return;
+			try {
+				events.push(JSON.parse(line));
+			} catch {
+				// A non-JSON line is kept in stdout; the protocol is JSONL only.
+			}
+		};
+		const timer = setTimeout(() => {
+			timedOut = true;
+			child.kill("SIGTERM");
+		}, PI_TIMEOUT_MS);
+		child.stdout.on("data", (d) => {
+			stdout += d;
+			buffered += d;
+			let nl;
+			while ((nl = buffered.indexOf("\n")) !== -1) {
+				onLine(buffered.slice(0, nl));
+				buffered = buffered.slice(nl + 1);
+			}
+		});
+		child.stderr.on("data", (d) => (stderr += d));
+		child.on("error", (error) => {
+			clearTimeout(timer);
+			done({ stdout, stderr: `${stderr}\nspawn error: ${error.message}`, code: -1, timedOut, events });
+		});
+		child.on("close", (code) => {
+			clearTimeout(timer);
+			if (buffered.trim()) onLine(buffered);
+			done({ stdout, stderr, code: code ?? -1, timedOut, events });
+		});
+
+		const send = (command) => {
+			try {
+				child.stdin.write(JSON.stringify(command) + "\n");
+			} catch {
+				// The child died; `close` reports it.
+			}
+		};
+		// An LLM prompt ends with `agent_settled`; an extension command answers
+		// `handled` and opens no turn at all.
+		const waitPrompt = async (before) => {
+			const deadline = Date.now() + PI_TIMEOUT_MS;
+			while (Date.now() < deadline) {
+				const slice = events.slice(before);
+				if (slice.some((event) => event.type === "agent_settled")) return;
+				if (
+					slice.some(
+						(event) =>
+							event.type === "response" &&
+							event.command === "prompt" &&
+							event.data?.disposition === "handled",
+					)
+				) {
+					return;
+				}
+				await sleep(40);
+			}
+			timedOut = true;
+			child.kill("SIGTERM");
+		};
+		(async () => {
+			// Let session_start finish (bootstrap + its FORCED quota pass) first.
+			await sleep(500);
+			if (opts.bootUsageHits) {
+				const deadline = Date.now() + 8000;
+				while (Date.now() < deadline) {
+					if (usageHits(await serverRequestLog()).length >= opts.bootUsageHits) break;
+					await sleep(50);
+				}
+			}
+			for (const prompt of prompts) {
+				const before = events.length;
+				send({ id: `p${before}`, type: "prompt", message: prompt });
+				await waitPrompt(before);
+				// `turn_end` fires a fire-and-forget refresh; let it finish before the
+				// next prompt and before the parent counts server hits.
+				await sleep(400);
+			}
+			child.stdin.end();
+		})().catch(() => child.kill("SIGTERM"));
+	});
+}
+
 function readTrace() {
 	if (!existsSync(TRACE)) return [];
 	return readFileSync(TRACE, "utf8")
@@ -437,6 +638,35 @@ const statusesOf = (log) => log.map((entry) => entry.status);
 const traceHas = (trace, needle) => trace.some((line) => line.includes(needle));
 const traceCount = (trace, prefix) => trace.filter((line) => line.startsWith(prefix)).length;
 const joined = (pi) => `${pi.stdout}\n${pi.stderr}`;
+
+/** The quota-probe route the fake server implements (see fake-openai-server.mjs). */
+const QUOTA_USAGE_PATH = "/__quota/usage";
+const usageHits = (log) => log.filter((entry) => entry.path === QUOTA_USAGE_PATH);
+/** The last NON-EMPTY `ui.setStatus` text for a key, or "" when none was emitted. */
+const lastStatus = (events, statusKey) => {
+	// Shutdown clears the key with `undefined`; that is correct behaviour, not a
+	// missing footer, so only real texts count here.
+	const hits = events.filter(
+		(event) =>
+			event.type === "extension_ui_request" &&
+			event.method === "setStatus" &&
+			event.statusKey === statusKey &&
+			typeof event.statusText === "string" &&
+			event.statusText.length > 0,
+	);
+	return hits.length ? hits[hits.length - 1].statusText : "";
+};
+/** The last `ui.notify` message containing `needle`, or "" when none was emitted. */
+const lastNotify = (events, needle) => {
+	const hits = events.filter(
+		(event) =>
+			event.type === "extension_ui_request" &&
+			event.method === "notify" &&
+			typeof event.message === "string" &&
+			event.message.includes(needle),
+	);
+	return hits.length ? hits[hits.length - 1].message : "";
+};
 
 // Stored OAuth credential for the fixture provider. Expiry is far in the future
 // so pi never attempts a refresh (and no network is needed).
@@ -798,7 +1028,127 @@ const cases = [
 				["override cleaned up", traceHas(trace, "clear krtest")],
 			],
 		},
-		...oauthCases,
+	{
+		// WIRING: a `from: ["headers"]` pool must read the rate-limit headers of the
+		// response that JUST happened, with ZERO extra HTTP requests — that zero is
+		// the reason the headers source exists. Before the fix wave the whole wiring
+		// layer was untested; the footer is asserted because a reading the user never
+		// sees is not wired either.
+		name: "quota-headers-captured-without-a-request",
+		config: "quota-headers",
+		rpc: true,
+		prompts: ["Reply with exactly: PONG", "/keyrouter quota"],
+		plan: {
+			default: {
+				status: 200,
+				headers: {
+					"x-ratelimit-remaining-requests": "0",
+					"x-ratelimit-reset-requests": "6m0s",
+				},
+			},
+			text: "PONG",
+		},
+		expect: ({ events, keys, log }) => {
+			const usage = usageHits(log);
+			const footer = lastStatus(events, "keyrouter-quota");
+			const table = lastNotify(events, "keyrouter: quota");
+			return [
+				["one turn completed", events.some((event) => event.type === "agent_settled")],
+				["exactly one chat request", keys.length === 1],
+				["ZERO usage requests (the source is free)", usage.length === 0, `usage=${usage.length}`],
+				["the footer reflects the reading from THAT response", /0 left/.test(footer), footer],
+				["the default footer prints no dangling '%'", !footer.includes("%"), footer],
+				[
+					"the quota table shows the reading and its source",
+					/remaining 0/.test(table) && /\[headers\]/.test(table),
+					table,
+				],
+			];
+		},
+	},
+	{
+		// WIRING: a FAILING usage endpoint must be retried on the TTL, not once per
+		// turn. With the OLD gate (`shouldProbe` asked "is my snapshot fresh", and a
+		// FAILED probe stores no snapshot) this case sees one sweep per turn —
+		// 3 entries x (1 boot + N turns) hits. The attempt-time gate makes it 3, one
+		// per entry for the whole session. Three 401s drive three turns so the test
+		// has turns to grow with.
+		name: "quota-endpoint-failure-is-throttled-not-per-turn",
+		config: "quota-endpoint-down",
+		rpc: true,
+		// Wait for the forced session_start sweep (3 entries) before prompting.
+		bootUsageHits: 3,
+		prompts: ["Reply with exactly: PONG"],
+		plan: { default: { status: 401 }, text: "PONG", usage: { status: 500 } },
+		expect: ({ events, log, trace }) => {
+			const usage = usageHits(log);
+			const turns = events.filter((event) => event.type === "turn_end").length;
+			const failures = trace.filter((line) => line.startsWith("quota ") && line.includes("HTTP 500")).length;
+			return [
+				["the pool walked to another key on the 401s", trace.some((line) => line.startsWith("continue "))],
+				["several turns ran in ONE process", turns >= 3, `turns=${turns}`],
+				[
+					"exactly one usage hit per entry, for the whole session",
+					usage.length === 3,
+					`usage=${usage.length} turns=${turns}`,
+				],
+				[
+					"...NOT one sweep per turn (the old gate made this grow with turns)",
+					usage.length < 3 * (turns + 1),
+					`usage=${usage.length} turns=${turns}`,
+				],
+				["each attempt's failure is reported once", failures === 3, `reported=${failures}`],
+			];
+		},
+	},
+	{
+		// WIRING: both sources, two different buckets. The endpoint knows
+		// `endpoint_only`, which the headers never carry; the headers report a
+		// FRESHER number for `hdr`. The old code assigned the header snapshot wholesale
+		// and destroyed `endpoint_only`; the merge keeps it with its own reading.
+		name: "quota-both-sources-are-merged",
+		config: "quota-both-sources",
+		rpc: true,
+		// Wait for the endpoint probe so the header capture lands on an entry that
+		// ALREADY has the endpoint-only bucket — the ordering the old code broke.
+		bootUsageHits: 1,
+		prompts: ["Reply with exactly: PONG", "/keyrouter quota"],
+		plan: {
+			default: { status: 200, headers: { "x-ratelimit-used-percent": "55" } },
+			text: "PONG",
+			usage: { status: 200, body: { ep_used: 40, ep_reset: "2027-01-01T00:00:00Z" } },
+		},
+		expect: ({ events, log }) => {
+			const table = lastNotify(events, "keyrouter: quota");
+			const usage = usageHits(log);
+			return [
+				["the endpoint-only bucket SURVIVED the header capture", /endpoint_only 40%/.test(table), table],
+				["the header bucket carries the FRESH header number", /55%/.test(table), table],
+				["one endpoint probe at boot, none per response", usage.length === 1, `usage=${usage.length}`],
+			];
+		},
+	},
+	{
+		// WIRING (fast path): a pool with NO quota block must cost zero — no usage
+		// request, no probe trace. The plan returns rate-limit headers precisely so a
+		// stray header-reading path would have something to misread.
+		name: "no-quota-block-means-zero-usage-requests",
+		config: "abc",
+		plan: {
+			default: { status: 200, headers: { "x-ratelimit-remaining-requests": "0" } },
+			text: "PONG",
+		},
+		expect: ({ keys, log, trace, pi }) => {
+			const usage = usageHits(log);
+			return [
+				["pi printed PONG", /PONG/.test(pi.stdout)],
+				["exactly one chat request", keys.length === 1],
+				["ZERO usage requests", usage.length === 0, `usage=${usage.length}`],
+				["no quota probe was attempted", !trace.some((line) => line.startsWith("quota ")), trace.join(" | ")],
+			];
+		},
+	},
+	...oauthCases,
 	];
 
 function orderedBefore(trace, earlier, later) {
@@ -928,7 +1278,13 @@ async function main() {
 		// fixture's refresh hook writes here. Removed per case so a leftover log
 		// cannot make a later case look refreshed.
 		if (existsSync(OAUTH_LOG)) rmSync(OAUTH_LOG);
-		const pi = await runPi(c.env ?? {}, c.oauth ? OAUTH_RUN_OPTS(c) : undefined);
+		const pi = c.rpc
+			? await runPiRpc(c.prompts ?? ["Reply with exactly: PONG"], c.env ?? {}, {
+					// A case-level option; the driver polls the server log for it.
+					bootUsageHits: c.bootUsageHits,
+					...(c.oauth ? OAUTH_RUN_OPTS(c) : {}),
+				})
+			: await runPi(c.env ?? {}, c.oauth ? OAUTH_RUN_OPTS(c) : undefined);
 		const log = await serverRequestLog();
 		const trace = readTrace();
 		const ctx = {
@@ -937,6 +1293,7 @@ async function main() {
 			keys: keysOf(log),
 			statuses: statusesOf(log),
 			pi,
+			events: pi.events ?? [],
 			oauthLog: readOauthLog(),
 			// Read back AFTER the run so a case can assert on what keyrouter left
 			// behind — e.g. that a sibling provider entry survived its writes, or that a

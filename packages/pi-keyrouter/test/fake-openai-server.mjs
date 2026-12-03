@@ -37,6 +37,7 @@
 // POST   /__admin/reset       -> clears log + plan
 // POST   /__admin/plan        -> install a plan (see below)
 // GET    /__admin/log         -> request log only
+// GET    /__quota/usage       -> the keyrouter quota-probe target (see below)
 //
 // Plan shape (every field optional):
 // {
@@ -44,7 +45,8 @@
 //   "byKey":    { "sk-a": { "status": 429 }, "sk-b": "ok" },
 //   "default":  "ok",
 //   "text":     "pong",
-//   "repeatLast": true
+//   "repeatLast": true,
+//   "usage":    { "status": 500 }        // GET /__quota/usage response
 // }
 //   sequence   per-request steps, consumed in order by request number.
 //   byKey      matched on the bearer token; OVERRIDES sequence. Use it to test
@@ -60,6 +62,12 @@
 //     "message": "Rate limit reached for gpt. Please slow down.",
 //     "retryAfter": 1, "hang": false, "closeEarly": false,
 //     "badJson": false, "text": "pong", "headers": { "x-test": "1" } }
+//
+// `headers` is merged into that step's response, SUCCESS included: that is how a
+// case feeds keyrouter's `from: ["headers"]` source the rate-limit headers a
+// real provider returns on a 200. `usage` scripts the quota-probe target
+// `GET /__quota/usage`; it is logged (with its path) like every other request,
+// so a case can count probe hits without trusting the extension's own traces.
 //
 // Presets cover what pi-keyrouter classifies differently:
 //   429 rate_limit / 401 invalid_api_key / 403 bad auth / 402 insufficient_quota
@@ -154,6 +162,19 @@ function normalizeStep(step) {
 	return base;
 }
 
+/** Normalize the `/__quota/usage` responder: a bare status number or an object. */
+function normalizeUsage(input) {
+	const out = { status: 200, body: undefined, delayMs: 0, headers: {} };
+	if (typeof input === "number") return { ...out, status: input };
+	if (input && typeof input === "object") {
+		if (typeof input.status === "number") out.status = input.status;
+		if (input.body !== undefined) out.body = input.body;
+		if (typeof input.delayMs === "number") out.delayMs = input.delayMs;
+		if (input.headers && typeof input.headers === "object") out.headers = input.headers;
+	}
+	return out;
+}
+
 function emptyPlan() {
 	return {
 		sequence: [],
@@ -161,6 +182,7 @@ function emptyPlan() {
 		default: { status: 200 },
 		text: "pong",
 		repeatLast: false,
+		usage: normalizeUsage(undefined),
 	};
 }
 
@@ -174,6 +196,7 @@ function normalizePlan(input = {}) {
 	plan.default = normalizeStep(input.default ?? { status: 200 });
 	if (typeof input.text === "string") plan.text = input.text;
 	plan.repeatLast = Boolean(input.repeatLast);
+	plan.usage = normalizeUsage(input.usage);
 	return plan;
 }
 
@@ -248,13 +271,14 @@ function chunk(id, model, delta, finishReason, usage) {
 	return `data: ${JSON.stringify(payload)}\n\n`;
 }
 
-async function streamCompletion(res, model, text) {
+async function streamCompletion(res, model, text, extraHeaders = {}) {
 	const id = `chatcmpl-fake-${Date.now().toString(36)}`;
 	res.writeHead(200, {
 		"content-type": "text/event-stream",
 		"cache-control": "no-cache",
 		connection: "keep-alive",
 		"x-accel-buffering": "no",
+		...extraHeaders,
 	});
 	res.write(chunk(id, model, { role: "assistant", content: "" }, null));
 	// Two deltas, so a mid-stream abort is observable.
@@ -292,6 +316,9 @@ function record(entry) {
 
 const HOST_DEFAULT = "127.0.0.1";
 const PORT_DEFAULT = 8787;
+
+/** The quota-probe target a quota config can point its `endpoint.url` at. */
+const USAGE_PATH = "/__quota/usage";
 
 function parseArgs(argv) {
 	const out = { port: PORT_DEFAULT, host: HOST_DEFAULT, quiet: false, selftest: false, plan: null };
@@ -340,6 +367,22 @@ const server = createServer(async (req, res) => {
 		});
 	}
 
+	// ---------------- quota probe target ----------------
+	// A keyrouter `from: ["endpoint"]` block points its `endpoint.url` here. It is
+	// logged with its path so a case can count hits independently of the traces the
+	// extension writes. `usage.body` is the whole response document; the default is
+	// a valid one so a case only has to script what it cares about.
+	if (path === USAGE_PATH) {
+		const usage = state.plan.usage;
+		const n = record({ path, key: bearerOf(req), method: req.method, status: usage.status, note: "quota-usage" });
+		if (!opt.quiet) console.log(`#${n} ${req.method} ${path} -> ${usage.status}`);
+		if (usage.delayMs) await sleep(usage.delayMs);
+		if (usage.status >= 300) {
+			return sendJson(res, usage.status, usage.body ?? { error: { message: `usage ${usage.status}` } }, usage.headers);
+		}
+		return sendJson(res, 200, usage.body ?? { ok: true }, usage.headers);
+	}
+
 	// ---------------- inference ----------------
 	if (path.endsWith("/chat/completions")) {
 		const key = bearerOf(req);
@@ -380,14 +423,19 @@ const server = createServer(async (req, res) => {
 
 		if (!wantsStream) {
 			const text = step.text ?? state.plan.text;
-			return sendJson(res, 200, {
-				id: `chatcmpl-fake-${n}`,
-				object: "chat.completion",
-				created: Math.floor(Date.now() / 1000),
-				model,
-				choices: [{ index: 0, message: { role: "assistant", content: text }, finish_reason: "stop" }],
-				usage: { prompt_tokens: 12, completion_tokens: text.length, total_tokens: 12 + text.length },
-			});
+			return sendJson(
+				res,
+				200,
+				{
+					id: `chatcmpl-fake-${n}`,
+					object: "chat.completion",
+					created: Math.floor(Date.now() / 1000),
+					model,
+					choices: [{ index: 0, message: { role: "assistant", content: text }, finish_reason: "stop" }],
+					usage: { prompt_tokens: 12, completion_tokens: text.length, total_tokens: 12 + text.length },
+				},
+				step.headers ?? {},
+			);
 		}
 
 		if (step.closeEarly) {
@@ -408,7 +456,7 @@ const server = createServer(async (req, res) => {
 			return;
 		}
 
-		return streamCompletion(res, model, step.text ?? state.plan.text);
+		return streamCompletion(res, model, step.text ?? state.plan.text, step.headers ?? {});
 	}
 
 	if (path === "/" ) return sendJson(res, 200, { ok: true, usage: "see file header" });
@@ -473,4 +521,4 @@ process.on("SIGINT", () => {
 	setTimeout(() => process.exit(0), 300).unref();
 });
 
-export { normalizePlan, PRESETS, server };
+export { normalizePlan, normalizeUsage, PRESETS, USAGE_PATH, server };
