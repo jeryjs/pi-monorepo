@@ -178,6 +178,9 @@
           },
           "additionalProperties": false
         },
+        "quota": {
+          "$ref": "#/$defs/quotaConfig"
+        },
         "strategy": {
           "$ref": "#/$defs/rotationStrategy"
         },
@@ -319,16 +322,326 @@
         "failover",
         "round-robin",
         "stalest-first",
-        "random"
+        "random",
+        "quota-first"
       ],
       "default": "failover",
       "enumDescriptions": [
         "Stay on the current entry until it fails. This is the default and the historical behavior.",
         "Advance to the next entry at every turn boundary, spreading usage across the pool.",
         "Choose the available account whose token expires soonest. Accounts pools only; a keys pool degrades to round-robin with a warning.",
-        "Choose a uniformly random available entry at each turn boundary."
+        "Choose a uniformly random available entry at each turn boundary.",
+        "Choose the entry whose quota window resets soonest, so the allowance that is about to be discarded is spent first. Needs this pool's quota block and endpoint scope all; without a reading it behaves as round-robin."
       ],
       "description": "How the next healthy entry is selected at a turn boundary. Failure rotation still happens on top of this setting."
+    },
+    "quotaConfig": {
+      "type": "object",
+      "description": "Where this pool's quota numbers live and how to read them. Advisory only: a reading never fails a request, it only informs ordering, exhaustion checks and the footer. A pool without this block behaves exactly as before and learns about limits only from errors.",
+      "properties": {
+        "from": {
+          "oneOf": [
+            {
+              "$ref": "#/$defs/quotaSource"
+            },
+            {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/quotaSource"
+              },
+              "minItems": 1,
+              "uniqueItems": true
+            }
+          ],
+          "description": "Which sources to read. One value or a list; writing both is legal and order does not imply priority, because headers always win on freshness. Example: [\"headers\", \"endpoint\"]."
+        },
+        "endpoint": {
+          "$ref": "#/$defs/quotaEndpointConfig"
+        },
+        "headers": {
+          "type": "object",
+          "description": "Maps a short alias to a RESPONSE header name, matched case-insensitively. Buckets then reference the alias as a bare path, so one bucket can read from either source with the same spelling. Example: { \"fiveHourUsed\": \"anthropic-ratelimit-unified-5h-utilization\" } is read by a bucket as \"usedPct\": \"fiveHourUsed\".",
+          "additionalProperties": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "quotas": {
+          "type": "array",
+          "description": "The allowances this provider reports, one entry per independent window or balance. At least one.",
+          "items": {
+            "$ref": "#/$defs/quotaBucketConfig"
+          },
+          "minItems": 1
+        },
+        "status": {
+          "type": "string",
+          "description": "Footer template. Tokens are {{primary.<field>}}, {{<bucketId>.<field>}} and {{count}}, where field is one of usedPct, bar, remaining, limit, used, resetIn, resetAt, id, unit, kind, exhausted or unlimited. There are no expressions and no conditionals; an unknown token renders as an empty string.",
+          "examples": [
+            "{{primary.bar}} {{primary.usedPct}}% · {{primary.resetIn}}"
+          ]
+        },
+        "footer": {
+          "type": "boolean",
+          "default": false,
+          "description": "Render the status template as a footer line while this pool's provider is active. Off by default so a pool with quota configured stays silent until asked for."
+        }
+      },
+      "required": [
+        "from",
+        "quotas"
+      ],
+      "additionalProperties": false
+    },
+    "quotaSource": {
+      "type": "string",
+      "enum": [
+        "headers",
+        "endpoint"
+      ],
+      "enumDescriptions": [
+        "Free: read the provider's own rate-limit headers from responses keyrouter already receives. No request, no timer, no extra work on the request path.",
+        "One request per entry per TTL to a usage URL, sent with the pool entry's own credential. Required when the provider reports nothing in headers."
+      ],
+      "description": "A mechanism that can produce a quota reading."
+    },
+    "quotaEndpointConfig": {
+      "type": "object",
+      "description": "How to ask a provider for its usage numbers. Probes are fire-and-forget: a result only affects the next rotation decision, never the request that triggered it.",
+      "properties": {
+        "url": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Full URL, including the scheme. May interpolate {{env.NAME}}, {{key}} and {{credential.<path>}}.",
+          "examples": [
+            "https://api.deepseek.com/user/balance"
+          ]
+        },
+        "method": {
+          "type": "string",
+          "enum": [
+            "GET",
+            "POST"
+          ],
+          "default": "GET",
+          "description": "HTTP method for the probe."
+        },
+        "authFrom": {
+          "type": "string",
+          "enum": [
+            "key",
+            "oauth",
+            "env",
+            "none"
+          ],
+          "enumDescriptions": [
+            "Send the pool entry's API key. The default for a keys pool.",
+            "Send the pool entry's OAuth access token. The default for an accounts pool.",
+            "Send the value of the environment variable named by authEnv.",
+            "Send no credential at all, for an endpoint that is public or is authorized by headers alone."
+          ],
+          "description": "Which credential the probe sends. Default: key for a keys pool, oauth for an accounts pool — sending the wrong one is a guaranteed 401."
+        },
+        "authEnv": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Environment variable holding the credential. Required when authFrom is env."
+        },
+        "authHeader": {
+          "type": "string",
+          "minLength": 1,
+          "default": "Authorization",
+          "description": "Header the credential is placed in. Set this to match a provider that uses a non-standard header, such as Cline's."
+        },
+        "authPrefix": {
+          "type": "string",
+          "default": "Bearer ",
+          "description": "Text placed before the credential. The trailing space is significant. Use an empty string for a raw token, or \"token \" for GitHub's scheme."
+        },
+        "headers": {
+          "type": "object",
+          "description": "Extra static headers, merged over the credential header. Values may interpolate. This is where a provider's required version headers belong.",
+          "additionalProperties": {
+            "type": "string"
+          }
+        },
+        "body": {
+          "description": "JSON body for a POST probe. Strings inside it may interpolate."
+        },
+        "timeoutMs": {
+          "type": "integer",
+          "minimum": 1,
+          "default": 10000,
+          "description": "Hard cap on one probe attempt, in milliseconds. A hung provider cannot hold the slot past this."
+        },
+        "ttlMs": {
+          "type": "integer",
+          "minimum": 0,
+          "default": 60000,
+          "description": "How long a reading stays fresh, in milliseconds. One request per entry per TTL, so raising this is the cheapest way to cut cost. 0 always refreshes."
+        },
+        "scope": {
+          "type": "string",
+          "enum": [
+            "active",
+            "all"
+          ],
+          "enumDescriptions": [
+            "Probe only the entry currently in effect: one request, and the cheap mode. quota-first cannot compare entries it has never probed.",
+            "Probe every entry of the pool, which is what quota-first needs but costs one request per entry per TTL."
+          ],
+          "default": "active",
+          "description": "How much of the pool a refresh covers."
+        }
+      },
+      "required": [
+        "url"
+      ],
+      "additionalProperties": false
+    },
+    "quotaBucketConfig": {
+      "type": "object",
+      "description": "One independent allowance inside a provider: a 5-hour window, a weekly window, a money balance, a daily counter. Each bucket produces its own reading; a bucket whose fields are absent from the document produces none.",
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Stable name for this bucket, referenced by primary and by status templates.",
+          "examples": [
+            "five_hour"
+          ]
+        },
+        "primary": {
+          "type": "boolean",
+          "default": false,
+          "description": "Use this bucket for ordering, for the footer and for exhaustion checks. The first bucket is used when none is marked."
+        },
+        "kind": {
+          "type": "string",
+          "enum": [
+            "window",
+            "balance",
+            "count"
+          ],
+          "enumDescriptions": [
+            "A rolling allowance that refills. Has a reset instant, and ordering by that instant is meaningful.",
+            "Money or credits that only ever decrease. Nothing refills, so there is no reset to store and none is read.",
+            "A plain call counter with no meaningful unit, such as a daily free-request allowance."
+          ],
+          "default": "window",
+          "description": "What the bucket measures. This decides whether a reset instant exists at all, and therefore which strategies are meaningful."
+        },
+        "unit": {
+          "type": "string",
+          "enum": [
+            "percent",
+            "ratio",
+            "requests",
+            "tokens",
+            "usd",
+            "credits",
+            "count"
+          ],
+          "description": "Unit of the raw numbers, used for display and as the default for scale. Default: percent for a window, usd for a balance."
+        },
+        "used": {
+          "$ref": "#/$defs/quotaPath",
+          "description": "Where the consumed amount lives."
+        },
+        "limit": {
+          "$ref": "#/$defs/quotaPath",
+          "description": "Where the hard cap lives, when the provider reports one."
+        },
+        "remaining": {
+          "$ref": "#/$defs/quotaPath",
+          "description": "Where the remaining amount lives, when the provider reports remaining instead of used. With used or limit, a percentage is derived from it."
+        },
+        "usedPct": {
+          "$ref": "#/$defs/quotaPath",
+          "description": "Where an already-computed percentage or ratio lives. Takes precedence over a derived percentage."
+        },
+        "resetAt": {
+          "$ref": "#/$defs/quotaPath",
+          "description": "Where the instant the window refills lives. Ignored for a balance bucket, which never refills."
+        },
+        "resetFormat": {
+          "type": "string",
+          "enum": [
+            "auto",
+            "iso",
+            "epochSec",
+            "epochMs",
+            "duration",
+            "date"
+          ],
+          "enumDescriptions": [
+            "Try every format, most specific first. The default.",
+            "ISO 8601, such as 2026-01-15T10:00:00Z.",
+            "Seconds since the epoch, as a number or a string.",
+            "Milliseconds since the epoch, as a number or a string.",
+            "A Go-style duration, which is a DELTA from now rather than an instant: 6m0s, 1m2.4s, 20ms.",
+            "A bare calendar date such as 2026-01-15, meaning local midnight."
+          ],
+          "default": "auto",
+          "description": "How the reset value is encoded. Only needed when auto guesses wrong, which happens when a provider sends a bare number whose unit is ambiguous."
+        },
+        "scale": {
+          "type": "string",
+          "enum": [
+            "ratio",
+            "percent"
+          ],
+          "enumDescriptions": [
+            "A bare 0-1 ratio, multiplied by 100 for display.",
+            "An already-percent value, clamped to 0-100."
+          ],
+          "description": "Whether a bare percentage/ratio value is a 0-1 fraction or a 0-100 percentage. Default: ratio when unit is ratio, percent otherwise. Set it explicitly when providers disagree with their own unit."
+        },
+        "unlimited": {
+          "$ref": "#/$defs/quotaPath",
+          "description": "Resolves truthy when the plan has no cap. An unlimited bucket never benches the entry and renders as unlimited."
+        },
+        "exhausted": {
+          "$ref": "#/$defs/quotaPath",
+          "description": "Resolves truthy when the provider itself says the allowance is spent. Only this, and only while a reset instant is known, can exclude the entry from rotation."
+        },
+        "pick": {
+          "type": "object",
+          "description": "For a path that resolves to an array, keep only the elements whose properties equal these values. Used to select one element of a list, such as DeepSeek's balance_infos keyed by currency. Property equality only; no other operator exists.",
+          "additionalProperties": {
+            "type": [
+              "string",
+              "number"
+            ]
+          },
+          "examples": [
+            {
+              "currency": "USD"
+            }
+          ]
+        }
+      },
+      "required": [
+        "id"
+      ],
+      "additionalProperties": false
+    },
+    "quotaPath": {
+      "oneOf": [
+        {
+          "type": "string",
+          "minLength": 1
+        },
+        {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          },
+          "minItems": 1
+        }
+      ],
+      "description": "A reference to one value in a document: a dotted path with optional [n] indexing, or a list of paths tried in order where the first that resolves wins. The list form is what lets one bucket read from either source, e.g. [\"five_hour.resets_at\", \"fiveHourReset\"]. A malformed path or a null in the chain is a miss, never an error."
     },
     "notificationLevel": {
       "type": "string",

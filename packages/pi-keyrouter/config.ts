@@ -31,7 +31,7 @@
 //   "overloadedCooldownMs": 30000,
 //   "notifications": "all",  // "all" | "quiet" | "silent" — status-line volume
 //   "strategy": "failover"  // per-provider: "failover" | "round-robin" |
-//                           //   "stalest-first" | "random" — see README
+//                           //   "stalest-first" | "random" | "quota-first"
 // }
 //
 // Schema — OAuth account pool (mutually exclusive with `keys`):
@@ -46,7 +46,7 @@
 //       ],
 //       "rotateOnQuota": true,
 //       "strategy": "stalest-first" // per-provider: "failover" | "round-robin" |
-//                               //   "stalest-first" | "random" — see README
+//                               //   "stalest-first" | "random" | "quota-first"
 //     }
 //   ]
 // }
@@ -89,6 +89,14 @@ import type {
 	OAuthCredential,
 	PoolKind,
 	ProviderConfig as ProviderPool,
+	QuotaBucketConfig,
+	QuotaConfig,
+	QuotaEndpointConfig,
+	QuotaKind,
+	QuotaPath,
+	QuotaResetFormat,
+	QuotaSource,
+	QuotaUnit,
 	RotationTriggerReason,
 	RotationTriggers,
 	RotationStrategy,
@@ -975,7 +983,30 @@ export const STRATEGIES: ReadonlySet<string> = new Set([
 	"round-robin",
 	"stalest-first",
 	"random",
+	"quota-first",
 ]);
+
+/**
+ * True when a `quota` block can only ever read ONE entry: the endpoint is its
+ * sole source and that endpoint keeps the default `scope: "active"`.
+ *
+ * `pickQuotaFirst` ranks an entry with no reading last (an unknown allowance is
+ * not urgent), so in this shape the entry that was probed — the one in effect —
+ * keeps winning and the pool never spreads. A `headers` source reads the
+ * response of whatever request is already being made, so a block with one is
+ * never blind, and `scope: "all"` sweeps the pool by definition.
+ */
+function quotaFirstSeesOneEntry(quota: QuotaConfig | undefined): boolean {
+	if (quota === undefined) return false;
+	// `from` is normalized to a list, but the type allows the single-value form.
+	const sources = typeof quota.from === "string" ? [quota.from] : quota.from;
+	if (sources.length !== 1 || sources[0] !== "endpoint") return false;
+	// `normalizeQuota` drops the source when the endpoint cannot produce a request,
+	// so this only fires for a hand-built block — where nothing is probed at all and
+	// "scope is active" would be the wrong thing to say.
+	if (quota.endpoint === undefined) return false;
+	return quota.endpoint.scope !== "all";
+}
 
 /**
  * Resolve a pool's `strategy`. The default is "failover" — the historical
@@ -983,12 +1014,32 @@ export const STRATEGIES: ReadonlySet<string> = new Set([
  * whose owner did not ask for it. `stalest-first` orders accounts by token
  * expiry, which a `keys` pool does not have; rather than silently keeping the
  * default, it degrades to the closest intent (spread usage) with a warning.
+ *
+ * `quota-first` orders entries by the provider's OWN reset instant, not by a
+ * token, so it is meaningful on BOTH pool kinds — `stalest-first`'s keys-pool
+ * objection never applies to it. What it needs instead is a `quota` block, so
+ * `opts.hasQuota` is what gates it; a pool without one degrades to
+ * "round-robin" for the same reason as above: the requested ordering cannot be
+ * computed, so spread the load instead.
+ *
+ * A block is necessary but not sufficient: the ordering compares entries, so it
+ * needs a reading for EVERY entry. When the block reads the endpoint only and
+ * that endpoint keeps the default `scope: "active"`, just the entry in effect is
+ * ever probed — the rest rank last for want of a reading, which pins the pool to
+ * that one entry. That configuration is NOT degraded here: it is legal, and
+ * widening the scope costs one request per entry, so a pool may well sit on it
+ * while its owner decides. It warns instead, because the strategy quietly doing
+ * the opposite of its purpose is not something a user can be left to discover.
+ *
+ * `opts.quota` is the block itself, carried so the warning above can read its
+ * sources; `opts.hasQuota` stays for callers that only know presence.
  */
 export function normalizeStrategy(
 	raw: unknown,
 	kind: PoolKind,
 	poolName: string,
 	warnings: string[],
+	opts?: { hasQuota?: boolean; quota?: QuotaConfig },
 ): RotationStrategy {
 	if (raw === undefined) return "failover";
 	if (typeof raw === "string" && STRATEGIES.has(raw)) {
@@ -998,10 +1049,24 @@ export function normalizeStrategy(
 			);
 			return "round-robin";
 		}
+		// The block itself answers presence too, so a caller holding the block need
+		// not repeat `hasQuota`; an explicit `false` still wins.
+		const hasQuota = opts?.hasQuota ?? (opts?.quota !== undefined);
+		if (raw === "quota-first" && !hasQuota) {
+			warnings.push(
+				`"${poolName}": "quota-first" orders entries by a quota reading, but this pool declares no "quota" block — using "round-robin".`,
+			);
+			return "round-robin";
+		}
+		if (raw === "quota-first" && quotaFirstSeesOneEntry(opts?.quota)) {
+			warnings.push(
+				`"${poolName}": "quota-first" orders entries by a quota reading, but "quota.endpoint.scope" is "active", so only the entry in effect is ever probed and every other entry ranks last without a reading — set "quota.endpoint.scope" to "all", or read the "headers" source, to order the whole pool.`,
+			);
+		}
 		return raw as RotationStrategy;
 	}
 	warnings.push(
-		`"${poolName}": ${JSON.stringify(raw)} is not one of "failover", "round-robin", "stalest-first", "random" — using "failover".`,
+		`"${poolName}": ${JSON.stringify(raw)} is not one of "failover", "round-robin", "stalest-first", "random", "quota-first" — using "failover".`,
 	);
 	return "failover";
 }
@@ -1063,6 +1128,532 @@ export function normalizeRotationTriggers(
 	return Object.keys(triggers).length > 0 ? triggers : undefined;
 }
 
+/** Sources a quota block may read from. */
+const QUOTA_SOURCES: ReadonlySet<string> = new Set(["headers", "endpoint"]);
+/** Closed enums of a quota block: every one of them has a documented default. */
+const QUOTA_KINDS: ReadonlySet<string> = new Set(["window", "balance", "count"]);
+const QUOTA_UNITS: ReadonlySet<string> = new Set([
+	"percent",
+	"ratio",
+	"requests",
+	"tokens",
+	"usd",
+	"credits",
+	"count",
+]);
+const QUOTA_RESET_FORMATS: ReadonlySet<string> = new Set([
+	"auto",
+	"iso",
+	"epochSec",
+	"epochMs",
+	"duration",
+	"date",
+]);
+const QUOTA_SCALES: ReadonlySet<string> = new Set(["ratio", "percent"]);
+const QUOTA_METHODS: ReadonlySet<string> = new Set(["GET", "POST"]);
+const QUOTA_AUTH_FROM: ReadonlySet<string> = new Set(["key", "oauth", "env", "none"]);
+const QUOTA_SCOPES: ReadonlySet<string> = new Set(["active", "all"]);
+
+/** The bucket fields that hold a path into a document or a header map. */
+const QUOTA_PATH_FIELDS = [
+	"used",
+	"limit",
+	"remaining",
+	"usedPct",
+	"resetAt",
+	"unlimited",
+	"exhausted",
+] as const;
+
+/**
+ * Longest probe a config may ask for. A probe that outlives the turn it was
+ * started for is a leaked socket and nothing else, so the cap is enforced here
+ * rather than trusted to the user's number.
+ */
+const MAX_QUOTA_TIMEOUT_MS = 60_000;
+
+/**
+ * Validate one closed enum field of a quota block.
+ *
+ * An invalid value is OMITTED rather than fatal: every one of these fields has a
+ * documented default that the reader applies for an absent value (`kind`
+ * "window", `resetFormat` "auto", `method` "GET", `scope` "active", `unit` and
+ * `authFrom` derived from the pool), so a typo costs the user one behavior
+ * instead of the whole pool's usage numbers.
+ */
+function quotaEnum<T extends string>(
+	value: unknown,
+	label: string,
+	allowed: ReadonlySet<string>,
+	poolName: string,
+	warnings: string[],
+): T | undefined {
+	if (value === undefined) return undefined;
+	if (typeof value === "string" && allowed.has(value)) return value as T;
+	const options = [...allowed].map((option) => JSON.stringify(option)).join(", ");
+	warnings.push(`"${poolName}": "${label}" is not one of ${options} — using the default.`);
+	return undefined;
+}
+
+/**
+ * Validate one `QuotaPath`: a dotted path, or a list of fallbacks tried in
+ * order (the first that resolves wins).
+ *
+ * A blank path is dropped instead of stored: it would resolve nothing and the
+ * bucket would report a fake zero, which is worse than reporting nothing at all.
+ */
+function normalizeQuotaPath(
+	value: unknown,
+	label: string,
+	poolName: string,
+	warnings: string[],
+): QuotaPath | undefined {
+	if (value === undefined) return undefined;
+	if (typeof value === "string") {
+		const trimmed = value.trim();
+		if (trimmed) return trimmed;
+		warnings.push(`"${poolName}": "${label}" is an empty path — ignored.`);
+		return undefined;
+	}
+	if (Array.isArray(value)) {
+		const paths: string[] = [];
+		let dropped = 0;
+		for (const entry of value) {
+			if (typeof entry !== "string" || !entry.trim()) {
+				dropped++;
+				warnings.push(`"${poolName}": "${label}" contains a non-string or empty path — ignored.`);
+				continue;
+			}
+			paths.push(entry.trim());
+		}
+		if (paths.length === 0) {
+			if (dropped === 0) warnings.push(`"${poolName}": "${label}" is an empty list — ignored.`);
+			return undefined;
+		}
+		return paths;
+	}
+	warnings.push(`"${poolName}": "${label}" must be a string or an array of strings — ignored.`);
+	return undefined;
+}
+
+/**
+ * Validate a `Record<string, string>`: a header alias map (`quota.headers`) or
+ * a set of static probe headers (`endpoint.headers`). An empty value is dropped
+ * — it would send a header with no name or no content.
+ */
+function normalizeQuotaStringMap(
+	value: unknown,
+	label: string,
+	poolName: string,
+	warnings: string[],
+): Record<string, string> | undefined {
+	if (value === undefined) return undefined;
+	if (typeof value !== "object" || value === null || Array.isArray(value)) {
+		warnings.push(`"${poolName}": "${label}" must be an object of string values — ignored.`);
+		return undefined;
+	}
+	const map: Record<string, string> = {};
+	let dropped = 0;
+	for (const [key, entry] of Object.entries(value as Record<string, unknown>)) {
+		if (typeof entry !== "string" || !entry.trim()) {
+			dropped++;
+			warnings.push(`"${poolName}": "${label}.${key}" must be a non-empty string — ignored.`);
+			continue;
+		}
+		map[key] = entry.trim();
+	}
+	if (Object.keys(map).length === 0) {
+		if (dropped === 0) warnings.push(`"${poolName}": "${label}" is empty — ignored.`);
+		return undefined;
+	}
+	return map;
+}
+
+/**
+ * Validate a bucket's `pick`: which property of an array element must hold which
+ * value, so one element can be selected out of a list (DeepSeek's
+ * `balance_infos` keyed by currency, Gemini's `buckets` keyed by model id).
+ */
+function normalizeQuotaPick(
+	value: unknown,
+	label: string,
+	poolName: string,
+	warnings: string[],
+): Record<string, string | number> | undefined {
+	if (value === undefined) return undefined;
+	if (typeof value !== "object" || value === null || Array.isArray(value)) {
+		warnings.push(`"${poolName}": "${label}" must be an object — ignored.`);
+		return undefined;
+	}
+	const pick: Record<string, string | number> = {};
+	let dropped = 0;
+	for (const [key, entry] of Object.entries(value as Record<string, unknown>)) {
+		if (typeof entry === "string" || (typeof entry === "number" && Number.isFinite(entry))) {
+			pick[key] = entry;
+			continue;
+		}
+		dropped++;
+		warnings.push(`"${poolName}": "${label}.${key}" must be a string or a number — ignored.`);
+	}
+	if (Object.keys(pick).length === 0) {
+		if (dropped === 0) warnings.push(`"${poolName}": "${label}" is empty — ignored.`);
+		return undefined;
+	}
+	return pick;
+}
+
+/**
+ * Validate `quota.endpoint`.
+ *
+ * Returns `undefined` when the block cannot produce a request at all (missing
+ * `url`, wrong shape), which is the caller's signal to drop the "endpoint"
+ * source: keeping a source that probes nothing would only turn every probe into
+ * a mystery failure. Every other field degrades in place.
+ */
+function normalizeQuotaEndpoint(
+	value: unknown,
+	poolName: string,
+	warnings: string[],
+): QuotaEndpointConfig | undefined {
+	if (typeof value !== "object" || value === null || Array.isArray(value)) {
+		warnings.push(`"${poolName}": "quota.endpoint" must be an object — ignored.`);
+		return undefined;
+	}
+	const input = value as Record<string, unknown>;
+	const url = typeof input.url === "string" ? input.url.trim() : "";
+	if (!url) {
+		warnings.push(`"${poolName}": "quota.endpoint.url" must be a non-empty string — ignored.`);
+		return undefined;
+	}
+
+	const endpoint: QuotaEndpointConfig = { url };
+
+	const method = quotaEnum<"GET" | "POST">(
+		input.method,
+		"quota.endpoint.method",
+		QUOTA_METHODS,
+		poolName,
+		warnings,
+	);
+	if (method !== undefined) endpoint.method = method;
+	const authFrom = quotaEnum<"key" | "oauth" | "env" | "none">(
+		input.authFrom,
+		"quota.endpoint.authFrom",
+		QUOTA_AUTH_FROM,
+		poolName,
+		warnings,
+	);
+	if (authFrom !== undefined) endpoint.authFrom = authFrom;
+	const scope = quotaEnum<"active" | "all">(
+		input.scope,
+		"quota.endpoint.scope",
+		QUOTA_SCOPES,
+		poolName,
+		warnings,
+	);
+	if (scope !== undefined) endpoint.scope = scope;
+
+	if (input.authEnv !== undefined) {
+		if (typeof input.authEnv === "string" && input.authEnv.trim()) {
+			endpoint.authEnv = input.authEnv.trim();
+		} else {
+			warnings.push(`"${poolName}": "quota.endpoint.authEnv" must be a non-empty string — ignored.`);
+		}
+	}
+	if (input.authHeader !== undefined) {
+		if (typeof input.authHeader === "string" && input.authHeader.trim()) {
+			endpoint.authHeader = input.authHeader.trim();
+		} else {
+			warnings.push(
+				`"${poolName}": "quota.endpoint.authHeader" must be a non-empty string — ignored.`,
+			);
+		}
+	}
+	if (input.authPrefix !== undefined) {
+		// NOT trimmed: an empty prefix is a real setting (send the credential raw),
+		// and the default carries a significant trailing space ("Bearer ").
+		if (typeof input.authPrefix === "string") {
+			endpoint.authPrefix = input.authPrefix;
+		} else {
+			warnings.push(`"${poolName}": "quota.endpoint.authPrefix" must be a string — ignored.`);
+		}
+	}
+	if (endpoint.authFrom === "env" && endpoint.authEnv === undefined) {
+		warnings.push(
+			`"${poolName}": "quota.endpoint.authFrom" is "env" but "authEnv" names no variable — the probe cannot send a credential.`,
+		);
+	}
+
+	const headers = normalizeQuotaStringMap(
+		input.headers,
+		"quota.endpoint.headers",
+		poolName,
+		warnings,
+	);
+	if (headers !== undefined) endpoint.headers = headers;
+
+	if (input.body !== undefined) {
+		if (endpoint.method === "POST") {
+			endpoint.body = input.body;
+		} else {
+			warnings.push(
+				`"${poolName}": "quota.endpoint.body" is only sent with method "POST" — ignored.`,
+			);
+		}
+	}
+
+	if (input.timeoutMs !== undefined) {
+		const timeout = input.timeoutMs;
+		if (typeof timeout !== "number" || !Number.isFinite(timeout) || timeout <= 0) {
+			warnings.push(
+				`"${poolName}": "quota.endpoint.timeoutMs" must be a positive number — using the default.`,
+			);
+		} else if (timeout > MAX_QUOTA_TIMEOUT_MS) {
+			warnings.push(
+				`"${poolName}": "quota.endpoint.timeoutMs" is ${timeout}, above the ${MAX_QUOTA_TIMEOUT_MS} ms cap — clamped.`,
+			);
+			endpoint.timeoutMs = MAX_QUOTA_TIMEOUT_MS;
+		} else {
+			endpoint.timeoutMs = timeout;
+		}
+	}
+
+	if (input.ttlMs !== undefined) {
+		const ttl = input.ttlMs;
+		if (typeof ttl !== "number" || !Number.isFinite(ttl) || ttl < 0) {
+			warnings.push(
+				`"${poolName}": "quota.endpoint.ttlMs" must be a non-negative number — using the default.`,
+			);
+		} else {
+			endpoint.ttlMs = ttl;
+		}
+	}
+
+	return endpoint;
+}
+
+/**
+ * Validate a pool's `quota` block.
+ *
+ * Same rule as `normalizeRotationTriggers`: never throw, and never take the pool
+ * down over a typo. A malformed FIELD is dropped or defaulted, a bucket that
+ * reads no metric is dropped, and a block left with no usable source or no
+ * usable bucket is ignored entirely — the pool then learns about its limits from
+ * 429s alone, exactly as it did before this feature existed.
+ *
+ * The asymmetry is deliberate: a bucket cost the user real thought to write, so
+ * a bad `kind`/`unit`/`resetFormat`/`scale` falls back to its documented default
+ * and the bucket survives; a path that resolves nothing is dropped, because a
+ * bucket cannot report anything useful without one.
+ */
+export function normalizeQuota(
+	raw: unknown,
+	poolName: string,
+	warnings: string[],
+): QuotaConfig | undefined {
+	if (raw === undefined) return undefined;
+	if (typeof raw !== "object" || raw === null || Array.isArray(raw)) {
+		warnings.push(`"${poolName}": "quota" must be an object — ignored.`);
+		return undefined;
+	}
+	const input = raw as Record<string, unknown>;
+
+	// Sources. `from` is the one field with no default: a block that does not say
+	// WHERE its numbers come from cannot be guessed at.
+	const declared = typeof input.from === "string" ? [input.from] : input.from;
+	if (!Array.isArray(declared)) {
+		warnings.push(
+			`"${poolName}": "quota.from" must be "headers", "endpoint" or a list of them — the quota block is ignored.`,
+		);
+		return undefined;
+	}
+	const sources: QuotaSource[] = [];
+	for (const entry of declared) {
+		if (typeof entry === "string" && QUOTA_SOURCES.has(entry)) {
+			// Deduped: the reader resolves a source once, so a duplicate could only
+			// show up as a doubled probe.
+			const source = entry as QuotaSource;
+			if (!sources.includes(source)) sources.push(source);
+			continue;
+		}
+		warnings.push(
+			`"${poolName}": "quota.from" contains ${JSON.stringify(entry)}, which is not "headers" or "endpoint" — ignored.`,
+		);
+	}
+	if (sources.length === 0) {
+		warnings.push(`"${poolName}": "quota.from" names no usable source — the quota block is ignored.`);
+		return undefined;
+	}
+
+	let endpoint: QuotaEndpointConfig | undefined;
+	if (sources.includes("endpoint")) {
+		endpoint = normalizeQuotaEndpoint(input.endpoint, poolName, warnings);
+		if (endpoint === undefined) {
+			warnings.push(
+				`"${poolName}": "quota.from" includes "endpoint" but the endpoint is unusable — dropping that source.`,
+			);
+			sources.splice(sources.indexOf("endpoint"), 1);
+		}
+	} else if (input.endpoint !== undefined) {
+		warnings.push(
+			`"${poolName}": "quota.endpoint" is set but "quota.from" does not include "endpoint" — ignored.`,
+		);
+	}
+
+	// The headers map is not decoration: bucket paths address the ALIASES it
+	// declares, so without it the source can resolve exactly nothing.
+	let headers: Record<string, string> | undefined;
+	if (sources.includes("headers")) {
+		headers = normalizeQuotaStringMap(input.headers, "quota.headers", poolName, warnings);
+		if (headers === undefined) {
+			warnings.push(
+				`"${poolName}": "quota.from" includes "headers" but "quota.headers" maps no header name — dropping that source.`,
+			);
+			sources.splice(sources.indexOf("headers"), 1);
+		}
+	} else if (input.headers !== undefined) {
+		warnings.push(
+			`"${poolName}": "quota.headers" is set but "quota.from" does not include "headers" — ignored.`,
+		);
+	}
+
+	const declaredBuckets = input.quotas;
+	if (!Array.isArray(declaredBuckets) || declaredBuckets.length === 0) {
+		warnings.push(
+			`"${poolName}": "quota.quotas" must be a non-empty array — the quota block is ignored.`,
+		);
+		return undefined;
+	}
+
+	const quotas: QuotaBucketConfig[] = [];
+	const seenIds = new Set<string>();
+	// The primary bucket orders the pool and fills the footer. Tracked by id so a
+	// second `primary: true` can name the one that already won.
+	let primaryId: string | undefined;
+
+	for (let index = 0; index < declaredBuckets.length; index++) {
+		const element = declaredBuckets[index];
+		const where = `quota.quotas[${index}]`;
+		if (typeof element !== "object" || element === null || Array.isArray(element)) {
+			warnings.push(`"${poolName}": "${where}" must be an object — dropped.`);
+			continue;
+		}
+		const entry = element as Record<string, unknown>;
+		const id = typeof entry.id === "string" ? entry.id.trim() : "";
+		if (id === "") {
+			warnings.push(`"${poolName}": "${where}" needs a non-empty "id" — dropped.`);
+			continue;
+		}
+
+		const bucket: QuotaBucketConfig = { id };
+		const kind = quotaEnum<QuotaKind>(entry.kind, `${where}.kind`, QUOTA_KINDS, poolName, warnings);
+		if (kind !== undefined) bucket.kind = kind;
+		const unit = quotaEnum<QuotaUnit>(entry.unit, `${where}.unit`, QUOTA_UNITS, poolName, warnings);
+		if (unit !== undefined) bucket.unit = unit;
+		const resetFormat = quotaEnum<QuotaResetFormat>(
+			entry.resetFormat,
+			`${where}.resetFormat`,
+			QUOTA_RESET_FORMATS,
+			poolName,
+			warnings,
+		);
+		if (resetFormat !== undefined) bucket.resetFormat = resetFormat;
+		const scale = quotaEnum<"ratio" | "percent">(
+			entry.scale,
+			`${where}.scale`,
+			QUOTA_SCALES,
+			poolName,
+			warnings,
+		);
+		if (scale !== undefined) bucket.scale = scale;
+
+		for (const field of QUOTA_PATH_FIELDS) {
+			const path = normalizeQuotaPath(entry[field], `${where}.${field}`, poolName, warnings);
+			if (path !== undefined) bucket[field] = path;
+		}
+
+		const pick = normalizeQuotaPick(entry.pick, `${where}.pick`, poolName, warnings);
+		if (pick !== undefined) bucket.pick = pick;
+
+		if (
+			bucket.used === undefined &&
+			bucket.limit === undefined &&
+			bucket.remaining === undefined &&
+			bucket.usedPct === undefined
+		) {
+			// A bucket with no metric is a name and a reset instant with nothing to
+			// measure: it can neither be ordered by nor displayed.
+			warnings.push(
+				`"${poolName}": "${where}" (id "${id}") names no "used", "limit", "remaining" or "usedPct" path — dropped.`,
+			);
+			continue;
+		}
+
+		if (seenIds.has(id)) {
+			warnings.push(
+				`"${poolName}": "${where}" repeats id "${id}" — dropped, the first bucket with this id is kept.`,
+			);
+			continue;
+		}
+		seenIds.add(id);
+
+		if (entry.primary === true) {
+			if (primaryId !== undefined) {
+				// Demoted, not dropped: the bucket keeps a reading the status line can
+				// still show, it just no longer orders the pool.
+				warnings.push(
+					`"${poolName}": "${where}" sets "primary" but "${primaryId}" is already the primary bucket — ignoring.`,
+				);
+			} else {
+				primaryId = id;
+				bucket.primary = true;
+			}
+		} else if (entry.primary !== undefined && entry.primary !== false) {
+			warnings.push(`"${poolName}": "${where}.primary" must be true or false — ignored.`);
+		}
+
+		quotas.push(bucket);
+	}
+
+	if (quotas.length === 0) {
+		warnings.push(
+			`"${poolName}": "quota.quotas" has no usable bucket — the quota block is ignored.`,
+		);
+		return undefined;
+	}
+
+	// Presentation only: a bad `status` or `footer` costs the footer line, never a
+	// reading.
+	let status: string | undefined;
+	if (input.status !== undefined) {
+		if (typeof input.status === "string" && input.status.trim()) {
+			status = input.status.trim();
+		} else {
+			warnings.push(`"${poolName}": "quota.status" must be a non-empty string — ignored.`);
+		}
+	}
+	let footer: boolean | undefined;
+	if (input.footer !== undefined) {
+		if (typeof input.footer === "boolean") {
+			footer = input.footer;
+		} else {
+			warnings.push(`"${poolName}": "quota.footer" must be true or false — ignored.`);
+		}
+	}
+
+	// Decided last, not at the first drop: a source removed further down must be
+	// able to leave the block with nothing to read, which is the same outcome as
+	// a `from` that never named one.
+	if (sources.length === 0) {
+		warnings.push(
+			`"${poolName}": "quota.from" has no usable source left — the quota block is ignored.`,
+		);
+		return undefined;
+	}
+
+	return { from: sources, endpoint, headers, quotas, status, footer };
+}
+
 function normalize(input: Partial<KeyRouterConfig>): KeyRouterConfig {
 	const warnings: string[] = [];
 	const providers: ProviderPool[] = [];
@@ -1084,6 +1675,9 @@ function normalize(input: Partial<KeyRouterConfig>): KeyRouterConfig {
 		const hasKeys = Array.isArray(raw.keys);
 		const hasAccounts = Array.isArray(raw.accounts);
 		const rotationTriggers = normalizeRotationTriggers(raw.rotationTriggers, raw.name, warnings);
+		// Computed once per pool and attached to whichever pool object the branches
+		// below build — see ProviderConfig.quota.
+		const quota = normalizeQuota(raw.quota, raw.name, warnings);
 
 		if (hasKeys && hasAccounts) {
 			warnings.push(
@@ -1129,7 +1723,11 @@ function normalize(input: Partial<KeyRouterConfig>): KeyRouterConfig {
 				kind: "keys" satisfies PoolKind,
 				takeoverOAuth: raw.takeoverOAuth === true,
 				rotationTriggers,
-				strategy: normalizeStrategy(raw.strategy, "keys" satisfies PoolKind, raw.name, warnings),
+				strategy: normalizeStrategy(raw.strategy, "keys" satisfies PoolKind, raw.name, warnings, {
+					hasQuota: quota !== undefined,
+					quota,
+				}),
+				quota,
 				sweepRefresh: false,
 				leases: raw.leases !== false,
 				active: typeof raw.active === "string" ? raw.active : undefined,
@@ -1178,7 +1776,11 @@ function normalize(input: Partial<KeyRouterConfig>): KeyRouterConfig {
 				// limit is exactly when the next account is wanted. Default true.
 			rotateOnQuota: raw.rotateOnQuota !== false,
 				rotationTriggers,
-			strategy: normalizeStrategy(raw.strategy, "oauth" satisfies PoolKind, raw.name, warnings),
+			strategy: normalizeStrategy(raw.strategy, "oauth" satisfies PoolKind, raw.name, warnings, {
+				hasQuota: quota !== undefined,
+				quota,
+			}),
+			quota,
 			// The idle-account sweep is opt-in per pool. Off unless the config
 			// says so: see TODO.md for what still has to be fixed before it can be
 			// recommended.
