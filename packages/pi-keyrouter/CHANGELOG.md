@@ -18,7 +18,35 @@ from the repository history directly.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and the project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [1.11.0] — 2026-12-03
+
+### Added
+
+- **Quota readings, and the `quota-first` strategy.** A pool can declare where its usage numbers live,
+  and keyrouter uses them for ordering, exhaustion checks and an optional footer line. There are two
+  sources: `"headers"` reads a provider's own rate-limit headers from responses keyrouter already
+  receives — free, not a single extra request — while `"endpoint"` asks a usage URL once per entry per
+  TTL, for providers that report nothing in headers (tokenharbor, Anthropic's OAuth usage endpoint,
+  OpenRouter, DeepSeek, GitHub Copilot, or anything OpenAI-compatible via its headers; a failing
+  endpoint is retried on that TTL, not once per turn). A pool declares one or more buckets — 5-hour and
+  weekly windows, money balances, daily counters — as paths into the provider's own JSON, so an
+  undocumented endpoint is fixed by editing JSON rather than by waiting for a release. Declaring both
+  sources merges their readings **bucket by bucket**: a reading updates only the buckets it reported, a
+  bucket only the other source knows survives with its own age and its own provenance, and so the
+  narrow-but-fresh header number and the complete-but-older endpoint number are both kept. The new
+  `"quota-first"` strategy serves the entry whose allowance is most urgent to spend (the window that
+  resets soonest, or the largest balance), preserving fresh quota, and degrades to round-robin while it
+  has no reading; it warns — without changing the strategy — when a pool's block can only ever read one
+  entry (an `endpoint`-only block on the default `scope: "active"`). Exhaustion is narrow by design:
+  only the primary bucket can bench an entry — and only when that reading actually reported it — an
+  `unlimited` bucket never does, a `limit` of `0` never does, and the bench ends at the provider's
+  reported reset, capped at 15 minutes.
+  `"footer": true` keeps the reading visible while that provider is active — with no explicit
+  `status`, the template adapts to a bucket that reports only `remaining` — and
+  `/keyrouter quota [provider] [--all]` prints what each entry has left, marking any reading older than
+  the pool's TTL `(stale)`. A pool with no `quota` block is untouched: nothing in this feature reaches
+  the network, allocates state or schedules a probe until a config asks for it, and a reading never
+  delays or fails a request.
 
 ## [1.10.0] — 2026-11-29
 
@@ -657,7 +685,8 @@ The last release of the original line, and the version this fork started from.
   `rate-limited` or `unauthorized` with a cooldown, plus clearing the override
   and surfacing the real error once all keys are exhausted.
 
-[Unreleased]: https://github.com/jeryjs/pi-keyrouter/compare/v1.10.0...HEAD
+[Unreleased]: https://github.com/jeryjs/pi-monorepo/compare/pi-keyrouter@1.11.0...HEAD
+[1.11.0]: https://github.com/jeryjs/pi-monorepo/compare/pi-keyrouter@1.10.0...pi-keyrouter@1.11.0
 [1.10.0]: https://github.com/jeryjs/pi-keyrouter/compare/v1.9.0...v1.10.0
 [1.9.0]: https://github.com/jeryjs/pi-keyrouter/compare/v1.8.0...v1.9.0
 [1.8.0]: https://github.com/jeryjs/pi-keyrouter/compare/v1.7.0...v1.8.0

@@ -2,7 +2,7 @@
 node_modules/
 .pnpm-store/
 .yarn/
-bun.lockb
+bun.lock
 
 # Build output
 dist/
