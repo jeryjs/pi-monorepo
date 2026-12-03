@@ -15,18 +15,22 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { createServer } from "node:http";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, readdirSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import type { Duplex } from "node:stream";
 import type { AudioSink, NativeTransportOptions, WakeEngineStatus } from "../audio/native.ts";
 import { acceptWebSocket } from "./ws-server.ts";
 import type { WebSocketPeer } from "./ws-server.ts";
-import { VoiceController } from "../controller.ts";
+import { VoiceBusyError, VoiceController } from "../controller.ts";
+import type { VoiceControllerOptions } from "../controller.ts";
+import { LiveSession } from "../live/session.ts";
 import type { VoiceAnswerResult } from "../question.ts";
 import { DEFAULT_VOICE_CONFIG, patchVoiceConfig } from "../config.ts";
 import type { VoiceConfig } from "../config.ts";
-import { readLock } from "../lock.ts";
+import { clearTakeoverRequest, readLock } from "../lock.ts";
+import { agentDir } from "../keychain.ts";
 
 // ---------------------------------------------------------------------------
 // scratch environment: never touch the developer's real lock/state files
@@ -325,6 +329,9 @@ class SilentAudio implements AudioSink {
  * Build a controller whose audio side is the silent sink. Every test uses this:
  * a real transport would open a microphone and feed ambient noise into the idle
  * gate, which is exactly what these tests want to control.
+ *
+ * `options` is spread last so a test can tighten a timing (e.g. `takeoverWaitMs`)
+ * without threading another positional argument through every call site.
  */
 function makeController(
     api: ExtensionAPI,
@@ -941,9 +948,52 @@ const holder = spawn(process.execPath, [
 
 await until(() => readLock(cwd)?.pid === holder.pid, "child process to take the lock");
 
-const rival = makeController(makePi().api, makeCtx(), makeConfig());
-await assert.rejects(() => rival.start(), /already running in this workspace/i);
-ok("a second Pi process in the same workspace refuses to duplicate the session");
+/*
+ * The holder above is a bare lock: it never runs a controller, so it cannot answer a
+ * switch request. That used to be reported as "already running in this workspace",
+ * which was a dead end — the second session had no way to ask, and the first had no
+ * way to be asked. `/voice on` now writes a request file and waits for the owner, so
+ * the honest outcome here is a *timeout*: the request was made, nobody honoured it,
+ * and the message says what to do. A short `takeoverWaitMs` keeps the suite fast; the
+ * product waits 8 s because the owner's tick is 2 s.
+ */
+const rival = makeController(makePi().api, makeCtx(), makeConfig(), undefined, undefined, undefined, {
+    takeoverWaitMs: 600,
+});
+const rivalBase = live.connections.length;
+
+await assert.rejects(
+    () => rival.start(),
+    (error: unknown) => {
+        assert.ok(error instanceof VoiceBusyError, "the refusal is a VoiceBusyError, not a bare Error");
+        assert.equal(error.reason, "takeover-timeout", "the request was made and timed out, rather than a flat 'busy'");
+        assert.equal(error.ownerPid, holder.pid, "the refusal names the pid that holds voice");
+        assert.match(error.message, /still held by another Pi session/);
+        assert.match(error.message, new RegExp(`\\(pid ${holder.pid}\\)`));
+        assert.match(error.message, /did not answer the switch request/);
+        // Actionable, not a stack trace: the remedy is a slash command in the other
+        // session, and the message *is* the notice the caller renders.
+        assert.match(error.message, /Run \/voice off there, then \/voice on here/);
+
+        return true;
+    },
+);
+
+// Not vacuous: the second process is refused while the lock is still the holder's,
+// and it never got as far as dialling a second Live socket for the same workspace.
+assert.equal(rival.running, false, "the refused session is not running");
+assert.equal(readLock(cwd)?.pid, holder.pid, "the foreign holder still owns the lock");
+assert.equal(live.connections.length, rivalBase, "the refused session opened no Live socket");
+
+// The asker gave up, so it must withdraw its request. Left on disk, an owner that was
+// merely slow to answer would still honour it (up to its 60 s expiry) and stop its own
+// voice for a caller that is no longer there.
+assert.deepEqual(
+    readdirSync(agentDir()).filter((name) => name.endsWith(".takeover")),
+    [],
+    "a timed-out switch withdraws its handover request",
+);
+ok("a second Pi process in the same workspace cannot duplicate the session");
 
 holder.kill();
 await until(() => {
@@ -962,6 +1012,203 @@ await revived.start();
 assert.equal(readLock(cwd)?.pid, process.pid, "stale lock taken over by the new owner");
 await revived.stop();
 ok("a stale lock from a dead process is taken over instead of blocking voice");
+
+// ---------------------------------------------------------------------------
+// 7b. a live owner hands voice over instead of duplicating the session
+// ---------------------------------------------------------------------------
+
+// Section 7's holder could not answer, so a timeout was correct there. A real `pi`
+// in the same workspace does answer: `/voice on` in a second session asks the owner
+// to stop its own voice, and the owner gives up the socket, the microphone and the
+// lock only after its transport is gone, so the requester can take voice over and
+// continue the same conversation. None of that was covered: the handover request, the
+// owner's tick honouring it, and the lock moving across were all untested.
+//
+// The owner has to be its own process: the lock counts a same-pid holder as "ours",
+// and a takeover request written by this process is ignored by design, so both sides
+// of a handover cannot live in the test process.
+//
+// The timed-out rival above left its request file behind — nothing withdraws a
+// request when the asker gives up — and a *different* live pid honours a fresh one for
+// up to its 60 s TTL. The owner this test starts is a different pid, so it would stop
+// on that leftover before the request under test ever arrived; that would make this
+// test depend on how quickly it gets here. Clear it first.
+clearTakeoverRequest(cwd);
+
+const controllerModule = new URL("../controller.ts", import.meta.url).href;
+const configModule = new URL("../config.ts", import.meta.url).href;
+
+const ownerScript = `
+import { VoiceController } from ${JSON.stringify(controllerModule)};
+import { DEFAULT_VOICE_CONFIG, patchVoiceConfig } from ${JSON.stringify(configModule)};
+
+const cwd = ${JSON.stringify(cwd)};
+const say = (event) => process.stdout.write(JSON.stringify({ event }) + "\\n");
+
+// The harness's SilentAudio, in miniature: this machine has no microphone, and the
+// test is about the handover rather than the audio device.
+const silentAudio = () => {
+    const sink = {
+        streaming: true,
+        playingUntil: 0,
+        wakeEngine: undefined,
+        async start() {},
+        stop() {},
+        play() {},
+        flush() {},
+        setStreaming(on) {
+            sink.streaming = on;
+        },
+    };
+
+    return sink;
+};
+
+const pi = {
+    on: () => () => {},
+    sendUserMessage: () => {},
+    appendEntry: () => {},
+    getSessionName: () => undefined,
+};
+
+const ctx = {
+    cwd,
+    mode: "cli",
+    ui: { setStatus() {}, setWidget() {}, notify() {} },
+    sessionManager: {
+        getBranch: () => [],
+        buildSessionContext: () => ({ messages: [], thinkingLevel: "low", model: null }),
+    },
+    modelRegistry: {},
+    abort() {},
+    isIdle: () => true,
+};
+
+const config = patchVoiceConfig(DEFAULT_VOICE_CONFIG, {
+    alwaysOn: false,
+    apiKey: "test-key",
+    autonomy: "steer",
+    debug: false,
+    announce: false,
+});
+
+const voice = new VoiceController(pi, ctx, config, { createAudio: silentAudio });
+
+let running = false;
+
+try {
+    await voice.start();
+    running = voice.running;
+    say("started");
+} catch (error) {
+    say("failed: " + String(error && error.message));
+}
+
+if (running) {
+    // The idle tick that honours a handover runs every 2 s. Report the moment the
+    // controller stopped itself, so the parent can assert the owner really let go.
+    const watcher = setInterval(() => {
+        if (!voice.running) {
+            clearInterval(watcher);
+            say("stopped");
+        }
+    }, 50);
+}
+`;
+
+const ownerEvents: string[] = [];
+const ownerOutput: string[] = [];
+let ownerBuffer = "";
+
+const ownerBase = live.connections.length;
+const owner = spawn(process.execPath, ["--input-type=module", "-e", ownerScript], {
+    stdio: ["ignore", "pipe", "pipe"],
+    env: { ...process.env },
+});
+
+const noteOwnerLine = (line: string): void => {
+    const text = line.trim();
+
+    if (!text) {
+        return;
+    }
+
+    if (text.startsWith("{")) {
+        try {
+            ownerEvents.push(String((JSON.parse(text) as { event?: unknown }).event ?? ""));
+
+            return;
+        } catch {
+            // fall through: an unparseable line is diagnostics
+        }
+    }
+
+    ownerOutput.push(text);
+};
+
+owner.stdout?.setEncoding("utf8");
+owner.stdout?.on("data", (chunk: string) => {
+    const lines = (ownerBuffer + chunk).split("\n");
+
+    ownerBuffer = lines.pop() ?? "";
+    lines.forEach(noteOwnerLine);
+});
+owner.stderr?.setEncoding("utf8");
+owner.stderr?.on("data", (chunk: string) => ownerOutput.push(chunk));
+
+const ownerSaid = (event: string): boolean => ownerEvents.some((entry) => entry.startsWith(event));
+
+await until(() => ownerSaid("started") || ownerSaid("failed"), "the owner process to start voice", 20_000);
+
+if (ownerSaid("failed")) {
+    throw new Error(
+        `the owner process could not start voice: ${ownerEvents.find((entry) => entry.startsWith("failed"))}`
+            + `\n${ownerOutput.join("")}`,
+    );
+}
+
+assert.equal(readLock(cwd)?.pid, owner.pid, "the owner process holds the workspace lock");
+
+const ownerConnections = (): FakeConnection[] =>
+    live.connections.slice(ownerBase).filter((connection) => connection.setup !== undefined);
+
+await until(() => ownerConnections().length > 0, "the owner's Live setup", 20_000);
+
+const ownerConnection = ownerConnections().at(-1)!;
+
+// `/voice on` here: same workspace, different process, so this is a switch.
+const switched = makeController(makePi().api, makeCtx(), makeConfig(), undefined, undefined, undefined, {
+    takeoverWaitMs: 6000,
+});
+const switchedBase = live.connections.length;
+const started = await switched.start();
+
+assert.equal(started.handedOverFrom, owner.pid, "the start reports the pid voice was taken from");
+assert.equal(switched.running, true, "the second session owns voice now");
+
+// The owner has to be *stopped*, not out-voted: it stops inside its idle tick (2 s)
+// and releases the lock only once the socket and the microphone are gone.
+await until(() => ownerSaid("stopped"), "the owner to stop its own voice", 10_000);
+await until(() => ownerConnection.closed === true, "the owner's Live socket to close", 5000);
+assert.equal(readLock(cwd)?.pid, process.pid, "the workspace lock moved to this process");
+
+await until(() => switched.liveState === "live", "the handed-over session to go live", 10_000);
+
+const switchedConnections = live.connections.slice(switchedBase).filter((connection) => connection.setup !== undefined);
+
+assert.equal(
+    (switchedConnections.at(-1)?.setup?.sessionResumption as { handle?: string } | undefined)?.handle,
+    `handle-${ownerConnection.id}`,
+    "the second session resumed the conversation the owner was holding",
+);
+ok("a live owner hands voice over to a second session instead of duplicating it");
+
+await switched.stop();
+assert.equal(readLock(cwd), undefined, "the handed-over session released the lock");
+assert.notEqual(switched.liveState, "live", "voice is off in this session again");
+
+owner.kill();
+await until(() => owner.exitCode !== null || owner.signalCode !== null, "the owner process to exit", 5000);
 
 // ---------------------------------------------------------------------------
 // voice questions: Pi asks, the user answers out loud

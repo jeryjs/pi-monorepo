@@ -20,7 +20,14 @@ import { LiveSession } from "./live/session.ts";
 import { createSetupBuilder } from "./live/setup.ts";
 import { persistVoiceState, readVoiceState } from "./state.ts";
 import { resolveGeminiKey, type KeyRegistry } from "./keychain.ts";
-import { acquireLock, releaseLock } from "./lock.ts";
+import {
+    acquireLock,
+    clearTakeoverRequest,
+    isAlive,
+    readTakeoverRequest,
+    releaseLock,
+    requestTakeover,
+} from "./lock.ts";
 import { clearPersistedHandle, loadPersistedHandle, persistedSeq, savePersistedHandle } from "./persist.ts";
 import {
     QUESTION_TTL_MS,
@@ -48,12 +55,56 @@ export interface VoiceControllerOptions {
     onQuestionAnswer?: (result: VoiceAnswerResult) => void;
     /** Overrides the prompt lifetime; the harness uses a short one. */
     questionTtlMs?: number;
+    /** Overrides how long to wait for another session to hand voice over. */
+    takeoverWaitMs?: number;
 }
 
 export interface StartResult {
     model: string;
     voice: string;
     resumed: boolean;
+    /**
+     * Pid of the Pi session voice was taken from, when `/voice on` switched sessions.
+     * That session is now voice-off and its resumption handle came here.
+     */
+    handedOverFrom?: number;
+}
+
+/** How long the session holding voice is given to hand it over. Its tick is 2 s. */
+const TAKEOVER_WAIT_MS = 8_000;
+const TAKEOVER_POLL_MS = 250;
+
+/**
+ * Voice is held by another live Pi session in this workspace.
+ *
+ * Not a failure the user has to debug: the remedy is a slash command in one of the
+ * two sessions, so callers render `notice` as a warning. The message *is* the notice,
+ * so anything that only logs the error still carries the instruction.
+ */
+export class VoiceBusyError extends Error {
+    readonly ownerPid: number;
+    readonly reason: "busy" | "takeover-timeout";
+
+    constructor(reason: "busy" | "takeover-timeout", ownerPid: number, waitedMs?: number) {
+        super(
+            reason === "takeover-timeout"
+                ? `voice is still held by another Pi session (pid ${ownerPid}) — it did not answer the`
+                    + ` switch request within ${Math.round((waitedMs ?? TAKEOVER_WAIT_MS) / 1000)}s.`
+                    + " Run /voice off there, then /voice on here."
+                : `voice is running in another Pi session (pid ${ownerPid}) in this workspace.`
+                    + " Run /voice on here to switch voice to this session: that stops the voice in"
+                    + " the other session and resumes this conversation here. Or run /voice off there.",
+        );
+
+        this.name = "VoiceBusyError";
+        this.ownerPid = ownerPid;
+        this.reason = reason;
+    }
+
+    /** The instruction shown as a warning: where voice lives now, and how to move it. */
+    get notice(): string {
+        return this.message;
+    }
 }
 
 export class VoiceController implements VoiceControl {
@@ -89,11 +140,16 @@ export class VoiceController implements VoiceControl {
     #voiceFloor = 0.006;
     /** Monotonic counter for resumption-handle writes (see persist.savePersistedHandle). */
     #persistSeq = 0;
+    /** Bound for waiting on another session's handover (see #acquireOwnership). */
+    readonly #takeoverWaitMs: number;
+    /** Pid the last start took voice over from, reported in StartResult. */
+    #handedOverFrom: number | undefined;
+    /** Set while handing voice to another Pi process, so the tick does not re-enter. */
+    #handingOver = false;
     #keySource: string | undefined;
     #levels: number[] = [];
     #lastStatusAt = 0;
     #lastError: string | undefined;
-    #startedAt = 0;
     /**
      * Started asleep: the mic and the wake spotter run, no Gemini socket exists
      * yet. `wake()` opens it. This is what keeps `--voice` from holding a Live
@@ -169,6 +225,7 @@ export class VoiceController implements VoiceControl {
         this.#onConfigChange = options.onConfigChange;
         this.#onQuestionAnswer = options.onQuestionAnswer;
         this.#questionTtlMs = options.questionTtlMs ?? QUESTION_TTL_MS;
+        this.#takeoverWaitMs = options.takeoverWaitMs ?? TAKEOVER_WAIT_MS;
         this.#capabilities = capabilitiesFor(config.model);
         this.#bridge = new AgentBridge(pi, ctx.cwd);
         this.#seedBridgeFromSession();
@@ -364,13 +421,92 @@ export class VoiceController implements VoiceControl {
             model: this.#config.model,
             voice: this.#config.voice,
             resumed: resumed || Boolean(this.#session?.resumptionHandle),
+            handedOverFrom: this.#handedOverFrom,
         };
+    }
+
+    /** Pid of the session voice was switched from, if this start was a switch. */
+    get handedOverFrom(): number | undefined {
+        return this.#handedOverFrom;
     }
 
     /** Throw if stop() ran while we were awaiting something. */
     #assertCurrent(generation: number): void {
         if (generation !== this.#generation) {
             throw new Error("voice start cancelled");
+        }
+    }
+
+    /**
+     * Take the workspace lock, asking the session that holds voice to hand it over.
+     *
+     * `/voice on` in a second Pi session is a switch, not a refusal: the owner stops
+     * its own voice first (that is `/voice off` there), so one microphone, one wake
+     * engine and one Live socket move across instead of a second set being opened.
+     * The owner releases only after its transport is gone, so the wait is bounded and
+     * the device is never held twice.
+     */
+    async #acquireOwnership(generation: number, cwd: string): Promise<{ handedOverFrom?: number }> {
+        const lock = acquireLock(cwd);
+
+        if (lock.ok) {
+            return {};
+        }
+
+        if (lock.reason === "unwritable") {
+            throw new Error(
+                `voice could not write its lock file in ${lock.lock.cwd} (is the agent directory read-only?)`,
+            );
+        }
+
+        const ownerPid = lock.lock.pid;
+
+        // A dead owner is not a handover: acquireLock already takes a stale lock over,
+        // so a refusal here means a live instance is holding voice right now.
+        if (!isAlive(ownerPid) || !requestTakeover(cwd)) {
+            throw new VoiceBusyError("busy", ownerPid);
+        }
+
+        log("controller", `asking pid ${ownerPid} to hand voice over`);
+
+        const deadline = Date.now() + this.#takeoverWaitMs;
+
+        try {
+            while (Date.now() < deadline) {
+                await sleep(TAKEOVER_POLL_MS);
+                this.#assertCurrent(generation);
+
+                const next = acquireLock(cwd);
+
+                if (next.ok) {
+                    log("controller", `voice taken over from pid ${ownerPid}`);
+
+                    return { handedOverFrom: ownerPid };
+                }
+
+                if (next.reason === "unwritable") {
+                    throw new Error(
+                        `voice could not write its lock file in ${next.lock.cwd} (is the agent directory read-only?)`,
+                    );
+                }
+
+                if (next.lock.pid !== ownerPid) {
+                    // A third session won while we were waiting; asking again would only
+                    // queue behind it, so the user is told who holds voice now.
+                    throw new VoiceBusyError("busy", next.lock.pid);
+                }
+            }
+
+            throw new VoiceBusyError("takeover-timeout", ownerPid, this.#takeoverWaitMs);
+        } catch (error) {
+            // We asked and did not get voice: withdraw the ask. While our request is on
+            // disk and fresh it is the only one an owner can see, so clearing it cannot
+            // drop somebody else's. Left behind, an owner that is merely slow to answer
+            // still honours it (up to the 60 s expiry) and stops its own voice for a
+            // caller that already gave up.
+            clearTakeoverRequest(cwd);
+
+            throw error;
         }
     }
 
@@ -399,15 +535,9 @@ export class VoiceController implements VoiceControl {
             );
         }
 
-        const lock = acquireLock(this.ctx.cwd);
-
-        if (!lock.ok) {
-            const who = lock.reason === "unwritable"
-                ? `voice could not write its lock file in ${lock.lock.cwd} (is the agent directory read-only?)`
-                : `voice is already running in this workspace (pid ${lock.lock.pid})`;
-
-            throw new Error(`${who}. Use that instance, or stop it first.`);
-        }
+        const ownership = await this.#acquireOwnership(generation, this.ctx.cwd);
+        this.#assertCurrent(generation);
+        this.#handedOverFrom = ownership.handedOverFrom;
 
         this.#capabilities = capabilitiesFor(this.#config.model);
         this.#setupConfig = { ...this.#config };
@@ -513,7 +643,6 @@ export class VoiceController implements VoiceControl {
 
         this.#assertCurrent(generation);
         this.#running = true;
-        this.#startedAt = Date.now();
         this.#lastVoiceAt = Date.now();
         this.#renderStatus(true);
 
@@ -1543,6 +1672,10 @@ export class VoiceController implements VoiceControl {
     }
 
     #tickIdle(): void {
+        // A second Pi session asked for voice: hand it over before anything else, so
+        // the switch lands while the mic is armed asleep too.
+        void this.#honorTakeover();
+
         const session = this.#session;
 
         if (!session || session.state !== "live" || !session.streaming) {
@@ -1582,6 +1715,36 @@ export class VoiceController implements VoiceControl {
         // alone let the next frame reopen it.
         this.#native?.setStreaming(false);
         session.setStreaming(false);
+    }
+
+    /**
+     * Hand voice to a Pi session that asked for it (`/voice on` in another instance).
+     *
+     * This is exactly what `/voice off` does here — persist the resumption handle,
+     * close the socket, kill the transport, release the lock — so the other session
+     * continues the same conversation rather than starting a second one. The request
+     * is cleared only after the transport is gone, so the requester never takes the
+     * lock while the microphone is still open.
+     */
+    async #honorTakeover(): Promise<void> {
+        const request = readTakeoverRequest(this.ctx.cwd);
+
+        if (!request || !this.#running || this.#handingOver) {
+            return;
+        }
+
+        this.#handingOver = true;
+        log("controller", `handing voice over to pid ${request.pid}`);
+        this.#tellUser(`voice moved to another Pi session (pid ${request.pid})`, "info");
+
+        try {
+            await this.stop();
+        } catch (error) {
+            log("controller", "handover stop failed", error);
+        } finally {
+            this.#handingOver = false;
+            clearTakeoverRequest(this.ctx.cwd, request);
+        }
     }
 
     // -----------------------------------------------------------------------

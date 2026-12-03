@@ -4,6 +4,10 @@
  * A lock file records the owning PID. A second Pi
  * process in the same project refuses to start a duplicate Live session instead
  * of opening a second microphone/socket. Stale locks (dead PID) are taken over.
+ *
+ * A live owner is not overwritten: it is *asked* to hand voice over through a
+ * request file (see `requestTakeover`), because stopping the owner is the only
+ * way the microphone and the wake engine move without duplicating them.
  */
 
 import { createHash, randomBytes } from "node:crypto";
@@ -31,7 +35,8 @@ function lockPath(cwd: string): string {
     return join(agentDir(), `pi-voice-${hash}.lock`);
 }
 
-function isAlive(pid: number): boolean {
+/** Is that PID still running? Exported so a handover can tell a deaf owner from a dead one. */
+export function isAlive(pid: number): boolean {
     if (pid === process.pid) {
         return true;
     }
@@ -229,14 +234,12 @@ function writeLock(cwd: string): boolean {
         renameSync(temporary, path);
 
         return true;
-    } catch (error) {
+    } catch {
         try {
             unlinkSync(temporary);
         } catch {
             // ignore
         }
-
-        const code = (error as NodeJS.ErrnoException).code;
 
         // A read-only agent directory cannot hold a lock at all. Reporting it as
         // "busy" would be a lie, so the caller gets a distinct reason.
@@ -255,5 +258,143 @@ export function releaseLock(cwd: string): void {
         unlinkSync(lockPath(cwd));
     } catch {
         // ignore
+    }
+}
+
+/**
+ * Asking the running owner to hand voice over.
+ *
+ * `acquireLock` refuses a lock held by a live process, and that used to be a dead
+ * end: the second Pi session said "voice is already running" and did nothing about
+ * it. A request file is how that session asks instead — `/voice on` writes it, the
+ * owner notices it inside its idle tick, stops its own voice (persisting the
+ * resumption handle, so the conversation continues rather than restarting), releases
+ * the lock, and clears the request only *after* its transport is gone. That ordering
+ * is what keeps the second session from taking the lock while the microphone is
+ * still open ("device busy" on Windows).
+ *
+ * Nothing here is a listener or a second process: one small file in the agent
+ * directory, read by a tick that already exists.
+ */
+export interface TakeoverRequest {
+    pid: number;
+    token: string;
+    cwd: string;
+    requestedAt: string;
+}
+
+/** A request nobody honours expires, so it cannot block voice forever. */
+const TAKEOVER_TTL_MS = 60_000;
+
+function takeoverPath(cwd: string): string {
+    return `${lockPath(cwd)}.takeover`;
+}
+
+function readTakeoverRaw(cwd: string): TakeoverRequest | undefined {
+    try {
+        const parsed: unknown = JSON.parse(readFileSync(takeoverPath(cwd), "utf8"));
+
+        if (!parsed || typeof parsed !== "object") {
+            return undefined;
+        }
+
+        const request = parsed as TakeoverRequest;
+
+        return typeof request.pid === "number" && typeof request.token === "string"
+            ? request
+            : undefined;
+    } catch {
+        return undefined;
+    }
+}
+
+function isFresh(request: TakeoverRequest): boolean {
+    const at = Date.parse(request.requestedAt ?? "");
+
+    return Number.isFinite(at) && Date.now() - at < TAKEOVER_TTL_MS;
+}
+
+/**
+ * Write a handover request. Returns false when another live session is already
+ * waiting to be handed voice: two askers cannot both be honoured by one owner, and
+ * overwriting the pending request would send the handover to the wrong one.
+ */
+export function requestTakeover(cwd: string): boolean {
+    const pending = readTakeoverRaw(cwd);
+
+    if (pending && pending.pid !== process.pid && pending.token !== PROCESS_LOCK_TOKEN && isAlive(pending.pid) && isFresh(pending)) {
+        return false;
+    }
+
+    const request: TakeoverRequest = {
+        pid: process.pid,
+        token: PROCESS_LOCK_TOKEN,
+        cwd,
+        requestedAt: new Date().toISOString(),
+    };
+    const path = takeoverPath(cwd);
+    const temporary = `${path}.${process.pid}.${randomBytes(4).toString("hex")}.tmp`;
+
+    try {
+        mkdirSync(dirname(path), { recursive: true });
+        writeFileSync(temporary, `${JSON.stringify(request, null, 2)}\n`, "utf8");
+        renameSync(temporary, path);
+
+        return true;
+    } catch {
+        try {
+            unlinkSync(temporary);
+        } catch {
+            // ignore
+        }
+
+        return false;
+    }
+}
+
+/**
+ * The handover request this process should honour, or nothing.
+ *
+ * A request written by this process, by a process that has since died, or older
+ * than the expiry is dropped rather than honoured — the file is removed so a dead
+ * asker cannot leave it behind for the next owner.
+ */
+export function readTakeoverRequest(cwd: string): TakeoverRequest | undefined {
+    const request = readTakeoverRaw(cwd);
+
+    if (!request) {
+        return undefined;
+    }
+
+    if (request.pid === process.pid || request.token === PROCESS_LOCK_TOKEN) {
+        return undefined;
+    }
+
+    if (!isAlive(request.pid) || !isFresh(request)) {
+        clearTakeoverRequest(cwd);
+
+        return undefined;
+    }
+
+    return request;
+}
+
+/**
+ * Remove a request the owner has honoured. When a *newer* request from a different
+ * process has arrived in the meantime, that one is left alone for the next tick.
+ */
+export function clearTakeoverRequest(cwd: string, honoured?: TakeoverRequest): void {
+    if (honoured) {
+        const current = readTakeoverRaw(cwd);
+
+        if (current && (current.pid !== honoured.pid || current.token !== honoured.token)) {
+            return;
+        }
+    }
+
+    try {
+        unlinkSync(takeoverPath(cwd));
+    } catch {
+        // already gone
     }
 }
