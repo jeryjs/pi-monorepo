@@ -122,6 +122,38 @@ export function killTree(child: ChildProcess, signal: NodeJS.Signals = "SIGKILL"
     }
 }
 
+/**
+ * Absorb errors from a child's stdin pipe (the playback path).
+ *
+ * Writing PCM into a child that just died can fail with `EPIPE`, and on POSIX that
+ * arrives *asynchronously* as an `'error'` event on the pipe — not as a throw — so
+ * the `try { child.stdin.write(…) } catch` in `play()` cannot see it. An `'error'`
+ * event with no listener becomes an `uncaughtException`, and Pi treats **any**
+ * uncaught error whose code is `EIO`/`EPIPE`/`ENOTCONN`/`ENOTTY` as a dead terminal:
+ * `emergencyTerminalExit()` → `process.exit(129)`, no message, no crash report, the
+ * whole session gone (`isDeadTerminalError` in Pi's interactive mode).
+ *
+ * Barge-in is the routine way to produce that: `flush()` kills ffplay (a tree kill,
+ * so the pipe closes hard) while the model's audio frames keep landing. Windows
+ * happens to drop writes into a dead pipe silently, so this is defensive there, but
+ * the pipe is still the one stream in the audio path that nothing listened to.
+ *
+ * The child's own `exit`/`close` handlers decide what happens next (respawn), so
+ * this listener only reports — it never throws.
+ */
+export function absorbPipeErrors(
+    stream: NodeJS.WritableStream | null | undefined,
+    report: (error: NodeJS.ErrnoException) => void,
+): void {
+    stream?.on("error", (error: NodeJS.ErrnoException) => {
+        try {
+            report(error);
+        } catch {
+            // Reporting must never re-arm the same crash.
+        }
+    });
+}
+
 /** Pids still tracked. Used by the leak test and `/voice status`. */
 export function managedPids(): number[] {
     return [...managed.keys()];

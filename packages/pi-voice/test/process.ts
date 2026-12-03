@@ -14,7 +14,7 @@
 
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
-import { killAllManaged, killTree, managedPids, spawnManaged } from "../audio/process.ts";
+import { absorbPipeErrors, killAllManaged, killTree, managedPids, spawnManaged } from "../audio/process.ts";
 
 let passed = 0;
 
@@ -125,6 +125,50 @@ await test("killTree on an already-exited child is a no-op", () => {
 
     assert.doesNotThrow(() => killTree(child));
     assert.doesNotThrow(() => killTree(child));
+});
+
+await test("a write into a killed child's stdin is absorbed, not an uncaught EPIPE", async () => {
+    // The bug: `flush()` (barge-in) hard-kills ffplay while the model's audio frames
+    // keep arriving. The write into the pipe it left behind fails with EPIPE, which
+    // Node reports asynchronously as an `'error'` event — an event with no listener
+    // becomes an uncaughtException, and Pi answers *any* uncaught EPIPE with
+    // `process.exit(129)` because it reads it as a dead terminal. The whole session
+    // died with no message. This asserts the listener absorbs it.
+    const uncaught: unknown[] = [];
+    const safety = (error: unknown): void => {
+        uncaught.push(error);
+    };
+
+    process.on("uncaughtException", safety);
+
+    try {
+        const child = spawnManaged(process.execPath, ["-e", "setTimeout(() => {}, 60000)"], { stdio: ["pipe", "ignore", "ignore"] });
+        let reported: NodeJS.ErrnoException | undefined;
+
+        absorbPipeErrors(child.stdin, (error) => {
+            reported = error;
+        });
+
+        killTree(child);
+        await waitFor(() => child.exitCode !== null || child.signalCode !== null || !child.stdin.writable);
+
+        // The pipe still looks writable for a tick after the reader dies, which is
+        // exactly the window the barge-in crash lived in. Keep writing until the
+        // failure surfaces (a synchronous throw counts too: it is the same EPIPE).
+        for (let attempt = 0; attempt < 50 && !reported; attempt++) {
+            try {
+                child.stdin.write(Buffer.alloc(8192));
+            } catch {
+                break;
+            }
+
+            await new Promise((resolve) => setTimeout(resolve, 100));
+        }
+
+        assert.deepEqual(uncaught, [], `no uncaught exception may escape: ${String(uncaught[0])}`);
+    } finally {
+        process.off("uncaughtException", safety);
+    }
 });
 
 // ---------------------------------------------------------------------------

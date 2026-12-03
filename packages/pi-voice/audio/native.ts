@@ -17,21 +17,12 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { VoiceConfig } from "../config.ts";
 import { log, warn, RingBuffer, float32ToPcm16 } from "../util.ts";
+import { crashTrail } from "../crashlog.ts";
 import { AcousticEchoCanceller, floatToInt16, resample24kTo16k } from "./aec.ts";
-import { killTree, spawnManaged } from "./process.ts";
+import { absorbPipeErrors, killTree, spawnManaged } from "./process.ts";
 import { NativeAsrWakeSpotter } from "./asr-wake.ts";
 import { NativeKeywordSpotter } from "./kws.ts";
 import { asrModelStatus, resolvedAsrModelDir, resolvedModelDir, sherpaStatus } from "../sherpa.ts";
-
-export interface NativeTransportEvents {
-    /** 16 kHz s16le microphone bytes, already gated. */
-    mic: Uint8Array;
-    /** Wake phrase / speech onset detected while sleeping. */
-    wake: { source: string };
-    level: number;
-    log: string;
-    error: string;
-}
 
 export interface NativeTransportOptions {
     config: VoiceConfig;
@@ -197,6 +188,27 @@ export function playbackArgs(minimal = false): string[] {
 }
 
 const PLAYER_OPTION_ERROR = /option not found|failed to set|unknown option|unrecognized option/i;
+
+/**
+ * Is this child's stdin still a pipe we can write PCM into?
+ *
+ * `writable` alone is not enough: after the reader was killed (barge-in `flush()`,
+ * a crashed ffplay, a tree kill) the socket keeps reporting `writable === true`
+ * until the failed write is noticed, so the window is easy to write into. Worse,
+ * the failure arrives *asynchronously* as an `'error'` event, which no `try/catch`
+ * around `write()` can see — and on POSIX that error is `EPIPE`, which Pi treats as
+ * a dead terminal (`process.exit(129)`). Windows drops those writes silently, so
+ * this is belt-and-braces there and load-bearing elsewhere.
+ */
+function openForWriting(stream: NodeJS.WritableStream | null | undefined): boolean {
+    if (!stream) {
+        return false;
+    }
+
+    const socket = stream as { writable?: boolean; destroyed?: boolean };
+
+    return socket.writable === true && socket.destroyed !== true;
+}
 
 // ---------------------------------------------------------------------------
 // Microphone probe: answers "is the mic giving us anything at all?" in one shot
@@ -411,6 +423,8 @@ export class NativeTransport implements AudioSink {
     #captureAttempts = 0;
     #captureTimer: ReturnType<typeof setTimeout> | undefined;
     #halfDuplexVoicedMs = 0;
+    /** Counts playback chunks, so the crash trail can say how far a turn got. */
+    #playChunks = 0;
 
     /** Restart the capture process at most this many times before reporting failure. */
     static readonly CAPTURE_ATTEMPTS = 5;
@@ -667,7 +681,11 @@ export class NativeTransport implements AudioSink {
     play(bytes: Uint8Array): void {
         const first = this.#player;
 
-        if (!first || !first.stdin.writable) {
+        // `destroyed` matters as much as `writable`: a pipe whose reader was killed
+        // (barge-in `flush()`, a crashed ffplay) can still report writable=true while
+        // the write is already doomed, and the error comes back as an event rather
+        // than a throw (see `absorbPipeErrors`).
+        if (!first || !openForWriting(first.stdin)) {
             return;
         }
 
@@ -683,7 +701,7 @@ export class NativeTransport implements AudioSink {
 
         const target = this.#player;
 
-        if (!target || !target.stdin.writable) {
+        if (!target || !openForWriting(target.stdin)) {
             return;
         }
 
@@ -702,6 +720,14 @@ export class NativeTransport implements AudioSink {
             log("native", "playback write failed", error);
         }
 
+        // A heartbeat in the crash trail: when Pi dies mid-sentence, the last few
+        // lines say whether audio was still flowing and how far behind the player was.
+        this.#playChunks++;
+
+        if (this.#playChunks % 50 === 0) {
+            crashTrail(`playback ${this.#playChunks} chunks, ${queuedMs}ms queued, player live=${Boolean(this.#player)}`);
+        }
+
         if (this.#aec) {
             // Feed the known playback signal as the echo reference.
             const copy = Buffer.from(source);
@@ -716,12 +742,22 @@ export class NativeTransport implements AudioSink {
             return;
         }
 
+        crashTrail(`flush: barge-in at chunk ${this.#playChunks}; respawning ffplay`);
+
         // Barge-in: the respawn must not happen when the transport is stopping, and
         // the old child must be forgotten so its exit handler cannot double-spawn.
         if (this.#player) {
             const previous = this.#player;
 
             this.#player = undefined;
+            // Close the pipe before the hard kill: ffplay then sees EOF and leaves on
+            // its own instead of having its handles torn away mid-write.
+            try {
+                previous.stdin.end();
+            } catch {
+                // already gone
+            }
+
             killTree(previous);
         }
 
@@ -740,8 +776,28 @@ export class NativeTransport implements AudioSink {
         }) as ChildProcessWithoutNullStreams;
 
         this.#playerSpawnedAt = Date.now();
+        crashTrail("ffplay spawned");
 
         child.on("error", (error) => this.#error(`ffplay: ${error.message}`));
+
+        // The player's stdin is the one stream nothing listened to, and an EPIPE on
+        // it is fatal for the whole Pi process: it surfaces as an uncaught error with
+        // `code === "EPIPE"`, which Pi's uncaughtException handler reads as a dead
+        // terminal and answers with `process.exit(129)` — no message, no crash record.
+        // A barge-in kills this pipe on purpose, so a closed pipe is expected: log it
+        // and let the `exit` handler below respawn instead of killing the session.
+        absorbPipeErrors(child.stdin, (error) => {
+            const code = error.code ?? "";
+
+            if (code === "EPIPE" || code === "ECONNRESET" || code === "ERR_STREAM_DESTROYED") {
+                log("native", `ffplay stdin closed (${code}); dropping queued audio`);
+
+                return;
+            }
+
+            this.#error(`ffplay stdin: ${error.message}`);
+        });
+
         child.stderr?.on("data", (chunk: Buffer) => {
             const text = chunk.toString().trim();
 
@@ -761,6 +817,12 @@ export class NativeTransport implements AudioSink {
                 // used to spawn a second ffplay and orphan the one we were tracking.
                 if (this.#player === child && this.#started) {
                     this.#player = undefined;
+                    try {
+                        child.stdin.end();
+                    } catch {
+                        // already gone
+                    }
+
                     killTree(child);
                     this.#spawnPlayer();
                 }
