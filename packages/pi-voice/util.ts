@@ -2,6 +2,8 @@
  * Small shared helpers for pi-voice. No dependencies, no I/O beyond logging.
  */
 
+import { crashTrail } from "./crashlog.ts";
+
 export type Unsubscribe = () => void;
 
 /** Minimal typed event emitter used across the voice stack. */
@@ -87,10 +89,6 @@ export function setDebug(enabled: boolean, source: "config" | "env" = "config"):
     debugSource = source;
 }
 
-export function isDebug(): boolean {
-    return debugEnabled;
-}
-
 /** Where the current debug state came from, for `/voice status`. */
 export function debugState(): { enabled: boolean; source: "config" | "env" } {
     return { enabled: debugEnabled, source: debugSource };
@@ -168,6 +166,10 @@ function describe(args: unknown[]): string {
 
 /** Log to the Pi process' stderr; silent unless PI_VOICE_DEBUG / debug config is on. */
 export function log(scope: string, ...args: unknown[]): void {
+    // Kept even with debug off: this ring buffer is the only history of what the
+    // voice stack was doing when Pi exited 129 (see crashlog.ts).
+    crashTrail(scope + ": " + describe(args));
+
     if (!debugEnabled) {
         return;
     }
@@ -186,6 +188,8 @@ export function log(scope: string, ...args: unknown[]): void {
  * a notice, or `/voice status`.
  */
 export function warn(scope: string, ...args: unknown[]): void {
+    crashTrail("warn " + scope + ": " + describe(args));
+
     warnings.push({ at: Date.now(), scope, text: describe(args) });
 
     if (warnings.length > WARNING_LIMIT) {
@@ -208,22 +212,6 @@ export function clip(text: string, max: number): string {
     const flat = text.replace(/\s+/g, " ").trim();
 
     return flat.length <= max ? flat : flat.slice(0, Math.max(0, max - 1)) + "\u2026";
-}
-
-/** Human-friendly duration. */
-export function humanDuration(ms: number): string {
-    if (ms < 1000) {
-        return Math.round(ms) + "ms";
-    }
-
-    if (ms < 60_000) {
-        return (ms / 1000).toFixed(1) + "s";
-    }
-
-    const minutes = Math.floor(ms / 60_000);
-    const seconds = Math.round((ms % 60_000) / 1000);
-
-    return minutes + "m" + String(seconds).padStart(2, "0") + "s";
 }
 
 /** A tiny ring buffer of float32 mono samples, used for mic pre-roll. */

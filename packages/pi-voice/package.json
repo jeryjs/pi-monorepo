@@ -9,7 +9,7 @@
     ]
   },
   "scripts": {
-    "test": "node test/smoke.ts && node test/lifecycle.ts && node test/process.ts && node test/sherpa.ts"
+    "test": "node test/smoke.ts && node test/lifecycle.ts && node test/process.ts && node test/crashlog.ts && node test/sherpa.ts"
   },
   "keywords": [
     "pi-package",

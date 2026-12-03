@@ -241,6 +241,29 @@ ok   gemini-3.8-live-extended-thinking setupComplete (526ms)
 FAIL gemini-3.1-flash-live-preview    close 1011: quota…
 ```
 
+**`process exited with code 129` and nothing else** — 129 is not a signal from the
+voice stack, it is Pi's own `emergencyTerminalExit()`: any uncaught error whose
+`code` is `EIO`, `EPIPE`, `ENOTCONN` or `ENOTTY` is treated as a dead terminal
+and the process exits before Pi's crash recorder runs, so `crashes.json` stays
+empty and the session is just gone. Because that path is silent, the extension
+records it itself: every stream error, uncaught error, unhandled rejection and
+non-zero exit is appended to `<agentDir>/pi-voice-crash.log`, together with the
+last 200 voice events (`~/.pi/agent/pi-voice-crash.log` by default).
+
+After a crash, restart Pi and run:
+
+```
+/voice diagnose
+last crash: 2026-11-28T11:14:02.834Z uncaught-exception code=EPIPE — write EPIPE
+  C:\Users\you\.pi\agent\pi-voice-crash.log
+```
+
+`kind=stream-error` with `stream: stdin` means the terminal itself went away;
+`kind=uncaught-exception` with a stack into a child pipe (`ffplay`, `ffmpeg`) means
+the audio transport wrote into a process that had already been killed. The trail
+shows what was playing when it happened. Delete the file any time; it is only
+appended to.
+
 **Native mode: the waveform moves but Pi never speaks** — the player was dying on
 startup. `ffplay` does **not** accept ffmpeg-only options such as `-ac`; it
 printed `Failed to set value '1' for option 'ac': Option not found` and exited,

@@ -26,6 +26,7 @@ import {
     questionsFromArgs,
 } from "./question.ts";
 import { NativeTransport } from "./audio/native.ts";
+import { installCrashLog, lastCrash } from "./crashlog.ts";
 import { debugFromEnv, redactSecrets, setDebug, warn } from "./util.ts";
 
 /** Commands that should never run without a human saying yes. */
@@ -95,6 +96,10 @@ function riskOf(toolName: string, input: unknown): string | undefined {
 
 export default function voiceExtension(pi: ExtensionAPI): void {
     let config = loadVoiceConfig();
+
+    // Record why the process died, if it dies: exit code 129 is Pi's
+    // `emergencyTerminalExit()` and it leaves nothing behind (see crashlog.ts).
+    installCrashLog({ voice: config.voice, model: config.model, debug: config.debug });
     let context: ExtensionContext | undefined;
     let controller: VoiceController | undefined;
     // The extension API object is replaced on `/reload` (and the old one rejects
@@ -319,6 +324,20 @@ export default function voiceExtension(pi: ExtensionAPI): void {
 
             if (results.some((result) => !result.ok && /quota|billing/i.test(result.detail))) {
                 lines.push("", "Quota/billing refusal: check this project's billing in AI Studio, or wait for the rate window.");
+            }
+
+            // A previous death is part of the health of this machine: exit 129 says
+            // nothing unless we report what was recorded on the way out.
+            const crash = lastCrash();
+
+            if (crash) {
+                lines.push(
+                    "",
+                    `last crash: ${crash.at} ${crash.kind}`
+                        + (crash.code === undefined ? "" : ` code=${String(crash.code)}`)
+                        + (crash.message ? ` — ${crash.message}` : "")
+                        + `\n  ${crash.path}`,
+                );
             }
 
             return [`${lines.join("\n")}`, "", native].join("\n");
@@ -654,7 +673,3 @@ export default function voiceExtension(pi: ExtensionAPI): void {
 
     registerVoiceCommands(pi, runtime);
 }
-
-export { VoiceController } from "./controller.ts";
-export { loadVoiceConfig, saveVoiceConfig, DEFAULT_VOICE_CONFIG } from "./config.ts";
-export type { VoiceConfig } from "./config.ts";
