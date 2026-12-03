@@ -38,7 +38,12 @@ export interface AccountEntry {
 export type PoolKind = "keys" | "oauth";
 
 /** How the next entry is chosen at a turn boundary. See `ProviderConfig.strategy`. */
-export type RotationStrategy = "failover" | "round-robin" | "stalest-first" | "random";
+export type RotationStrategy =
+	| "failover"
+	| "round-robin"
+	| "stalest-first"
+	| "random"
+	| "quota-first";
 /** Rotation reasons that can be extended with provider-specific error patterns. */
 export type RotationTriggerReason = "rate-limited" | "unauthorized" | "quota";
 
@@ -92,6 +97,12 @@ export interface ProviderConfig {
 	 * never selects an entry that is on cooldown.
 	 */
 	strategy?: RotationStrategy;
+	/**
+	 * Where this pool's quota/usage numbers come from, and how to read them.
+	 * Optional: without it the pool learns about limits only from 429s. See
+	 * `QuotaConfig` for the two sources and why `headers` is free.
+	 */
+	quota?: QuotaConfig;
 	/**
 	 * Name of the entry that was active when the last session ended. Read back so
 	 * the next session resumes here instead of restarting at the first entry.
@@ -201,6 +212,20 @@ export interface KeyState {
 	uses: number;
 	/** How many times this entry has returned a rotatable failure. */
 	failures: number;
+	/**
+	 * Most recent quota reading for this entry. Absent until a source reports
+	 * one. Advisory only: it may reorder or exclude an entry, never fail a
+	 * request. Kept on the state (not a separate map) so a config reload
+	 * preserves it together with the rest of the entry's state.
+	 */
+	quota?: QuotaSnapshot;
+	/**
+	 * Epoch ms until which the provider itself says this entry has nothing left.
+	 * 0/absent = no such claim. Distinct from `cooldownUntil`, which records OUR
+	 * inference from a 429: this one is the provider's assertion, so it is
+	 * cleared by a fresh snapshot rather than by `markOk`.
+	 */
+	quotaExhaustedUntil?: number;
 }
 
 /** Reason we rotated to a new pool entry. */
@@ -218,4 +243,233 @@ export interface RotationEvent {
 	reason: RotationReason;
 	status: number;
 	attempt: number;
+}
+
+// =============================================================================
+// Quota descriptions (config) and snapshots (state)
+// =============================================================================
+//
+// A pool can declare WHERE its quota numbers live in one of two shapes, and how
+// to read them, entirely from config. Nothing here executes code: every field is
+// a path into a JSON document or a header map, and every interpretation is a
+// closed enum. That is deliberate — the interesting providers (Copilot's
+// `copilot_internal`, Codex's `wham/usage`, Gemini's `v1internal`) are
+// undocumented and change without notice, so the fix has to be editing JSON, not
+// waiting for a release.
+//
+// TWO SOURCES, and the cheap one matters:
+//
+//   "headers"   read the provider's own rate-limit response headers. keyrouter
+//               already subscribes to `after_provider_response`, which carries
+//               the full header map, so this source costs one object lookup in a
+//               handler that already runs: no request, no timer, no extra module.
+//
+//   "endpoint"  GET/POST a usage URL with the pool entry's credential. Costs one
+//               request per TTL, so it only runs for providers that expose no
+//               headers, and only when that provider is actually in use.
+//
+// Declaring both is legal, and they are MERGED bucket by bucket: headers keep
+// the numbers fresh as responses go by, and the endpoint fills in the buckets the
+// header map never carries. A bucket read by neither source stays as it was, with
+// its own source and age — see `mergeSnapshots`.
+
+/** Which mechanism produced a snapshot. */
+export type QuotaSource = "headers" | "endpoint";
+
+/**
+ * What a bucket measures — the distinction that decides which strategy is even
+ * meaningful:
+ *
+ *   window   a rolling allowance that REFILLS (`resets_at`). Spending the window
+ *            that resets soonest is rational: its remainder is about to be
+ *            discarded. Anthropic's 5h/7d, OpenAI's primary/secondary,
+ *            tokenharbor's daily free tier.
+ *   balance  money or credits that only ever DECREASE. Nothing resets, so there
+ *            is no "soonest to reset" to order by. DeepSeek, OpenRouter budgets.
+ *   count    a call counter with no meaningful unit (`free_model_daily_requests`).
+ */
+export type QuotaKind = "window" | "balance" | "count";
+
+/** Unit of the raw number, for display and for `scale` defaults. */
+export type QuotaUnit =
+	| "percent"
+	| "ratio"
+	| "requests"
+	| "tokens"
+	| "usd"
+	| "credits"
+	| "count";
+
+/**
+ * How a reset timestamp is encoded. Providers disagree wildly, and one of them
+ * (`x-ratelimit-reset-requests: 6m0s`) reports a DURATION rather than an instant:
+ *
+ *   auto      try every format, most specific first. The default.
+ *   iso       ISO 8601 (`2026-01-15T10:00:00Z`)
+ *   epochSec  seconds since epoch, number or string (`1768471200`)
+ *   epochMs   milliseconds since epoch
+ *   duration  Go-style duration, a DELTA from now (`1m2.4s`, `20ms`)
+ *   date      bare calendar date (`2026-01-15`), meaning local midnight
+ */
+export type QuotaResetFormat =
+	| "auto"
+	| "iso"
+	| "epochSec"
+	| "epochMs"
+	| "duration"
+	| "date";
+
+/**
+ * A reference to one value in a document.
+ *
+ * A dotted path with optional `[n]` indexing. A LIST means "try these in order,
+ * first one that resolves wins" — that single rule is what lets one bucket read
+ * from either source: `["five_hour.resets_at", "anthropic-ratelimit-unified-5h-reset"]`
+ * takes the body field when the endpoint answered and the header when it did not.
+ */
+export type QuotaPath = string | readonly string[];
+
+/** One quota bucket: a single independent allowance inside one provider. */
+export interface QuotaBucketConfig {
+	/** Stable id, referenced by `status` templates and `primary`. */
+	id: string;
+	/** The bucket used for ordering, the footer, and exhaustion checks. */
+	primary?: boolean;
+	/** Default "window". */
+	kind?: QuotaKind;
+	/** Default "percent" for `window`, "usd" for `balance`. */
+	unit?: QuotaUnit;
+	/** Consumed amount. */
+	used?: QuotaPath;
+	/** Hard cap, when the API reports one. */
+	limit?: QuotaPath;
+	/** Remaining amount, when the API reports remaining instead of used. */
+	remaining?: QuotaPath;
+	/** Already-computed percentage or ratio (0-100 or 0-1, see `scale`). */
+	usedPct?: QuotaPath;
+	/** Absolute instant the window refills. Omitted for `balance`. */
+	resetAt?: QuotaPath;
+	/** Default "auto". */
+	resetFormat?: QuotaResetFormat;
+	/**
+	 * Whether a bare number is a 0-1 ratio or a 0-100 percentage. Default: from
+	 * `unit` ("ratio" -> ratio, "percent" -> percent). Set explicitly when the
+	 * provider is inconsistent — Anthropic reports ratios, Copilot percentages.
+	 */
+	scale?: "ratio" | "percent";
+	/** Resolves truthy when the bucket is unlimited (Copilot's `unlimited`). */
+	unlimited?: QuotaPath;
+	/** Resolves truthy when the provider itself says the bucket is spent. */
+	exhausted?: QuotaPath;
+	/**
+	 * For array values: keep only elements whose properties equal these. Used to
+	 * pick one element out of a list — DeepSeek's `balance_infos` keyed by
+	 * `currency`, Gemini's `buckets` keyed by `modelId`.
+	 */
+	pick?: Record<string, string | number>;
+}
+
+/** Credential interpolation context available in URLs, headers and bodies. */
+export interface QuotaInterpolation {
+	/** The pool entry's key value (empty for OAuth pools). */
+	key?: string;
+	/** The pool entry's stored OAuth credential blob, if any. */
+	credential?: Record<string, unknown>;
+	/** Process environment, for `{{env.NAME}}`. */
+	env?: Record<string, string | undefined>;
+}
+
+/** How to ask a provider for its usage numbers. */
+export interface QuotaEndpointConfig {
+	/** Full URL. May interpolate `{{env.X}}`. */
+	url: string;
+	/** Default "GET". */
+	method?: "GET" | "POST";
+	/**
+	 * Which credential is sent. Default: "key" for a `keys` pool, "oauth" for an
+	 * `accounts` pool. "env" reads `authEnv`; "none" sends no credential.
+	 */
+	authFrom?: "key" | "oauth" | "env" | "none";
+	/** Env var name when `authFrom` is "env". */
+	authEnv?: string;
+	/** Default "Authorization". */
+	authHeader?: string;
+	/** Prefix before the credential. Default "Bearer ". */
+	authPrefix?: string;
+	/** Extra static headers. Values may interpolate. */
+	headers?: Record<string, string>;
+	/** JSON body for POST. Strings may interpolate. */
+	body?: unknown;
+	/** Default 10_000. Hard cap on a probe. */
+	timeoutMs?: number;
+	/** Default 60_000. How long a snapshot stays fresh. */
+	ttlMs?: number;
+	/**
+	 * "active" (default) probes only the entry currently in effect — one request.
+	 * "all" sweeps the whole pool, which is what `quota-first` ordering needs but
+	 * costs one request per entry (see the README's cost note).
+	 */
+	scope?: "active" | "all";
+}
+
+/** A complete quota description for one pool. */
+export interface QuotaConfig {
+	/** Sources to use. A single value or a list; order does not imply priority. */
+	from: QuotaSource | readonly QuotaSource[];
+	/** Required when "endpoint" is among `from`. */
+	endpoint?: QuotaEndpointConfig;
+	/**
+	 * Required when "headers" is among `from`. Maps a friendly alias to a RESPONSE
+	 * header name (case-insensitive); buckets reference the alias as a bare path.
+	 * Example: `{ "fiveHourUsed": "anthropic-ratelimit-unified-5h-utilization" }`
+	 * is read by a bucket as `usedPct: "fiveHourUsed"`.
+	 */
+	headers?: Record<string, string>;
+	/** At least one. */
+	quotas: QuotaBucketConfig[];
+	/** Footer template, e.g. `"{{primary.bar}} {{primary.usedPct}}%"`. */
+	status?: string;
+	/** Render the footer status line while this pool's provider is active. */
+	footer?: boolean;
+}
+
+/** A normalized reading of one bucket. */
+export interface QuotaBucket {
+	id: string;
+	kind: QuotaKind;
+	unit: QuotaUnit;
+	/**
+	 * Which source last read THIS bucket. A merged snapshot can hold buckets from
+	 * both sources at once, so the bucket carries its own provenance; the
+	 * snapshot's `source` only answers "what did we learn most recently".
+	 */
+	source?: QuotaSource;
+	/** 0-100. Absent when the source reports no cap (a plain balance). */
+	usedPct?: number;
+	used?: number;
+	limit?: number;
+	remaining?: number;
+	/** Epoch ms when the window refills. Absent for `balance`. */
+	resetAt?: number;
+	unlimited?: boolean;
+	exhausted?: boolean;
+}
+
+/** A normalized reading of every bucket this pool knows about. */
+export interface QuotaSnapshot {
+	buckets: QuotaBucket[];
+	/** Id of the bucket to order by and show. First bucket when unset. */
+	primary?: string;
+	source: QuotaSource;
+	/** Epoch ms the snapshot was produced. */
+	fetchedAt: number;
+}
+
+/** Outcome of one probe attempt, for diagnostics and the `/keyrouter quota` line. */
+export interface QuotaProbeResult {
+	snapshot?: QuotaSnapshot;
+	/** Human-readable reason the probe produced nothing. */
+	error?: string;
+	/** Epoch ms the attempt finished. */
+	at: number;
 }

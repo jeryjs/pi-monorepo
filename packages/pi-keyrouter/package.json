@@ -49,6 +49,8 @@
   },
   "files": [
     "README.md",
+    "docs",
+    "!docs/HANDOFF-*",
     "schema.json",
     "CHANGELOG.md",
     "index.ts",
@@ -58,7 +60,9 @@
     "rotation.ts",
     "notification.ts",
     "types.ts",
-    "identity.ts"
+    "identity.ts",
+    "quota.ts",
+    "quota-probe.ts"
   ],
   "scripts": {
     "test": "node test/fake-openai-server.mjs --selftest && node test/unit-oauth.mjs && node test/unit-identity.mjs && node test/run.mjs",
