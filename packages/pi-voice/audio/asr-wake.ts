@@ -29,7 +29,6 @@ export interface NativeAsrWakeOptions {
 
 interface RecognizerStream {
     acceptWaveform: (input: { sampleRate: number; samples: Float32Array }) => void;
-    inputFinished?: () => void;
 }
 
 interface OnlineRecognizer {

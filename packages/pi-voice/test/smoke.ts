@@ -27,7 +27,6 @@ import {
     resolveAnswers,
     waitingForInputNotice,
 } from "../question.ts";
-import { dispatchTool } from "../bridge/tools.ts";
 import { levelBar, voiceStatusText } from "../ui.ts";
 import { PREBUILT_VOICES } from "../voices.ts";
 import {

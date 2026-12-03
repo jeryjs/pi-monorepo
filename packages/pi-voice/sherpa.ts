@@ -159,14 +159,14 @@ function resolutionRefs(): string[] {
 }
 
 /** Resolve without executing anything (safe for status checks). */
-export function resolveSherpaEntry(): { version: string; path: string } | undefined {
+export function resolveSherpaEntry(): { version: string } | undefined {
     for (const ref of resolutionRefs()) {
         try {
             const require = createRequire(ref);
             const path = require.resolve(`${KWS_PACKAGE}/package.json`);
             const parsed = JSON.parse(readFileSync(path, "utf8")) as { version?: string };
 
-            return { version: parsed.version ?? "unknown", path };
+            return { version: parsed.version ?? "unknown" };
         } catch {
             // try the next location
         }

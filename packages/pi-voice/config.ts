@@ -259,8 +259,6 @@ const VALIDATORS: { [K in keyof VoiceConfig]: (value: unknown) => VoiceConfig[K]
     debug: bool("debug"),
 };
 
-// (validator table is defined below; every field falls back to its default)
-
 export function normalizeVoiceConfig(value: unknown): VoiceConfig {
     const input = value && typeof value === "object" ? (value as Record<string, unknown>) : {};
     const out = {} as VoiceConfig;

@@ -29,7 +29,6 @@ import {
     tokenizeKeyword,
     downloadKwsModel,
     installSherpaPackage,
-    managedDepsDir,
     managedModelDir,
     writeKeywordsFile,
 } from "../sherpa.ts";

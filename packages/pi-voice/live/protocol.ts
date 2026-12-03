@@ -11,10 +11,6 @@ export const LIVE_WS_BASE =
 
 /** Gemini Live input audio format (raw little-endian PCM). */
 export const INPUT_MIME = "audio/pcm;rate=16000";
-/** Gemini Live output audio format. */
-export const OUTPUT_SAMPLE_RATE = 24_000;
-/** Gemini Live input sample rate. */
-export const INPUT_SAMPLE_RATE = 16_000;
 
 export function liveSocketUrl(apiKey: string): string {
     // Override for tests, proxies and mock servers. Everything else (path, setup
@@ -59,25 +55,6 @@ export function decodePcmBase64(value: string): Uint8Array {
 /** Streaming microphone audio. */
 export function audioInputMessage(bytes: Uint8Array): string {
     return JSON.stringify({ realtimeInput: { audio: { data: encodePcmBase64(bytes), mimeType: INPUT_MIME } } });
-}
-
-/** Mark the end of the current audio stream (mic off / paused). */
-export function audioStreamEndMessage(): string {
-    return JSON.stringify({ realtimeInput: { audioStreamEnd: true } });
-}
-
-/** Manual activity markers (only when automatic VAD is disabled). */
-export function activityStartMessage(): string {
-    return JSON.stringify({ realtimeInput: { activityStart: {} } });
-}
-
-export function activityEndMessage(): string {
-    return JSON.stringify({ realtimeInput: { activityEnd: {} } });
-}
-
-/** Text that participates in turn-taking (no model call until turnComplete). */
-export function realtimeTextMessage(text: string): string {
-    return JSON.stringify({ realtimeInput: { text } });
 }
 
 /**

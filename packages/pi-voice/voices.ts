@@ -31,5 +31,3 @@ export const PREBUILT_VOICES = [
     "Sadaltager",
     "Sulafat",
 ] as const;
-
-export type PrebuiltVoice = (typeof PREBUILT_VOICES)[number];

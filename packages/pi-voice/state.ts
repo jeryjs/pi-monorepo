@@ -26,7 +26,6 @@ function entriesOf(ctx: ExtensionContext): unknown[] {
     const manager = ctx.sessionManager as unknown as {
         getBranch?: () => unknown[];
         getEntries?: () => unknown[];
-        getMessages?: () => unknown[];
         entries?: unknown[];
     };
 

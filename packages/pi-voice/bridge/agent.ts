@@ -30,14 +30,6 @@ export interface ApprovalRequest {
     summary: string;
 }
 
-export interface AgentBridgeEvents {
-    /** Pi started/finished a turn or a tool; used for spoken announcements. */
-    activity: { kind: "start" | "settled"; text: string };
-    /** Pi produced a final assistant message. */
-    reply: { text: string };
-    turnEnd: { turnIndex: number };
-}
-
 type Listener = (payload: never) => void;
 
 function textOf(message: unknown): string {
@@ -356,13 +348,6 @@ export class AgentBridge {
         return lines.join("\n");
     }
 
-    recentAssistant(limit = 1): string[] {
-        return this.#recent
-            .filter((message) => message.role === "assistant")
-            .slice(-limit)
-            .map((message) => message.text);
-    }
-
     /**
      * The last `limit` conversational messages, user and assistant alike, oldest first.
      *
@@ -458,9 +443,5 @@ export class AgentBridge {
         resolver(allow);
 
         return true;
-    }
-
-    get hasPendingApproval(): boolean {
-        return this.#pending.size > 0;
     }
 }
