@@ -62,9 +62,34 @@ interface FakeConnection {
     closed: boolean;
 }
 
+/**
+ * The server's refusal when a second client presents the resumption handle of a
+ * session it still holds on its side. The harness used to accept every socket, so
+ * it never produced this close and the "1008 forever, voice can never wake again"
+ * bug was invisible to the whole suite.
+ */
+const CONCURRENT_SESSION_REASON = "BidiGenerateContent session is already connected to an existing client";
+
 interface FakeLive {
     url: string;
     connections: FakeConnection[];
+    /** High-water mark of simultaneously open peers; the fix holds it at 1. */
+    maxConcurrent: number;
+    /**
+     * Opt-in: refuse the next N resume dials with 1008 "already connected", the way
+     * the server refuses a handle whose client slot it still holds. 0 is off;
+     * `Number.POSITIVE_INFINITY` models a slot the server never frees for that handle.
+     * A fresh, handle-less dial is never refused.
+     */
+    refuseNextResume: number;
+    /**
+     * Opt-in: the next N connections never answer the client's close frame, the way a
+     * server that lost the peer's socket behaves. 0 is off. Answering the close is
+     * what the fake always did, which left the bounded close wait untested.
+     */
+    swallowClose: number;
+    /** Reset the high-water mark, so one test can assert against its own run. */
+    resetConcurrency(): void;
     toolResponses(connection: FakeConnection): Record<string, unknown>[];
     send(connection: FakeConnection, message: unknown): void;
     closeConnection(connection: FakeConnection, code: number, reason: string): void;
@@ -74,6 +99,31 @@ interface FakeLive {
 function startFakeLive(): Promise<FakeLive> {
     const connections: FakeConnection[] = [];
     const peers = new Map<number, WebSocketPeer>();
+    /**
+     * Connections whose close frame was swallowed (see `swallowClose`). They are
+     * paused, and a paused readable side defers its own `end`/`close` forever, so the
+     * fake has to resume them before it can retire them.
+     */
+    const swallowed = new Map<number, Duplex>();
+    /** Resumption handle -> the connection that currently holds its client slot. */
+    const handles = new Map<string, number>();
+
+    // The real server allows one client per resumption handle. This used to be the
+    // blind spot: the fake accepted every socket, so a second client for a session
+    // the server still held was never refused and the poisoning bug stayed hidden.
+    let openPeers = 0;
+    let maxConcurrent = 0;
+    let refuseNextResume = 0;
+    let swallowClose = 0;
+
+    const unbind = (connection: FakeConnection): void => {
+        for (const [handle, id] of handles) {
+            if (id === connection.id) {
+                handles.delete(handle);
+            }
+        }
+    };
+
     const server = createServer((_req, res) => {
         res.writeHead(404).end();
     });
@@ -82,6 +132,20 @@ function startFakeLive(): Promise<FakeLive> {
         const connection: FakeConnection = { id: connections.length + 1, setup: undefined, messages: [], closed: false };
 
         connections.push(connection);
+
+        // Per connection, decided at upgrade time: the knob counts *connections*, so
+        // one test cannot swallow a close belonging to the next one.
+        const answersNoClose = swallowClose > 0;
+
+        if (answersNoClose) {
+            swallowClose -= 1;
+        }
+
+        // Refuse the second client exactly as the server does: a policy 1008 with the
+        // known reason and *no* setupComplete, so the peer can never reach "live".
+        const refuseAsConcurrent = (): void => {
+            peers.get(connection.id)?.close(1008, CONCURRENT_SESSION_REASON);
+        };
 
         const peer = acceptWebSocket(req, socket, head, {
             onMessage: (data, isBinary) => {
@@ -100,15 +164,60 @@ function startFakeLive(): Promise<FakeLive> {
                 connection.messages.push(message);
 
                 if (message.setup) {
-                    connection.setup = message.setup as Record<string, unknown>;
+                    const setup = message.setup as Record<string, unknown>;
+                    const handle = (setup.sessionResumption as { handle?: string } | undefined)?.handle;
+
+                    // Opt-in knob for the transient-1008 tests: refuse the next resume(s).
+                    if (refuseNextResume > 0 && handle) {
+                        refuseNextResume -= 1;
+                        refuseAsConcurrent();
+
+                        return;
+                    }
+
+                    if (handle && handles.has(handle)) {
+                        refuseAsConcurrent();
+
+                        return;
+                    }
+
+                    if (handle) {
+                        handles.set(handle, connection.id);
+                    }
+
+                    const fresh = `handle-${connection.id}`;
+
+                    handles.set(fresh, connection.id);
+                    // Recorded only for an accepted client, so a refused socket never
+                    // looks "setup" to the tests that wait on `connection.setup`.
+                    connection.setup = setup;
                     peer?.send(JSON.stringify({ setupComplete: {} }));
                     peer?.send(JSON.stringify({
-                        sessionResumptionUpdate: { newHandle: `handle-${connection.id}`, resumable: true },
+                        sessionResumptionUpdate: { newHandle: fresh, resumable: true },
                     }));
+
+                    if (answersNoClose) {
+                        // A server that already freed its client slot but whose closing
+                        // handshake never completes: the handle is unbound (so a later dial
+                        // is accepted) and the socket stops reading, so the client's close
+                        // frame is never parsed and never answered. Only the client's own
+                        // bounded wait can settle that.
+                        unbind(connection);
+                        swallowed.set(connection.id, socket);
+                        socket.pause();
+                    }
                 }
             },
             onClose: () => {
+                // ws-server calls this once per peer; guard anyway so a double fire
+                // cannot corrupt the concurrency count or the handle bindings.
+                if (connection.closed) {
+                    return;
+                }
+
                 connection.closed = true;
+                openPeers--;
+                unbind(connection);
             },
         });
 
@@ -118,6 +227,8 @@ function startFakeLive(): Promise<FakeLive> {
             return;
         }
 
+        openPeers++;
+        maxConcurrent = Math.max(maxConcurrent, openPeers);
         peers.set(connection.id, peer);
     });
 
@@ -132,6 +243,27 @@ function startFakeLive(): Promise<FakeLive> {
             resolve({
                 url: `ws://127.0.0.1:${address.port}/ws`,
                 connections,
+                get maxConcurrent() {
+                    return maxConcurrent;
+                },
+                get refuseNextResume() {
+                    return refuseNextResume;
+                },
+                set refuseNextResume(value: number) {
+                    refuseNextResume = value;
+                },
+                get swallowClose() {
+                    return swallowClose;
+                },
+                set swallowClose(value: number) {
+                    swallowClose = value;
+                },
+                // A fresh high-water mark from the peers that are open right now, so a
+                // single test can assert `maxConcurrent === 1` without inheriting the
+                // hundreds of cycles the earlier tests ran.
+                resetConcurrency: () => {
+                    maxConcurrent = openPeers;
+                },
                 toolResponses: (connection) => connection.messages.filter((message) => message.toolResponse),
                 send: (connection, message) => {
                     const peer = peers.get(connection.id);
@@ -150,9 +282,19 @@ function startFakeLive(): Promise<FakeLive> {
                         throw new Error(`fake live: connection ${connection.id} is not open`);
                     }
 
+                    // Reading again is what lets the swallowed connection retire: the
+                    // stream reports neither `end` nor `close` while it is paused.
+                    swallowed.get(connection.id)?.resume();
+                    swallowed.delete(connection.id);
                     peer.close(code, reason);
                 },
                 close: () => new Promise<void>((done) => {
+                    for (const socket of swallowed.values()) {
+                        socket.resume();
+                    }
+
+                    swallowed.clear();
+
                     for (const peer of peers.values()) {
                         try {
                             peer.close(1001, "test over");
@@ -340,8 +482,9 @@ function makeController(
     createAudio: (options: NativeTransportOptions) => AudioSink = (options) => new SilentAudio(options),
     onConfigChange?: (next: VoiceConfig) => void,
     onQuestionAnswer?: (result: VoiceAnswerResult) => void,
+    options: VoiceControllerOptions = {},
 ): VoiceController {
-    return new VoiceController(api, ctx, config, { createAudio, onConfigChange, onQuestionAnswer });
+    return new VoiceController(api, ctx, config, { createAudio, onConfigChange, onQuestionAnswer, ...options });
 }
 
 /** Everything the client sent as model input text, for asserting on notices. */
@@ -364,6 +507,22 @@ function makeConfig(overrides: Partial<VoiceConfig> = {}): VoiceConfig {
         announce: false,
         ...overrides,
     } as Partial<VoiceConfig>);
+}
+
+/**
+ * A bare LiveSession pointed at the shared fake endpoint (PI_VOICE_LIVE_URL is
+ * already set to it). No controller, so the reconnect invariants can be exercised
+ * without the idle tick and the wake machinery in the way.
+ */
+function makeLiveSession(): LiveSession {
+    return new LiveSession({
+        apiKey: "test-key",
+        buildSetup: (handle) => ({
+            model: DEFAULT_VOICE_CONFIG.model,
+            sessionResumption: handle ? { handle, resumable: true } : undefined,
+        }),
+        wakeAvailable: true,
+    });
 }
 
 // ---------------------------------------------------------------------------
@@ -645,6 +804,231 @@ await until(() => toolDisabled.liveState === "live", "live after the tool turned
 await toolDisabled.stop();
 assert.deepEqual(persisted, [false], "the tool's change is handed to the persister");
 ok("voice_always_on off while asleep connects the session and persists the change");
+
+// ---------------------------------------------------------------------------
+// 5g. a renew while the mic is gated must recover and stay usable
+// ---------------------------------------------------------------------------
+
+// #tickIdle() gates the mic upstream (setStreaming(false)) but keeps the session,
+// and the max-session renew then fires *while gated*. The resume races the server's
+// ~1 s client-slot hold and is refused with 1008 "already connected to an existing
+// client". The unfixed session marked that 1008 fatal, kept the poisoned handle and
+// parked, so every later wake re-dialled it and never came back. The fake now refuses
+// the resume, which is what makes this test fail on the unfixed code (the session
+// errors with 1008 and the controller parks asleep); the fixed session backs off,
+// drops the handle and dials fresh.
+//
+// Built from DEFAULT_VOICE_CONFIG rather than makeConfig(): the settings validators
+// floor maxSessionMs at 60 s, and the renew has to be reachable inside a test.
+const renewController = makeController(makePi().api,
+    makeCtx(),
+    {
+        ...DEFAULT_VOICE_CONFIG,
+        alwaysOn: true,
+        connectOnWake: false,
+        apiKey: "test-key",
+        autonomy: "steer",
+        debug: false,
+        announce: false,
+        maxSessionMs: 1500,
+    },
+);
+live.resetConcurrency();
+
+const beforeRenew = live.connections.length;
+
+await renewController.start();
+await until(() => Boolean(live.connections[beforeRenew]?.setup), "renew: initial setup");
+
+// alwaysOn starts the session gated; wake once so the idle gate is a real transition.
+renewController.wake();
+await until(() => renewController.liveState === "live", "renew: live after wake");
+
+// Gate the mic exactly as #tickIdle() does. The gate itself must open no socket.
+const beforeGate = live.connections.length;
+
+renewController.sleep();
+assert.equal(renewController.micOpen, false, "the idle gate closes the mic");
+assert.equal(live.connections.length, beforeGate, "the idle gate opens no socket");
+
+// The server still holds the old client slot, so every resume of that handle is
+// refused with 1008 "already connected to an existing client" until a fresh,
+// handle-less dial. The fixed session drops the handle after two refusals and dials
+// fresh; the unfixed one marks it fatal, keeps the handle and parks, so no accepted
+// connection ever follows.
+live.refuseNextResume = Number.POSITIVE_INFINITY;
+
+const gatedSockets = live.connections.length;
+const setupsAfterGate = (): number => live.connections.slice(gatedSockets).filter((connection) => connection.setup !== undefined).length;
+
+await until(() => setupsAfterGate() >= 1, "renew: recovered connection", 10_000);
+
+assert.notEqual(renewController.liveState, "asleep", "the gated renew did not park the session");
+assert.equal(live.maxConcurrent, 1, "the gated renew never held two Live clients at once");
+
+// The handle is not poisoned: the next wake is heard on the renewed session.
+renewController.wake();
+await until(() => renewController.liveState === "live", "renew: live after the renew", 8000);
+assert.equal(renewController.micOpen, true, "the mic is open again after the renew");
+
+live.refuseNextResume = 0;
+await renewController.stop();
+ok("a renew while the mic is gated rotates one socket and the session comes back live");
+
+// ---------------------------------------------------------------------------
+// 5h. session-level reconnect invariants: one Live socket at a time
+// ---------------------------------------------------------------------------
+
+// LiveSession only: no controller, no idle tick, no long waits.
+live.resetConcurrency();
+const reconnectSession = makeLiveSession();
+const reconnectBase = live.connections.length;
+
+reconnectSession.connect();
+await until(() => reconnectSession.state === "live", "session-level: live");
+
+reconnectSession.reconnectNow();
+await until(
+    () => reconnectSession.state === "live" && live.connections.length >= reconnectBase + 2,
+    "session-level: live after reconnect",
+    8000,
+);
+
+assert.equal(live.maxConcurrent, 1, "reconnect never opened the next Live socket before the previous closed");
+assert.equal(live.connections.length, reconnectBase + 2, "reconnect opened exactly one new socket");
+await reconnectSession.close();
+ok("reconnectNow closes the old socket before dialling the next one");
+
+// A transient refusal: the server still holds the session's client slot for a
+// moment and answers 1008 "already connected". That must never be fatal — the
+// session backs off and reaches live on a later connection.
+live.resetConcurrency();
+const refusalSession = makeLiveSession();
+const refusalBase = live.connections.length;
+
+refusalSession.connect();
+await until(() => refusalSession.state === "live", "refusal: live");
+
+live.refuseNextResume = 1;
+refusalSession.reconnectNow();
+await until(
+    () => refusalSession.state === "live" && live.connections.length >= refusalBase + 3,
+    "refusal: recovered live",
+    10_000,
+);
+
+assert.equal(refusalSession.fatal, false, "the transient refusal was not treated as fatal");
+assert.equal(live.maxConcurrent, 1, "the refusal and its retry never held two Live clients");
+live.refuseNextResume = 0;
+await refusalSession.close();
+ok("a transient 1008 'already connected' refusal recovers to a live session");
+
+// A GoAway rotation (the server's proactive "reconnect now") uses the same path and
+// must keep the one-socket invariant too.
+live.resetConcurrency();
+const goAwaySession = makeLiveSession();
+const goAwayBase = live.connections.length;
+
+goAwaySession.connect();
+await until(() => goAwaySession.state === "live", "goaway: live");
+
+live.send(live.connections[goAwayBase]!, { goAway: { timeLeft: "2s" } });
+await until(
+    () => goAwaySession.state === "live" && live.connections.length >= goAwayBase + 2,
+    "goaway: live after rotation",
+    8000,
+);
+
+assert.equal(live.maxConcurrent, 1, "the GoAway rotation never held two Live clients");
+await goAwaySession.close();
+ok("a GoAway proactively rotates through one Live socket");
+
+// ---------------------------------------------------------------------------
+// 5i. a close the server never answers still re-dials, after the bounded wait
+// ---------------------------------------------------------------------------
+
+// The fake always answered a client's close frame, so the one branch with no
+// coverage was the one that matters when the server does not: a socket that stopped
+// reading keeps the close in flight forever. Waiting on that close forever froze the
+// resume path; dialling on a fixed timer instead opened the next socket while the
+// server still held the old client slot (the 1008 poison). The knob swallows the
+// close for exactly one connection, and the session must still re-dial — once, after
+// the bounded wait, resuming the handle it kept.
+live.resetConcurrency();
+const unansweredSession = makeLiveSession();
+const unansweredBase = live.connections.length;
+
+live.swallowClose = 1;
+unansweredSession.connect();
+await until(() => unansweredSession.state === "live", "unanswered close: live");
+
+const unanswered = live.connections[unansweredBase]!;
+
+assert.equal(unanswered.closed, false, "the fake never answered this connection's close");
+
+unansweredSession.reconnectNow();
+
+// Not the ~150 ms observed-close path: nothing on the wire can settle this close, so
+// no dial may happen before the 2 s wait expires. If it did, the session would be
+// dialling into a slot it has no evidence is free.
+await new Promise((resolve) => setTimeout(resolve, 1500));
+assert.equal(live.connections.length, unansweredBase + 1, "no dial while the close is still unobserved");
+assert.equal(unansweredSession.dialling, true, "the session reports the close as in flight");
+
+await until(() => live.connections.length >= unansweredBase + 2, "re-dial after the unobserved close", 10_000);
+
+const redial = live.connections[unansweredBase + 1]!;
+
+await until(() => Boolean(redial.setup), "unanswered close: re-dialled setup", 8000);
+assert.equal(
+    (redial.setup?.sessionResumption as { handle?: string } | undefined)?.handle,
+    `handle-${unanswered.id}`,
+    "the re-dial resumed the handle the session kept",
+);
+assert.equal(unansweredSession.state, "live", "the session is live again on the re-dial");
+assert.equal(unansweredSession.fatal, false, "an unanswered close is not fatal");
+
+// Retire the connection the fake left hanging before the next test resets the
+// high-water mark; a paused peer is not evidence of a second live client.
+live.closeConnection(unanswered, 1000, "test over");
+await until(() => unanswered.closed === true, "unanswered close: connection retired");
+live.swallowClose = 0;
+await unansweredSession.close();
+ok("a close the server never answers still re-dials once, after the bounded wait");
+
+// A stop that lands while a resume-close is still in flight must wait for that close
+// too. close() is what lets the caller release the workspace, so resolving early would
+// hand the next session a client slot the server may still be holding — the 1008 that
+// wedged the wake path (I1).
+live.resetConcurrency();
+const stopDuringResume = makeLiveSession();
+const stopBase = live.connections.length;
+
+live.swallowClose = 1;
+stopDuringResume.connect();
+await until(() => stopDuringResume.state === "live", "stop-during-resume: live");
+
+const hanging = live.connections[stopBase]!;
+
+stopDuringResume.reconnectNow();
+
+const stopped = stopDuringResume.close();
+const settledEarly = await Promise.race([
+    stopped.then(() => true),
+    new Promise<boolean>((resolve) => setTimeout(() => resolve(false), 300)),
+]);
+
+assert.equal(settledEarly, false, "close() waits for a close that is already in flight");
+assert.equal(stopDuringResume.dialling, true, "the unobserved close is still the thing in flight");
+
+await stopped;
+assert.equal(stopDuringResume.state, "closed", "the session reports closed once that close is bounded out");
+assert.equal(live.connections.length, stopBase + 1, "the stop dialled nothing");
+
+live.closeConnection(hanging, 1000, "test over");
+await until(() => hanging.closed === true, "stop-during-resume: connection retired");
+live.swallowClose = 0;
+ok("stopping while a resume-close is in flight waits for that close before reporting done");
 
 // ---------------------------------------------------------------------------
 // 6. tool calls: honest results, real abort

@@ -9,7 +9,8 @@
  *   - tool-call, transcription, interruption, usage and GoAway signals
  */
 
-import { Emitter, backoffDelay, log, sleep, warn } from "../util.ts";
+import { Emitter, backoffDelay, log, warn } from "../util.ts";
+import { crashTrail } from "../crashlog.ts";
 import {
     audioInputMessage,
     clientContentMessage,
@@ -81,6 +82,20 @@ const OPEN = 1;
 const MAX_RECONNECT_ATTEMPTS = 5;
 
 /**
+ * How long to wait for a socket's `close` event before concluding the socket is
+ * gone anyway. A socket still in CONNECTING has no `close` event to give, and
+ * waiting on one forever left the resume path frozen.
+ */
+const CLOSE_OBSERVE_TIMEOUT_MS = 2_000;
+/** Dial this soon after an *observed* close: the server is already freeing the slot. */
+const RESUME_AFTER_CLOSE_MS = 150;
+/**
+ * Dial this late when the close was never observed. The server holds the old client
+ * slot for about a second, and racing it is what produced 1008 "already connected".
+ */
+const RESUME_AFTER_UNOBSERVED_MS = 1_200;
+
+/**
  * Close reasons that will never succeed by retrying. Retrying a quota/billing
  * refusal is what turns one 1011 into a storm of rejected Live sessions.
  */
@@ -138,6 +153,16 @@ export function isStaleHandleClose(code: number | undefined, reason: string | un
     }
 
     return /session not found|invalid argument/i.test(reason ?? "");
+}
+
+/**
+ * The server refusing a second client for a session that still holds one. It is
+ * transient — the old slot frees within about a second and a fresh dial succeeds —
+ * so treating it as a fatal 1008 kept the poison resumption handle and left voice
+ * dead until Pi restarted.
+ */
+export function isConcurrentSessionClose(code: number | undefined, reason: string | undefined): boolean {
+    return code === 1008 && /already connected to an existing client/i.test(reason ?? "");
 }
 
 export function friendlyCloseError(code: number | undefined, reason: string | undefined): string {
@@ -200,6 +225,12 @@ export class LiveSession extends Emitter<LiveSessionEvents> {
     #generation = 0;
     #closedByUser = false;
     #reconnectTimer: ReturnType<typeof setTimeout> | undefined;
+    /** A close whose `close` event has not been observed yet; it blocks a new dial. */
+    #closing: Promise<boolean> | undefined;
+    /** Consecutive 1008 "already connected" refusals since the last healthy setup. */
+    #concurrentRefusals = 0;
+    /** Shared by repeated close() calls so they await one release. */
+    #closePromise: Promise<void> | undefined;
     #streaming: boolean;
     #setupComplete = false;
     #outbox: string[] = [];
@@ -247,17 +278,29 @@ export class LiveSession extends Emitter<LiveSessionEvents> {
         return this.#fatal;
     }
 
+    /** True iff a socket exists or a close/dial for one is in flight. */
+    get dialling(): boolean {
+        return this.#ws !== undefined || this.#closing !== undefined;
+    }
+
     /** Whether mic audio will reach the model right now. */
     get acceptsMic(): boolean {
         return this.#streaming && this.#state === "live" && this.#setupComplete;
     }
 
     connect(): void {
-        this.#closedByUser = false;
-
-        if (this.#ws) {
+        if (this.#ws || this.#closing) {
+            // A dial now would open a second Live client while the previous socket is
+            // still open or still closing, which the server answers with 1008
+            // "already connected to an existing client". Refuse here and let the dial
+            // already scheduled after that close serve this request too (I2). The close
+            // that blocks us is either one that re-dials when observed, or a deliberate
+            // stop, which a wake must not undo.
             return;
         }
+
+        this.#closedByUser = false;
+        this.#closePromise = undefined;
 
         const generation = ++this.#generation;
         this.#setupComplete = false;
@@ -393,24 +436,50 @@ export class LiveSession extends Emitter<LiveSessionEvents> {
         this.#ws = undefined;
         this.#generation++;
 
-        if (socket) {
-            try {
-                socket.close(1000, "resume");
-            } catch {
-                // ignore
-            }
-        }
+        // Dialling on a fixed timer opened the new socket while the server still held
+        // the old client slot, and the server answered every later resume with 1008
+        // "already connected to an existing client" until Pi restarted. Observe the
+        // old socket's close first, then dial (I1). With no socket of our own but a
+        // close still in flight, that close is the one to wait on.
+        const closing = socket
+            ? this.#closeSocket(socket, 1000, "resume")
+            : this.#closing ?? Promise.resolve(true);
 
-        // Let the server release the old Live session before opening a new one;
-        // overlapping sessions are what trips the concurrent-session quota.
-        setTimeout(() => {
-            if (!this.#closedByUser) {
-                this.connect();
+        this.#closing = closing;
+
+        void closing.then((observed) => {
+            if (this.#closing === closing) {
+                this.#closing = undefined;
             }
-        }, 400).unref?.();
+
+            if (this.#closedByUser) {
+                return;
+            }
+
+            // An observed close means the server is already freeing the slot, so a
+            // short pause is enough; an unobserved one needs the documented ~1 s.
+            const delay = observed ? RESUME_AFTER_CLOSE_MS : RESUME_AFTER_UNOBSERVED_MS;
+
+            this.#reconnectTimer = setTimeout(() => {
+                this.#reconnectTimer = undefined;
+                this.connect();
+            }, delay);
+            (this.#reconnectTimer as { unref?: () => void }).unref?.();
+        });
     }
 
-    close(): void {
+    /**
+     * Close the socket and resolve once the close has been observed, or after a
+     * bounded wait when the event never arrives. Awaiting this tells the caller the
+     * server's client slot is genuinely released instead of dialling into an
+     * "already connected" refusal. Idempotent: repeated calls share one promise, and
+     * it is safe to call with no socket.
+     */
+    close(): Promise<void> {
+        if (this.#closePromise) {
+            return this.#closePromise;
+        }
+
         this.#closedByUser = true;
         this.#generation++;
 
@@ -428,18 +497,61 @@ export class LiveSession extends Emitter<LiveSessionEvents> {
         this.#ws = undefined;
         this.#setupComplete = false;
 
-        if (socket) {
-            try {
-                socket.close(1000, "shutdown");
-            } catch {
-                // ignore
-            }
-        }
+        // A resume-close started moments ago is still the one to wait on: returning
+        // early would let the caller release the workspace while the server still holds
+        // the old client slot, which is the 1008 that wedged the wake path (I1).
+        const closing = socket
+            ? this.#closeSocket(socket, 1000, "shutdown")
+            : this.#closing ?? Promise.resolve(true);
 
-        this.#setState("closed");
+        this.#closing = closing;
+        this.#closePromise = closing.then(() => {
+            if (this.#closing === closing) {
+                this.#closing = undefined;
+            }
+
+            this.#setState("closed");
+        });
+
+        return this.#closePromise;
     }
 
     // -----------------------------------------------------------------------
+
+    /**
+     * Close a socket and resolve true once its `close` event fires, or false after a
+     * bounded wait when it never does — a socket still in CONNECTING has no `close`
+     * event to give, and waiting on one forever froze the resume path.
+     */
+    #closeSocket(socket: WebSocketLike, code: number, reason: string): Promise<boolean> {
+        return new Promise<boolean>((resolve) => {
+            let settled = false;
+            let timer: ReturnType<typeof setTimeout>;
+
+            const settle = (observed: boolean): void => {
+                if (settled) {
+                    return;
+                }
+
+                settled = true;
+                clearTimeout(timer);
+                resolve(observed);
+            };
+
+            timer = setTimeout(() => settle(false), CLOSE_OBSERVE_TIMEOUT_MS);
+            (timer as { unref?: () => void }).unref?.();
+
+            socket.addEventListener("close", () => settle(true));
+
+            try {
+                socket.close(code, reason);
+            } catch {
+                // undici throws InvalidStateError while the socket is still CONNECTING.
+                // Abandoning the wait there was how a dial raced the server's slot
+                // release; keep waiting instead — the event or the timeout settles it.
+            }
+        });
+    }
 
     #send(payload: string, queueable = false): boolean {
         const socket = this.#ws;
@@ -536,6 +648,31 @@ export class LiveSession extends Emitter<LiveSessionEvents> {
             return;
         }
 
+        // The server refused a second client for a session it still holds. It is
+        // transient: the old slot frees in about a second and a fresh dial is never
+        // refused. Treating this as a fatal 1008 kept the poison handle and left
+        // voice dead until Pi restarted. Back off, and after two refusals drop the
+        // handle so the next dial starts a fresh session (I3).
+        if (isConcurrentSessionClose(code, reason)) {
+            this.#concurrentRefusals++;
+
+            if (this.#concurrentRefusals >= 2 && this.#handle) {
+                this.#handle = undefined;
+                this.emit("handleInvalid", undefined);
+                log("live", "server refused the resumed session twice; dropping the handle (a fresh dial is never refused)");
+            }
+
+            this.#setState("reconnecting");
+
+            this.#reconnectTimer = setTimeout(() => {
+                this.#reconnectTimer = undefined;
+                this.connect();
+            }, 500 * this.#concurrentRefusals);
+            (this.#reconnectTimer as { unref?: () => void }).unref?.();
+
+            return;
+        }
+
         if (isFatalClose(code, reason)) {
             this.#fatal = true;
             this.#setState("error");
@@ -622,6 +759,7 @@ export class LiveSession extends Emitter<LiveSessionEvents> {
         if (message.setupComplete) {
             this.#setupComplete = true;
             this.#attempt = 0;
+            this.#concurrentRefusals = 0;
             this.#setState(this.#streaming ? "live" : "sleeping");
             log("live", "setup complete");
             this.#flushOutbox();
@@ -680,6 +818,10 @@ export class LiveSession extends Emitter<LiveSessionEvents> {
 
         if (message.toolCall?.functionCalls) {
             for (const call of message.toolCall.functionCalls) {
+                // In the crash trail: a burst of function calls is one of the few
+                // things the model does that the audio path never sees.
+                crashTrail(`toolCall ${call.name ?? "?"}`);
+
                 this.emit("toolCall", {
                     id: call.id ?? call.name ?? "",
                     name: call.name ?? "",
@@ -751,31 +893,3 @@ export class LiveSession extends Emitter<LiveSessionEvents> {
         }
     }
 }
-
-/** Convenience: wait until the session reaches a terminal setup state or times out. */
-export async function waitForLive(session: LiveSession, timeoutMs = 15_000): Promise<boolean> {
-    if (session.state === "live" || session.state === "sleeping") {
-        return true;
-    }
-
-    return await new Promise<boolean>((resolve) => {
-        const timer = setTimeout(() => {
-            off();
-            resolve(false);
-        }, timeoutMs);
-
-        const off = session.on("state", (state) => {
-            if (state === "live" || state === "sleeping") {
-                clearTimeout(timer);
-                off();
-                resolve(true);
-            } else if (state === "error" || state === "closed") {
-                clearTimeout(timer);
-                off();
-                resolve(false);
-            }
-        });
-    });
-}
-
-export { sleep };

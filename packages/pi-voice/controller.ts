@@ -40,7 +40,7 @@ import {
     type VoiceQuestionRequest,
 } from "./question.ts";
 import { setVoiceStatus, voiceStatusText } from "./ui.ts";
-import { log, warn } from "./util.ts";
+import { log, sleep, warn } from "./util.ts";
 
 /**
  * Injection point for the audio side. The product always uses ffmpeg; the
@@ -632,8 +632,8 @@ export class VoiceController implements VoiceControl {
                 throw new Error("voice start cancelled");
             }
 
-            session.close();
-
+            // The session is closed (and awaited) by the #teardown that #start runs for
+            // this throw, so closing it here as well was redundant.
             throw new Error(
                 `voice needs ffmpeg for microphone and speaker: ${String(error)}. `
                 + "Install ffmpeg and check the input/output device in /voice → Audio "
@@ -651,11 +651,8 @@ export class VoiceController implements VoiceControl {
 
         if (!this.#dormant) {
             this.#scheduleMaxSession();
-        }
-
-        // Dormant: there is no handle yet, and writing `undefined` here would look
-        // like a deliberate clear. Leave the persisted handle alone until we connect.
-        if (!this.#dormant) {
+            // Asleep there is no handle yet, and writing `undefined` would look like a
+            // deliberate clear: leave the persisted handle alone until we connect.
             persistVoiceState(this.pi, {
                 handle: session.resumptionHandle,
                 model: this.#config.model,
@@ -676,10 +673,7 @@ export class VoiceController implements VoiceControl {
             this.#idleTimer = undefined;
         }
 
-        if (this.#maxSessionTimer) {
-            clearTimeout(this.#maxSessionTimer);
-            this.#maxSessionTimer = undefined;
-        }
+        this.#clearMaxSession();
 
         const session = this.#session;
         this.#session = undefined;
@@ -699,7 +693,9 @@ export class VoiceController implements VoiceControl {
         setVoiceStatus(this.ctx, undefined);
 
         try {
-            session?.close();
+            // Awaited (bounded, ~2 s): the old slot must be released before a following
+            // start() dials, or the server refuses the new session as a concurrent client.
+            await session?.close();
         } catch (error) {
             log("controller", "session close failed", error);
         }
@@ -828,12 +824,17 @@ export class VoiceController implements VoiceControl {
         return { restart, reconnected };
     }
 
-    /** Renew the Live socket before the server's own session limits bite. */
-    #scheduleMaxSession(): void {
+    /** Drop the renew timer, if armed. Shared by start, teardown and dormancy. */
+    #clearMaxSession(): void {
         if (this.#maxSessionTimer) {
             clearTimeout(this.#maxSessionTimer);
             this.#maxSessionTimer = undefined;
         }
+    }
+
+    /** Renew the Live socket before the server's own session limits bite. */
+    #scheduleMaxSession(): void {
+        this.#clearMaxSession();
 
         const limit = Math.round(this.#config.maxSessionMs);
 
@@ -844,7 +845,11 @@ export class VoiceController implements VoiceControl {
         this.#maxSessionTimer = setTimeout(() => {
             this.#maxSessionTimer = undefined;
 
-            if (!this.#running) {
+            // Asleep means no socket *and* no timer that dials (I4). Renewing a dormant
+            // session dialled a socket into a sleeping session and left the server
+            // holding its client slot. Waking re-arms this through #flushWakeAudio, so a
+            // guard-return here must not re-arm it.
+            if (!this.#running || this.#dormant) {
                 return;
             }
 
@@ -905,7 +910,15 @@ export class VoiceController implements VoiceControl {
             // Streaming first, so `setupComplete` lands on `live` rather than
             // `sleeping` (the session was created with startSleeping).
             session.setStreaming(true);
-            session.connect();
+            this.#dialForWake(session);
+
+            // `#armDormant` also runs on transport errors that fire with the socket
+            // still open. Such a session neither re-dials nor emits a fresh "live", so
+            // the buffered wake would stick forever: flush it the moment it is usable.
+            if (this.#dormant && (session.state === "live" || session.state === "sleeping")) {
+                this.#flushWakeAudio();
+            }
+
             this.#renderStatus(true);
             this.#native?.setStreaming(true);
 
@@ -914,6 +927,27 @@ export class VoiceController implements VoiceControl {
 
         session?.setStreaming(true);
         this.#native?.setStreaming(true);
+    }
+
+    /**
+     * Open a socket for a wake without ever dropping the wake.
+     *
+     * `connect()` does nothing while a socket is open and only queues a dial while a
+     * close is in flight, and `#armDormant` is reached from errors that fire with the
+     * socket still open: a plain `connect()` left `#wakePending` true forever and every
+     * later wake no-oped too. A parked or broken session is rotated instead, and a
+     * connect() that dialled nothing forces a rotation so the wake is never lost.
+     */
+    #dialForWake(session: LiveSession): void {
+        if (session.fatal || session.state === "error") {
+            session.reconnectNow();
+        } else {
+            session.connect();
+        }
+
+        if (!session.dialling) {
+            session.reconnectNow();
+        }
     }
 
     /**
@@ -1427,6 +1461,9 @@ export class VoiceController implements VoiceControl {
         this.#wakePending = false;
         this.#pendingAudio = [];
         this.#pendingBytes = 0;
+        // Asleep means no socket and no timer that dials (I4): the renew timer used to
+        // stay armed here and dial a socket into a sleeping session.
+        this.#clearMaxSession();
         log("controller", `asleep after session end (${reason})`);
         this.#renderStatus(true);
     }
