@@ -212,6 +212,14 @@ await test("a half-duplex barge-in forwards the frames it held", async () => {
 });
 
 await test("the Windows input cache is keyed and expires hermetically", async () => {
+    if (process.platform !== "win32") {
+        // detectDefaultInput returns the platform default before it ever reads the
+        // cache, so there is nothing to assert here.
+        console.log("  skip  (Windows-only cache)");
+
+        return;
+    }
+
     const { detectDefaultInput, inputCachePath } = await import("../audio/native.ts");
     const bogus = join(binDir, "does-not-exist.exe");
     const path = inputCachePath(bogus);
