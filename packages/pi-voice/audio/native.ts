@@ -569,6 +569,10 @@ export class NativeTransport implements AudioSink {
     #playerMinimal = false;
     /** Consecutive ffplay respawns, so an early death cannot wedge playback. */
     #playerAttempts = 0;
+    /** When the current player was spawned, so a healthy one can reset the ladder. */
+    #playerSpawnedAt = 0;
+    /** Set once the ladder is exhausted; only a healthy player clears it. */
+    #playerExhausted = false;
     #carry = Buffer.alloc(0);
     #captureAttempts = 0;
     #captureTimer: ReturnType<typeof setTimeout> | undefined;
@@ -589,6 +593,8 @@ export class NativeTransport implements AudioSink {
 
     /** Restart ffplay at most this many times before reporting failure. */
     static readonly PLAYER_ATTEMPTS = 5;
+    /** A player that lived this long is healthy; its next death starts a fresh ladder. */
+    static readonly PLAYER_HEALTHY_MS = 5000;
 
     /**
      * How long the wake detectors stay off after the mic is muted.
@@ -982,7 +988,16 @@ export class NativeTransport implements AudioSink {
             windowsHide: true,
         });
 
-        this.#playerAttempts = 0;
+        // The attempt counter is deliberately NOT reset here: it used to be, so a
+        // player that died at once was replaced forever every 300 ms and the ladder
+        // never reached its cap. It resets in the exit handler once a player has
+        // proved it can stay up (PLAYER_HEALTHY_MS).
+        if (this.#playerExhausted) {
+            this.#log("ffplay is parked after repeated failures; not respawning");
+            return;
+        }
+
+        this.#playerSpawnedAt = Date.now();
         crashTrail("ffplay spawned");
 
         child.on("error", (error) => this.#error(`ffplay: ${error.message}`));
@@ -1055,11 +1070,21 @@ export class NativeTransport implements AudioSink {
                 return;
             }
 
+            // A player that stayed up long enough to be healthy starts a fresh
+            // ladder; one that died at once keeps consuming it.
+            if (Date.now() - this.#playerSpawnedAt >= NativeTransport.PLAYER_HEALTHY_MS) {
+                this.#playerAttempts = 0;
+                this.#playerExhausted = false;
+            }
+
             // Only a session that is still running counts the attempt: an exit
             // that arrives after stop() must not consume the ladder.
             const next = playerRespawn(this.#playerAttempts, NativeTransport.PLAYER_ATTEMPTS);
 
             if (next.error) {
+                // Latch it: without this, any later flush() would spawn a fresh
+                // player and the "cap" would never actually hold.
+                this.#playerExhausted = true;
                 this.#error("ffplay could not be restarted; check ffplayPath in /voice → Audio");
 
                 return;

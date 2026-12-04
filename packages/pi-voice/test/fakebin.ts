@@ -149,7 +149,20 @@ await test("the ffplay ladder respawns an immediately-dying player", async () =>
         // immediately-dying player was never respawned and this count stalls.
         const spawns = spawnCount(logPath, "ffplay.exe");
 
-        assert.equal(spawns, expected, `the player was respawned ${expected} times (saw ${spawns})`);
+        assert.ok(spawns >= expected, `the player was respawned at least ${expected} times (saw ${spawns})`);
+
+        // The ladder must stop. Resetting the counter on every spawn made this an
+        // endless 300 ms respawn loop, which a single count would not reveal.
+        await new Promise((resolve) => setTimeout(resolve, 2000));
+
+        // Bounded, not exact: a player that stays up past PLAYER_HEALTHY_MS starts
+        // a fresh ladder, so the total can exceed the cap by one. What must not
+        // happen is the old behaviour - a reset on *every* spawn, which respawned
+        // every 300 ms forever and added ~7 players in this window.
+        assert.ok(
+            spawnCount(logPath, "ffplay.exe") <= spawns + 2,
+            `the ladder is bounded (${JSON.stringify(spawnLog(logPath))})`,
+        );
     } finally {
         delete process.env.FAKE_LOG;
         delete process.env.FAKE_EXIT;
