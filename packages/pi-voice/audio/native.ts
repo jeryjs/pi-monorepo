@@ -24,6 +24,7 @@ import { AcousticEchoCanceller, PlaybackReference, floatToInt16, resample24kTo16
 import { absorbPipeErrors, killTree, spawnManaged, STDIO_IGNORE, STDIO_IN_PIPE, STDIO_OUT_PIPE } from "./process.ts";
 import { NativeAsrWakeSpotter } from "./asr-wake.ts";
 import { NativeKeywordSpotter } from "./kws.ts";
+import { BargeInGate } from "./barge-in.ts";
 import { asrModelStatus, resolvedAsrModelDir, resolvedModelDir, sherpaStatus } from "../sherpa.ts";
 
 export interface NativeTransportOptions {
@@ -133,6 +134,26 @@ export function wantsKwsEngine(configured: VoiceConfig["wakeEngine"], asrStarted
     }
 
     return !asrStarted;
+}
+
+/**
+ * The next ffplay respawn, or the error to report.
+ *
+ * A missing binary or a rejected option kills the player immediately; the old guard
+ * only respawned a player that had lived for a second, so playback stayed dead
+ * forever (AUDIO-009).
+ */
+export function playerRespawn(
+    attempts: number,
+    max: number,
+): { attempt: number; delayMs: number; error?: false } | { error: true } {
+    if (attempts >= max) {
+        return { error: true };
+    }
+
+    const attempt = attempts + 1;
+
+    return { attempt, delayMs: 300 * attempt };
 }
 
 /** Floor for the adaptive noise estimate. */
@@ -551,9 +572,8 @@ export class NativeTransport implements AudioSink {
     #carry = Buffer.alloc(0);
     #captureAttempts = 0;
     #captureTimer: ReturnType<typeof setTimeout> | undefined;
-    #halfDuplexVoicedMs = 0;
-    /** Frames held while the barge-in is being confirmed (AUDIO-010). */
-    #halfDuplexPrefix: Float32Array[] = [];
+    /** Confirms a barge-in and holds its first frames (AUDIO-010). */
+    #bargeIn = new BargeInGate();
     /** Half a sample carried between playback chunks (AUDIO-015). */
     #gainCarry = 0;
     /** Counts playback chunks, so the crash trail can say how far a turn got. */
@@ -738,7 +758,7 @@ export class NativeTransport implements AudioSink {
         this.#started = true;
         this.#starting = false;
         this.#captureAttempts = 0;
-        this.#halfDuplexVoicedMs = 0;
+        this.#bargeIn.reset();
         this.#log("native audio started");
     }
 
@@ -1022,17 +1042,25 @@ export class NativeTransport implements AudioSink {
             // Respawn on a ladder, not only when the player lived for a second: a
             // missing binary or a rejected option kills it immediately, and the old
             // guard then left the session silent forever (AUDIO-009).
-            if (this.#started && this.#playerAttempts < NativeTransport.PLAYER_ATTEMPTS) {
-                this.#playerAttempts++;
+            const next = playerRespawn(this.#playerAttempts, NativeTransport.PLAYER_ATTEMPTS);
 
-                setTimeout(() => {
-                    if (this.#started && !this.#player) {
-                        this.#spawnPlayer();
-                    }
-                }, 300 * this.#playerAttempts);
-            } else if (this.#started) {
-                this.#error("ffplay could not be restarted; check ffplayPath in /voice → Audio");
+            if (!this.#started) {
+                return;
             }
+
+            if (next.error) {
+                this.#error("ffplay could not be restarted; check ffplayPath in /voice → Audio");
+
+                return;
+            }
+
+            this.#playerAttempts = next.attempt;
+
+            setTimeout(() => {
+                if (this.#started && !this.#player) {
+                    this.#spawnPlayer();
+                }
+            }, next.delayMs);
         });
 
         this.#player = child;
@@ -1285,32 +1313,17 @@ export class NativeTransport implements AudioSink {
         // frame used to cut the model off — a cough or a door slam — so require
         // ~60 ms of speech first.
         if (this.options.config.nativeAec === "half-duplex" && this.playing) {
-            if (rms < bargeThreshold) {
-                this.#halfDuplexVoicedMs = 0;
-                this.#halfDuplexPrefix.length = 0;
+            const held = this.#bargeIn.push(rawFloat, rms, bargeThreshold);
 
+            if (!held) {
                 return;
             }
 
-            this.#halfDuplexVoicedMs += 20;
-
-            if (this.#halfDuplexVoicedMs < 60) {
-                // Hold the frames instead of dropping them: the old code returned
-                // before onMic, so the model was cut off but never heard the first
-                // syllable of the interruption (AUDIO-010).
-                this.#halfDuplexPrefix.push(rawFloat);
-
-                return;
-            }
-
-            this.#halfDuplexVoicedMs = 0;
             this.flush();
 
-            for (const held of this.#halfDuplexPrefix) {
-                this.options.onMic(float32ToPcm16(held));
+            for (const frame of held) {
+                this.options.onMic(float32ToPcm16(frame));
             }
-
-            this.#halfDuplexPrefix.length = 0;
         }
 
         const outgoing = this.#cancel(rawFloat, frame);

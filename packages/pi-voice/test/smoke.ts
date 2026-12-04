@@ -14,7 +14,8 @@ import { describeStart, parseBool } from "../commands.ts";
 import { DEFAULT_VOICE_CONFIG, normalizeVoiceConfig, patchReport, patchVoiceConfig, saveVoiceConfig, loadVoiceConfig } from "../config.ts";
 import { expandEnvRef, keySourceLabel, readKeyFromAuthJson, resolveGeminiKey } from "../keychain.ts";
 import { AcousticEchoCanceller, PlaybackReference, floatToInt16, resample24kTo16k } from "../audio/aec.ts";
-import { adaptNoiseFloor, micVerdict, gainToFloat, playbackArgs, scalePcm16Carry, wantsAsrEngine, wantsKwsEngine } from "../audio/native.ts";
+import { adaptNoiseFloor, micVerdict, gainToFloat, playbackArgs, scalePcm16Carry, wantsAsrEngine, wantsKwsEngine, playerRespawn } from "../audio/native.ts";
+import { BargeInGate } from "../audio/barge-in.ts";
 import { NativeKeywordSpotter } from "../audio/kws.ts";
 import { NativeAsrWakeSpotter } from "../audio/asr-wake.ts";
 import { friendlyCloseError, isDormantClose, isFatalClose, isStaleHandleClose } from "../live/session.ts";
@@ -1900,6 +1901,78 @@ test("an empty numeric TUI field keeps the current value", async () => {
 
 // LIFE-009 (config sink re-pointed on reload) needs the controller harness; it is
 // covered in test/lifecycle.ts, which has makePi/makeCtx/SilentAudio.
+
+test("the ffplay respawn ladder retries then reports", () => {
+    // AUDIO-009: respawn was gated on the player having lived for a second, so an
+    // immediate death (missing binary, rejected option) left no player at all.
+    const first = playerRespawn(0, 5);
+
+    assert.ok(!first.error, "the first retry is allowed");
+    assert.equal(first.attempt, 1);
+    assert.equal(first.delayMs, 300, "and prompt");
+
+    const second = playerRespawn(1, 5);
+
+    assert.ok(!second.error);
+    assert.equal(second.delayMs, 600, "the ladder backs off");
+
+    const last = playerRespawn(4, 5);
+
+    assert.ok(!last.error, "the fifth attempt is still allowed");
+    assert.equal(playerRespawn(5, 5).error, true, "then it reports instead of looping");
+});
+
+test("a barge-in holds the first frames and sends them with the cut", () => {
+    // AUDIO-010: the 60 ms gate returned before onMic, so the model was cut off
+    // but never heard the first syllable of the interruption.
+    const gate = new BargeInGate();
+    const loud = new Float32Array(320).fill(0.5);
+    const quiet = new Float32Array(320).fill(0.001);
+
+    assert.equal(gate.push(loud, 0.5, 0.05), undefined, "the first frame is held");
+    assert.equal(gate.heldCount, 1);
+    assert.equal(gate.push(loud, 0.5, 0.05), undefined, "the second is held");
+    assert.equal(gate.heldCount, 2);
+
+    const fired = gate.push(loud, 0.5, 0.05);
+
+    // The third frame fires; the gate returns the two it was holding. The caller
+    // sends the firing frame itself, so the model hears all three.
+    assert.equal(fired?.length, 2, "the two held frames are returned");
+    assert.equal(gate.heldCount, 0, "and the hold is released");
+
+    // A quiet frame resets the partial count.
+    gate.push(loud, 0.5, 0.05);
+    gate.push(quiet, 0.001, 0.05);
+
+    assert.equal(gate.heldCount, 0, "quiet frames are not held");
+    assert.equal(gate.push(loud, 0.5, 0.05), undefined, "and the count starts over");
+});
+
+test("an expired Windows input cache is re-enumerated", async () => {
+    // AUDIO-014: the cache had no TTL, so a device that had been unplugged was
+    // returned forever until the user deleted the file by hand.
+    if (process.platform !== "win32") {
+        return;
+    }
+
+    const { detectDefaultInput, inputCachePath } = await import("../audio/native.ts");
+    const path = inputCachePath("ffmpeg");
+
+    try {
+        writeFileSync(path, "audio=old-device", "utf8");
+
+        // Age it past the 24 h TTL. Re-enumeration runs ffmpeg, which is not
+        // present in the test environment, so the stale value must not survive.
+        const old = new Date(Date.now() - 48 * 60 * 60_000);
+
+        utimesSync(path, old, old);
+
+        assert.notEqual(detectDefaultInput("ffmpeg"), "audio=old-device", "the stale device is not reused");
+    } finally {
+        rmSync(path, { force: true });
+    }
+});
 
 test("inputGain 0 mutes the microphone instead of meaning 'unset'", () => {
     const samples = new Int16Array([16_384, -16_384, 0, 4_096]);
