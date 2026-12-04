@@ -18,7 +18,7 @@ from the repository history directly.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and the project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [1.12.0] — 2026-12-04
 
 ### Added
 
@@ -777,6 +777,7 @@ The last release of the original line, and the version this fork started from.
   and surfacing the real error once all keys are exhausted.
 
 [Unreleased]: https://github.com/jeryjs/pi-monorepo/compare/pi-keyrouter@1.11.0...HEAD
+[1.12.0]: https://github.com/jeryjs/pi-monorepo/compare/pi-keyrouter@1.11.0...pi-keyrouter@1.12.0
 [1.11.0]: https://github.com/jeryjs/pi-monorepo/compare/pi-keyrouter@1.10.0...pi-keyrouter@1.11.0
 [1.10.0]: https://github.com/jeryjs/pi-keyrouter/compare/v1.9.0...v1.10.0
 [1.9.0]: https://github.com/jeryjs/pi-keyrouter/compare/v1.8.0...v1.9.0
