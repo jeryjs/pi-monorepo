@@ -1476,6 +1476,28 @@ test("an ordinary reply is not framed as an interruption", () => {
     assert.match(plain, /Say this back to the user/);
 });
 
+test("a corrupt config file is preserved instead of overwritten with defaults", () => {
+    const dir = mkdtempSync(join(tmpdir(), "pi-voice-config-"));
+    const path = join(dir, "pi-voice.json");
+
+    try {
+        writeFileSync(path, "{ this is not json", "utf8");
+        const loaded = loadVoiceConfig(path);
+
+        assert.equal(loaded.model, DEFAULT_VOICE_CONFIG.model, "falls back to defaults");
+        assert.ok(
+            readdirSync(dir).some((entry) => entry.endsWith(".bak")),
+            "the corrupt file was kept as a backup",
+        );
+
+        // Saving must not destroy the backup.
+        saveVoiceConfig(loaded, path);
+        assert.equal(readdirSync(dir).filter((entry) => entry.endsWith(".bak")).length, 1);
+    } finally {
+        rmSync(dir, { recursive: true, force: true });
+    }
+});
+
 test("an opaque question id survives redaction so answers still match", () => {
     // The model must echo the id back verbatim. A credential-shaped id used to be
     // rewritten by the whole-notice redaction, so a valid answer stopped matching.

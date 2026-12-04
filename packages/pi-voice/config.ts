@@ -274,11 +274,28 @@ export function normalizeVoiceConfig(value: unknown): VoiceConfig {
 }
 
 function readSettingsFile(path: string): Record<string, unknown> {
+    let raw: string;
+
     try {
-        const parsed: unknown = JSON.parse(readFileSync(path, "utf8"));
+        raw = readFileSync(path, "utf8");
+    } catch {
+        // Missing or unreadable: nothing to preserve.
+        return {};
+    }
+
+    try {
+        const parsed: unknown = JSON.parse(raw);
 
         return parsed !== null && typeof parsed === "object" ? (parsed as Record<string, unknown>) : {};
     } catch {
+        // A corrupt file used to be treated as empty and then overwritten with
+        // defaults, silently destroying the user's real settings. Keep a copy.
+        try {
+            renameSync(path, `${path}.corrupt-${Date.now().toString(36)}.bak`);
+        } catch {
+            // best effort: a read-only directory cannot be backed up either
+        }
+
         return {};
     }
 }

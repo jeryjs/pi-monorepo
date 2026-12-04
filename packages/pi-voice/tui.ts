@@ -507,6 +507,13 @@ function applyChange(runtime: VoiceRuntime, id: string, value: string): void {
     if (BOOLEAN_IDS.has(id)) {
         next = value === "On";
     } else if (NUMBER_IDS.has(id)) {
+        // An empty field means "leave it alone". Number("") is 0, which the
+        // validators clamp to the MINIMUM, so clearing a field to retype used to
+        // persist the most extreme legal value.
+        if (value.trim() === "") {
+            return;
+        }
+
         const number = Number(value);
 
         if (!Number.isFinite(number)) {

@@ -746,6 +746,29 @@ try {
 }
 
 // ---------------------------------------------------------------------------
+// 5a-2. wake phrase and sensitivity changes reach the running transport (LIFE-010)
+// ---------------------------------------------------------------------------
+
+const wakeCfg = makeController(makePi().api, makeCtx(), makeConfig({ wakePhrases: ["hey pi"] }));
+const wakeIndex = live.connections.length;
+
+await wakeCfg.start();
+await until(() => live.connections.length > wakeIndex, "wake config: started");
+
+// updateConfig reports the need; the extension is what performs the restart.
+const wakeChange = wakeCfg.updateConfig({ ...makeConfig({ wakePhrases: ["yo pi"], wakeSensitivity: 0.9 }) });
+
+assert.equal(wakeChange.restart, true, "a wake-phrase change asks for a transport restart");
+assert.equal(
+    wakeCfg.updateConfig(makeConfig({ wakePhrases: ["yo pi"], wakeSensitivity: 0.9 })).restart,
+    false,
+    "an unchanged phrase set does not",
+);
+ok("wake phrase and sensitivity changes are applied, not silently dropped");
+
+await wakeCfg.stop();
+
+// ---------------------------------------------------------------------------
 // 5b. idle gate: quiet time gates the mic but keeps the session
 // ---------------------------------------------------------------------------
 

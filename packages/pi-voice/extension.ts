@@ -178,6 +178,23 @@ export default function voiceExtension(
         }
     };
 
+    /**
+     * Persist a config change made from inside the controller (a voice tool).
+     *
+     * A failure must not be silent: the tool already told the user the setting
+     * changed, so say out loud that it did not reach disk.
+     */
+    const persistConfig = (next: VoiceConfig): void => {
+        config = next;
+
+        try {
+            saveVoiceConfig(config);
+        } catch (error) {
+            warn("config", `could not save pi-voice.json: ${String(error)}`);
+            notify("error", `Voice setting changed but could not be saved: ${String(error)}`);
+        }
+    };
+
     const start = async (): Promise<StartResult> => {
         if (!context) {
             throw new Error("voice cannot start before a Pi session exists");
@@ -191,15 +208,7 @@ export default function voiceExtension(
             controller = new VoiceController(pi, context, config, {
                 // The voice model's `voice_always_on` tool changes a setting from inside
                 // the controller; persist it here so it survives the next start.
-                onConfigChange: (next) => {
-                    config = next;
-
-                    try {
-                        saveVoiceConfig(config);
-                    } catch (error) {
-                        warn("config", `could not save pi-voice.json: ${String(error)}`);
-                    }
-                },
+                onConfigChange: persistConfig,
                 // A spoken answer goes back to whichever extension asked the question,
                 // over the shared event bus (see question.ts). `livePi` and not `pi`:
                 // the controller survives `/reload`, whose new API object rejects events
@@ -351,11 +360,13 @@ export default function voiceExtension(
 
         config = patchVoiceConfig(config, patch);
 
-        // A read-only or locked settings file must not break the command.
+        // A read-only or locked settings file must not break the command, but the
+        // user has to be told: the TUI and /voice set already reported success.
         try {
             saveVoiceConfig(config);
         } catch (error) {
             warn("config", `could not save pi-voice.json: ${String(error)}`);
+            notify("error", `Voice settings were not saved: ${String(error)}`);
         }
 
         applyDebug(config);
@@ -505,6 +516,9 @@ export default function voiceExtension(
             // above, which reads this variable.
             livePi = pi;
             controller.setAnswerRelay(relayAnswer);
+            // The config sink is a per-module closure too: re-point it or a tool
+            // setting change after a reload writes a config this instance never sees.
+            controller.setConfigSink(persistConfig);
             controller.rebind(pi, ctx);
 
             // `/reload` deliberately keeps the running session, so transport-level

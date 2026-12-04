@@ -216,7 +216,7 @@ export class VoiceController implements VoiceControl {
     #pi: ExtensionAPI;
     #ctx: ExtensionContext;
     #createAudio: (options: NativeTransportOptions) => AudioSink;
-    readonly #onConfigChange: ((config: VoiceConfig) => void) | undefined;
+    #onConfigChange: ((config: VoiceConfig) => void) | undefined;
     #onQuestionAnswer: ((result: VoiceAnswerResult) => void) | undefined;
     readonly #questionTtlMs: number;
 
@@ -799,9 +799,15 @@ export class VoiceController implements VoiceControl {
         const restartKeys: (keyof VoiceConfig)[] = [
             "nativeInput", "ffmpegPath", "ffplayPath", "nativeAec",
             "kwsModelDir", "asrModelDir", "kwsKeywords", "sherpaProvider", "wakeEngine",
+            // The phrase list and sensitivity are read when the spotter is built, so
+            // changing them has to rebuild the transport or the edit does nothing.
+            "wakePhrases", "wakeSensitivity",
             "connectOnWake", "inputGain", "outputGain",
         ];
-        const restart = restartKeys.some((key) => previous[key] !== config[key]);
+        // JSON compare, not `!==`: wakePhrases is an array, so a fresh instance with
+        // identical contents always compared unequal and the transport restarted on
+        // every settings change.
+        const restart = restartKeys.some((key) => JSON.stringify(previous[key]) !== JSON.stringify(config[key]));
 
         // Everything else is a `setup` field: the running socket keeps the old one
         // until it reconnects, so do that now instead of silently disagreeing with
@@ -877,6 +883,17 @@ export class VoiceController implements VoiceControl {
     }
 
     /** Wire the Pi agent's interrupt (ctx.abort) so `pi_stop` really stops work. */
+    /**
+     * Re-point the config sink at the reloaded module instance.
+     *
+     * The controller survives `/reload` but the closure that writes the config does
+     * not: without this a `voice_always_on` call after a reload wrote a config the
+     * new instance never saw, and the next settings change resurrected the old one.
+     */
+    setConfigSink(sink: ((config: VoiceConfig) => void) | undefined): void {
+        this.#onConfigChange = sink;
+    }
+
     setAgentAbort(handler: () => void): void {
         this.#abortAgent = handler;
     }
