@@ -8,6 +8,7 @@ import type { VoiceConfig } from "../config.ts";
 import type { FunctionDeclaration, FunctionResponse } from "../live/protocol.ts";
 import type { ToolCall } from "../live/session.ts";
 import type { AgentBridge } from "./agent.ts";
+import { redactSecrets } from "../util.ts";
 
 export interface VoiceControl {
     /** Stop streaming/responding until the wake phrase (or an explicit wake). */
@@ -191,7 +192,7 @@ export async function dispatchTool(call: ToolCall, deps: ToolDeps): Promise<Func
                 state: status.busy ? "working" : "idle",
                 active_tool: status.activeTool ?? null,
                 turn: status.turnIndex,
-                last_assistant: status.lastAssistant ? status.lastAssistant.slice(0, 600) : null,
+                last_assistant: status.lastAssistant ? redactSecrets(status.lastAssistant).slice(0, 600) : null,
                 digest,
             });
         }
@@ -216,13 +217,21 @@ export async function dispatchTool(call: ToolCall, deps: ToolDeps): Promise<Func
             // Default is steer: the user is talking to Pi *now*, and routing every
             // spoken request to `followUp` meant "stop doing that, do this instead"
             // landed only after the run it was meant to redirect had finished.
-            const mode = stringArg(call.args, "mode") === "queue" ? "queue" : "steer";
+            //
+            // Concierge is queue-only by contract (see README): a requested steer is
+            // downgraded rather than silently honoured, which used to let the model
+            // interrupt work the user had asked it not to interrupt.
+            const requested = stringArg(call.args, "mode") === "queue" ? "queue" : "steer";
+            const mode = config.autonomy === "concierge" ? "queue" : requested;
 
-            if (!bridge.ask(message, mode)) {
+            if (!(await bridge.ask(message, mode))) {
                 return respond({ error: "could not deliver the message to Pi; tell the user it did not go through" });
             }
 
-            return respond({ status: mode === "steer" ? "steering" : "sent" });
+            return respond({
+                status: mode === "steer" ? "steering" : "sent",
+                ...(mode === requested ? {} : { note: "concierge mode queues requests instead of steering" }),
+            });
         }
 
         case "pi_stop": {

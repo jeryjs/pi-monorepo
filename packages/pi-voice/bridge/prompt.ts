@@ -157,9 +157,12 @@ export function buildSystemInstruction(input: PromptInput): string {
  * reaction natural instead of answering on top of the sentence it never finished.
  */
 export function agentReplyNotice(text: string, interrupted = false): string {
+    // The reply travels to Gemini and is spoken aloud, so it gets the same redaction
+    // as an approval summary: a credential in Pi's output must not be repeated.
+    const safe = redactSecrets(text).slice(0, 1200);
     const head = interrupted
-        ? `[Pi's answer arrived while you were still speaking, so you were cut off mid-sentence] ${text.slice(0, 1200)}\n\n`
-        : `[Pi replied] ${text.slice(0, 1200)}\n\n`;
+        ? `[Pi's answer arrived while you were still speaking, so you were cut off mid-sentence] ${safe}\n\n`
+        : `[Pi replied] ${safe}\n\n`;
 
     return head + (interrupted
         ? "Start with a short natural reaction to being interrupted — \"oh\", \"ah, hang on\" — then say it in "

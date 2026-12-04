@@ -41,7 +41,8 @@ import {
     toolResponseMessage,
 } from "../live/protocol.ts";
 import { createSetupBuilder } from "../live/setup.ts";
-import { functionDeclarations } from "../bridge/tools.ts";
+import { dispatchTool, functionDeclarations } from "../bridge/tools.ts";
+import type { VoiceControl } from "../bridge/tools.ts";
 import { AgentBridge } from "../bridge/agent.ts";
 import { agentReplyNotice, buildSystemInstruction } from "../bridge/prompt.ts";
 import { RingBuffer, backoffDelay, clip, float32ToPcm16 } from "../util.ts";
@@ -502,6 +503,70 @@ test("credentials are stripped before a command is spoken or transmitted", () =>
     assert.equal(redactSecrets("rm -rf build && git push origin main"), "rm -rf build && git push origin main");
     assert.equal(redactSecrets("psql -c 'drop table users'"), "psql -c 'drop table users'");
     assert.equal(redactSecrets("rm -rf build && git push origin main"), "rm -rf build && git push origin main");
+});
+
+test("concierge autonomy downgrades a steer request to a queued one", async () => {
+    // BRIDGE-001: pi_ask accepted mode=steer at every autonomy level, so the model
+    // could interrupt a run the user had asked it not to interrupt.
+    const asked: { message: string; mode: string }[] = [];
+    const bridge = {
+        ask: async (message: string, mode: string) => {
+            asked.push({ message, mode });
+
+            return true;
+        },
+    } as unknown as AgentBridge;
+    const control = {} as VoiceControl;
+    const caps = capabilitiesFor("gemini-3.8-live");
+
+    const call = (mode?: string) => ({
+        id: "c1",
+        name: "pi_ask",
+        args: mode ? { message: "do the thing", mode } : { message: "do the thing" },
+    });
+
+    const concierge = { ...DEFAULT_VOICE_CONFIG, autonomy: "concierge" as const };
+    const queued = await dispatchTool(call(), { config: concierge, capabilities: caps, bridge, control });
+
+    assert.equal(asked[0]!.mode, "queue", "the default steer is downgraded");
+    assert.match(JSON.stringify(queued.response), /concierge mode queues/);
+
+    await dispatchTool(call("queue"), { config: concierge, capabilities: caps, bridge, control });
+    assert.equal(asked[1]!.mode, "queue", "an explicit queue stays queued");
+
+    const steer = { ...DEFAULT_VOICE_CONFIG, autonomy: "steer" as const };
+
+    await dispatchTool(call("steer"), { config: steer, capabilities: caps, bridge, control });
+    assert.equal(asked[2]!.mode, "steer", "steer autonomy still steers");
+});
+
+test("redaction covers Basic auth, cookies, quoted JSON and key blocks", () => {
+    // SEC-001: the previous rules missed every one of these, so a credential in a
+    // command or a reply was spoken and transmitted verbatim.
+    assert.equal(
+        redactSecrets("curl -H 'Authorization: Basic dXNlcjpzZWNyZXQ=' https://x.io"),
+        "curl -H 'Authorization: Basic <redacted>' https://x.io",
+    );
+    // Only the session value is secret; the remaining cookies are ordinary.
+    assert.equal(
+        redactSecrets("Cookie: session=abcdef1234567890; theme=dark"),
+        "Cookie: <redacted>; theme=dark",
+    );
+    assert.equal(
+        redactSecrets('{"api_key":"secret-value-123","model":"x"}'),
+        '{"api_key":<redacted>,"model":"x"}',
+    );
+    assert.equal(
+        redactSecrets("-----BEGIN RSA PRIVATE KEY-----\nMIIEowIBAAKCAQEA\n-----END RSA PRIVATE KEY-----"),
+        "<redacted>",
+    );
+    // A connection string's password is already covered by the URL rule.
+    assert.equal(
+        redactSecrets("postgres://admin:hunter2@db.example.invalid/app"),
+        "postgres://admin:<redacted>@db.example.invalid/app",
+    );
+    // Ordinary prose is untouched.
+    assert.equal(redactSecrets("the cookie jar is on the counter"), "the cookie jar is on the counter");
 });
 
 test("PI_VOICE_DEBUG is honoured even when the config setting is off", () => {

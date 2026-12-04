@@ -110,13 +110,21 @@ export function redactSecrets(text: string): string {
         .replace(/\bgh[pousr]_[A-Za-z0-9]{16,}/g, "<redacted>")
         // Bearer/JWT-style headers.
         .replace(/\b(bearer)\s+[A-Za-z0-9._~+/=-]{8,}/gi, "$1 <redacted>")
+        // `Authorization: Basic <base64>` — the credential is the base64 blob.
+        .replace(/\b(basic)\s+[A-Za-z0-9+/]{8,}={0,2}/gi, "$1 <redacted>")
+        // Cookie headers: the whole value is session material.
+        .replace(/\b((?:set-)?cookie)(\s*:\s*)[^\r\n;]+/gi, "$1$2<redacted>")
+        // PEM private-key blocks, which are multi-line.
+        .replace(/-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z ]*PRIVATE KEY-----/g, "<redacted>")
         // Credentials in a URL: https://user:token@host/repo
         .replace(/\b([a-z][a-z0-9+.-]*:\/\/[^/\s:@]+):([^@\s/]{3,})@/gi, "$1:<redacted>@")
         // NAME=value (or NAME: value) where the name carries a secret word, any case —
         // `GITHUB_TOKEN=`, `GEMINI_API_KEY=`, `:_authToken=`. "Authorization: Bearer" is
         // a header rather than an assignment, so it is excluded here.
         .replace(
-            /\b((?!authorization\b|authentication\b|authenticate\b)[A-Za-z0-9_.-]*(?:key|token|secret|password|passwd|credential)[A-Za-z0-9_.-]*)(\s*[=:]\s*)("[^"]*"|'[^']*'|[^\s;|&]+)/gi,
+            // The separator tolerates the closing quote of a structured key, so
+            // `{"api_key":"secret-value"}` is redacted rather than left intact.
+            /\b((?!authorization\b|authentication\b|authenticate\b)[A-Za-z0-9_.-]*(?:key|token|secret|password|passwd|credential)[A-Za-z0-9_.-]*)(\s*["']?\s*[=:]\s*)("[^"]*"|'[^']*'|[^\s;|&]+)/gi,
             "$1$2<redacted>",
         )
         // --password value / --api-key value style flags, either case.

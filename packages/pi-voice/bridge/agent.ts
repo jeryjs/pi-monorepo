@@ -7,7 +7,7 @@
  */
 
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
-import { clip, log } from "../util.ts";
+import { clip, log, redactSecrets } from "../util.ts";
 
 export interface RecentMessage {
     role: "user" | "assistant";
@@ -331,7 +331,7 @@ export class AgentBridge {
         // The one thing the voice model must never be vague about: what the user
         // actually asked for in the session it is attached to.
         if (status.lastUser) {
-            lines.push(`the user's last request in this session: ${clip(status.lastUser, opts.chars)}`);
+            lines.push(`the user's last request in this session: ${clip(redactSecrets(status.lastUser), opts.chars)}`);
         }
 
         const recent = this.#recent.slice(-Math.max(2, opts.turns * 2));
@@ -342,7 +342,9 @@ export class AgentBridge {
 
         for (const message of recent) {
             const who = message.role === "user" ? "user" : "pi";
-            lines.push(`${who}: ${clip(message.text, opts.chars)}`);
+            // The digest is embedded in the system instruction, so an unredacted
+            // transcript would hand a credential to the model.
+            lines.push(`${who}: ${clip(redactSecrets(message.text), opts.chars)}`);
         }
 
         return lines.join("\n");
@@ -358,11 +360,20 @@ export class AgentBridge {
         return this.#recent
             .filter((message) => message.role === "user" || message.role === "assistant")
             .slice(-Math.max(1, limit))
-            .map((message) => ({ role: message.role as "user" | "assistant", text: clip(message.text, chars) }));
+            .map((message) => ({
+                role: message.role as "user" | "assistant",
+                text: clip(redactSecrets(message.text), chars),
+            }));
     }
 
-    /** Send a spoken request into Pi. `steer` injects mid-run; `queue` waits for the turn to end. */
-    ask(message: string, mode: "queue" | "steer" = "steer"): boolean {
+    /**
+     * Send a spoken request into Pi. `steer` injects mid-run; `queue` waits for the turn to end.
+     *
+     * Resolves `true` only once Pi has accepted the message. The extension API returns a
+     * promise, so a synchronous `return true` reported success for a request that was
+     * rejected afterwards — the voice model then told the user it had gone through.
+     */
+    async ask(message: string, mode: "queue" | "steer" = "steer"): Promise<boolean> {
         // Both names on purpose. The extension API documents `deliverAs`, but the
         // session validates `streamingBehavior` and throws when neither is present:
         // "Agent is already processing. Specify streamingBehavior...". Because the
@@ -375,7 +386,12 @@ export class AgentBridge {
 
         try {
             // The options shape is intentionally loose across Pi versions.
-            (this.pi.sendUserMessage as (content: string, options?: unknown) => void)(message, options);
+            const sent = (this.pi.sendUserMessage as (content: string, options?: unknown) => unknown)(message, options);
+
+            // Older Pi builds return void; treat that as accepted, as before.
+            if (sent && typeof (sent as Promise<unknown>).then === "function") {
+                await (sent as Promise<unknown>);
+            }
 
             return true;
         } catch (error) {
@@ -387,7 +403,7 @@ export class AgentBridge {
 
     /** Ask Pi's model to stop; implemented as a steering instruction. */
     interrupt(): void {
-        this.ask("Stop what you are doing and wait for further instructions.", "steer");
+        void this.ask("Stop what you are doing and wait for further instructions.", "steer");
     }
 
     /** Save a note into the Pi session. Returns false when the entry could not be written. */
