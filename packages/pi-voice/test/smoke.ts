@@ -13,7 +13,7 @@ import { completeVoiceArguments } from "../completions.ts";
 import { describeStart, parseBool } from "../commands.ts";
 import { DEFAULT_VOICE_CONFIG, normalizeVoiceConfig, patchReport, patchVoiceConfig, saveVoiceConfig, loadVoiceConfig } from "../config.ts";
 import { keySourceLabel, readKeyFromAuthJson, resolveGeminiKey } from "../keychain.ts";
-import { AcousticEchoCanceller, floatToInt16, resample24kTo16k } from "../audio/aec.ts";
+import { AcousticEchoCanceller, PlaybackReference, floatToInt16, resample24kTo16k } from "../audio/aec.ts";
 import { micVerdict, gainToFloat, playbackArgs } from "../audio/native.ts";
 import { friendlyCloseError, isDormantClose, isFatalClose, isStaleHandleClose } from "../live/session.ts";
 import { editDistance, matchWakePhrase } from "../audio/wake-match.ts";
@@ -890,6 +890,56 @@ test("AEC leaves the mic untouched when the reference is silent", () => {
             `silent reference altered the mic at ${i}: ${cleaned[i]}`,
         );
     }
+});
+
+test("the AEC reference is released on the playback clock, not on queue time", () => {
+    // The bug: play() pushed the whole chunk into the canceller immediately, so with
+    // a backlog it subtracted audio the speaker had not emitted yet. A chunk queued
+    // behind 500 ms of audio must not release a single sample until that time passes.
+    const clock = new PlaybackReference();
+    // One second of audio, queued behind half a second of already-playing audio.
+    const chunk = new Float32Array(16_000).fill(0.5);
+    const t0 = Date.now();
+
+    clock.push(chunk, 500);
+
+    assert.equal(clock.pendingSamples, 16_000, "the chunk is held");
+    assert.equal(clock.advance(t0), undefined, "nothing is released before playback starts");
+
+    const early = clock.advance(t0 + 100);
+
+    assert.equal(early, undefined, "still held 100 ms into the 500 ms delay");
+
+    // Generous bounds: the anchor is taken inside push(), so allow a little jitter.
+    const released = clock.advance(t0 + 1000);
+
+    assert.ok(released && released.length > 0, "released once the delay elapsed");
+    assert.ok(released!.length <= 8_100, `released ${released!.length} samples, not the whole chunk`);
+    assert.equal(
+        clock.pendingSamples,
+        16_000 - released!.length,
+        "the released samples leave the queue",
+    );
+
+    const rest = clock.advance(t0 + 1200);
+
+    assert.ok(rest!.length > 0, "the queue keeps draining in step");
+    assert.equal(clock.pendingSamples, 16_000 - released!.length - rest!.length, "and shrinks");
+
+    // Once drained, the next chunk anchors a new timeline instead of releasing
+    // silence forever.
+    while (clock.pendingSamples > 0) {
+        clock.advance(Date.now() + 2000);
+    }
+
+    assert.equal(clock.pendingSamples, 0, "the queue drains completely");
+
+    clock.push(new Float32Array(320), 0);
+    assert.equal(clock.pendingSamples, 320, "a new chunk re-arms the clock");
+
+    clock.clear();
+    assert.equal(clock.pendingSamples, 0, "clear drops everything");
+    assert.equal(clock.advance(t0 + 100_000), undefined, "a cleared clock stays quiet");
 });
 
 test("24k playback resamples to 16k for the AEC reference", () => {

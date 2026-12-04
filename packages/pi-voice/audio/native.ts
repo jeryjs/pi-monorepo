@@ -18,7 +18,7 @@ import { join } from "node:path";
 import type { VoiceConfig } from "../config.ts";
 import { log, warn, RingBuffer, float32ToPcm16 } from "../util.ts";
 import { crashTrail } from "../crashlog.ts";
-import { AcousticEchoCanceller, floatToInt16, resample24kTo16k } from "./aec.ts";
+import { AcousticEchoCanceller, PlaybackReference, floatToInt16, resample24kTo16k } from "./aec.ts";
 import { absorbPipeErrors, killTree, spawnManaged, STDIO_IGNORE, STDIO_IN_PIPE, STDIO_OUT_PIPE } from "./process.ts";
 import { NativeAsrWakeSpotter } from "./asr-wake.ts";
 import { NativeKeywordSpotter } from "./kws.ts";
@@ -425,6 +425,11 @@ export class NativeTransport implements AudioSink {
     #halfDuplexVoicedMs = 0;
     /** Counts playback chunks, so the crash trail can say how far a turn got. */
     #playChunks = 0;
+    /**
+     * Playback clock for the echo reference: chunks are released as the speaker
+     * emits them, not as they are queued (see `PlaybackReference`).
+     */
+    readonly #ref = new PlaybackReference();
 
     /** Restart the capture process at most this many times before reporting failure. */
     static readonly CAPTURE_ATTEMPTS = 5;
@@ -611,6 +616,7 @@ export class NativeTransport implements AudioSink {
         this.#carry = Buffer.alloc(0);
         this.#captureAttempts = 0;
         this.#playingUntil = 0;
+        this.#ref.clear();
 
         await Promise.all(children.map((child) => NativeTransport.#killAndWait(child)));
     }
@@ -729,10 +735,13 @@ export class NativeTransport implements AudioSink {
         }
 
         if (this.#aec) {
-            // Feed the known playback signal as the echo reference.
+            // Queue the known playback signal as the echo reference. The clock
+            // releases it as the speaker emits it, not now: `queuedMs` of audio is
+            // still ahead of it in ffplay.
             const copy = Buffer.from(source);
             const int16 = new Int16Array(copy.buffer, copy.byteOffset, Math.floor(copy.byteLength / 2));
-            this.#aec.pushReference(resample24kTo16k(int16));
+
+            this.#ref.push(resample24kTo16k(int16), queuedMs);
         }
     }
 
@@ -762,6 +771,9 @@ export class NativeTransport implements AudioSink {
         }
 
         this.#playingUntil = 0;
+        // The queued audio is gone, so the reference timeline no longer matches the
+        // speaker. Start a new one with the next chunk.
+        this.#ref.clear();
         this.#spawnPlayer();
     }
 
@@ -769,6 +781,10 @@ export class NativeTransport implements AudioSink {
 
     #spawnPlayer(): void {
         const { config } = this.options;
+
+        // A fresh player has nothing queued, so the previous reference timeline is
+        // void even if the old child had not been flushed first.
+        this.#ref.clear();
 
         const child = spawnManaged(config.ffplayPath, playbackArgs(this.#playerMinimal), {
             stdio: STDIO_IN_PIPE,
@@ -981,6 +997,13 @@ export class NativeTransport implements AudioSink {
 
         // Input gain is applied here, so the level meter shows what the model gets.
         const rawFloat = this.#toFloat(samples);
+
+        // Advance the echo reference in step with the speaker before anything reads it.
+        const released = this.#ref.advance(Date.now());
+
+        if (released && this.#aec) {
+            this.#aec.pushReference(released);
+        }
         let sum = 0;
 
         for (let i = 0; i < rawFloat.length; i++) {

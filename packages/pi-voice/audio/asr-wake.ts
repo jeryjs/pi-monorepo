@@ -152,6 +152,18 @@ export class NativeAsrWakeSpotter {
         return undefined;
     }
 
+    /** Forget the decoded segment so the next phrase is matched from a clean slate. */
+    reset(): void {
+        try {
+            this.#recognizer.reset?.(this.#stream);
+        } catch {
+            // A recognizer that cannot reset is no worse off than one that never did.
+        }
+
+        this.#heard = "";
+        this.#firedInSegment = false;
+    }
+
     /** Feed 16 kHz mono float audio; fires `onWake` with the matched phrase. */
     feed(samples: Float32Array, onWake: (keyword: string) => void): void {
         if (this.#failed) {
@@ -196,13 +208,15 @@ export class NativeAsrWakeSpotter {
                     this.#lastFireAt = Date.now();
                     this.#failures = 0;
                     onWake(match.heard ?? match.phrase ?? "");
+                    // The phrase is consumed. Without this the segment stays open and
+                    // `#firedInSegment` suppresses the next wake for the rest of the
+                    // process, because nothing may ever report an endpoint again.
+                    this.reset();
                 }
             }
 
             if (this.#recognizer.isEndpoint?.(this.#stream)) {
-                this.#recognizer.reset?.(this.#stream);
-                this.#heard = "";
-                this.#firedInSegment = false;
+                this.reset();
             }
 
             this.#failures = 0;

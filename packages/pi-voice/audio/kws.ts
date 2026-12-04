@@ -46,6 +46,8 @@ interface SherpaModule {
         isReady: (stream: KwsStream) => boolean;
         decode: (stream: KwsStream) => void;
         getResult: (stream: KwsStream) => { keyword?: string };
+        /** Forget decoded audio; sherpa exposes it on the spotter, not the stream. */
+        reset?: (stream: KwsStream) => void;
     };
 }
 
@@ -86,6 +88,21 @@ export class NativeKeywordSpotter {
     /** False once the spotter has thrown repeatedly: the caller falls back to VAD. */
     get failed(): boolean {
         return this.#failed;
+    }
+
+    /**
+     * Forget the audio that produced the last keyword.
+     *
+     * Without this the spotter keeps the matched audio in its stream, so the next
+     * phrase either does not fire or fires again on the tail of the previous one —
+     * the wake word worked exactly once per process.
+     */
+    reset(): void {
+        try {
+            this.#spotter.reset?.(this.#stream);
+        } catch {
+            // A spotter that cannot reset is no worse off than one that never did.
+        }
     }
 
     static async create(options: NativeKwsOptions, _cwd = process.cwd()): Promise<NativeKeywordSpotter | undefined> {
@@ -192,6 +209,9 @@ export class NativeKeywordSpotter {
                 if (result.keyword) {
                     this.#failures = 0;
                     fire(result.keyword);
+                    // The phrase is consumed: clear the stream so the same audio
+                    // cannot fire again and the next phrase starts clean.
+                    this.reset();
                 }
             }
         } catch (error) {

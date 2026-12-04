@@ -117,6 +117,89 @@ export class AcousticEchoCanceller {
     }
 }
 
+/**
+ * Playback clock for the AEC reference.
+ *
+ * A chunk handed to the player is not emitted yet: `delayMs` of audio is already
+ * queued ahead of it. Pushing the whole chunk into the canceller immediately made it
+ * subtract a signal the speaker had not produced, which is worst exactly when a
+ * backlog makes the answer long. Samples wait here until the clock says they are
+ * being emitted, and are released in lockstep with the capture frames.
+ */
+export class PlaybackReference {
+    readonly #rate: number;
+    #pending = new Float32Array(0);
+    /** Wall time the head of `#pending` reaches the speaker; 0 = nothing queued. */
+    #advanceAt = 0;
+
+    constructor(rate = 16_000) {
+        this.#rate = rate;
+    }
+
+    /** Samples waiting to be emitted. */
+    get pendingSamples(): number {
+        return this.#pending.length;
+    }
+
+    /** Queue 16 kHz samples that start playing after `delayMs`. */
+    push(samples: Float32Array, delayMs: number): void {
+        if (samples.length === 0) {
+            return;
+        }
+
+        if (this.#pending.length === 0) {
+            this.#advanceAt = Date.now() + Math.max(0, delayMs);
+        }
+
+        const merged = new Float32Array(this.#pending.length + samples.length);
+
+        merged.set(this.#pending, 0);
+        merged.set(samples, this.#pending.length);
+        this.#pending = merged;
+    }
+
+    /**
+     * Release what the speaker has emitted by `now`.
+     *
+     * Returns the released samples (silence-padded when the queue ran dry), or
+     * `undefined` when nothing has progressed yet.
+     */
+    advance(now: number): Float32Array | undefined {
+        if (this.#advanceAt === 0) {
+            return undefined;
+        }
+
+        const elapsed = now - this.#advanceAt;
+
+        if (elapsed <= 0) {
+            return undefined;
+        }
+
+        this.#advanceAt = now;
+
+        // Cap the catch-up: a suspended process must not feed minutes of audio into
+        // a ring that holds a few thousand samples.
+        const advance = Math.min(Math.round((elapsed / 1000) * this.#rate), this.#rate);
+        const take = Math.min(advance, this.#pending.length);
+        const out = new Float32Array(advance);
+
+        out.set(this.#pending.subarray(0, take));
+        this.#pending = this.#pending.subarray(take);
+
+        if (this.#pending.length === 0) {
+            this.#advanceAt = 0;
+        }
+
+        return out;
+    }
+
+    /** Drop everything: the audio is gone, so the timeline is void. */
+    clear(): void {
+        this.#pending = new Float32Array(0);
+        this.#advanceAt = 0;
+    }
+}
+
 /** Linear resample 24 kHz int16 to 16 kHz float, for feeding the reference. */
 export function resample24kTo16k(samples: Int16Array): Float32Array {
     const ratio = 24_000 / 16_000;
