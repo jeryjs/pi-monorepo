@@ -1,5 +1,11 @@
 # Consolidated finding register
 
+> **Status: RESOLVED.** Every finding below was addressed in
+> `@jeryjs/pi-voice@0.9.0`. This file is kept as the historical record of the
+> audit; see `../roadmap/plan.md` for what shipped and
+> `../roadmap/remaining.md` for the test debt the release created.
+
+
 Status vocabulary:
 
 - **Confirmed** — the failure path follows directly from repository code, with a reproducible trigger or deterministic code trace.

@@ -10,7 +10,8 @@
   },
   "scripts": {
     "typecheck": "tsc --noEmit -p tsconfig.json",
-    "test": "node test/smoke.ts && node test/lifecycle.ts && node test/process.ts && node test/crashlog.ts && node test/sherpa.ts && node test/features.ts"
+    "test": "node test/smoke.ts && node test/lifecycle.ts && node test/process.ts && node test/crashlog.ts && node test/sherpa.ts && node test/features.ts",
+    "pack:check": "npm pack --dry-run --json > pack-check.json && node -e \"const fs=require('fs');const p=JSON.parse(fs.readFileSync('pack-check.json','utf8'))[0];fs.unlinkSync('pack-check.json');const f=p.files.map(x=>x.path);const want=['LICENSE','CHANGELOG.md','features/questions.ts','features/notices.ts','features/ownership.ts','features/session.ts','features/status.ts'];const missing=want.filter(w=>!f.includes(w));if(missing.length){console.error('missing from tarball: '+missing.join(', '));process.exit(1)}console.log('tarball ok: '+f.length+' entries')\""
   },
   "keywords": [
     "pi-package",

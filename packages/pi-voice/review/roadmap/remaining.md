@@ -73,7 +73,7 @@ regression inside one is hard to localise.
 
 **Gate:** one test file per module, each runnable without the fake Live server.
 
-## Phase R4 — release hygiene (1 h)
+## Phase R4 — release hygiene (DONE)
 
 1. **Stale remote.** `origin` still points at
    `github.com/jeryjs/pi-keyrouter.git`, which now redirects to
