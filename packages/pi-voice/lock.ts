@@ -360,7 +360,8 @@ export interface TakeoverRequest {
 /** A request nobody honours expires, so it cannot block voice forever. */
 const TAKEOVER_TTL_MS = 60_000;
 
-function takeoverPath(cwd: string): string {
+/** Where this workspace's handover request lives. Exported so tests can forge a claim. */
+export function takeoverPath(cwd: string): string {
     return `${lockPath(cwd)}.takeover`;
 }
 

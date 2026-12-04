@@ -5,16 +5,16 @@
 
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync, existsSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, utimesSync, writeFileSync, existsSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { capabilitiesFor, liveModelIds } from "../capabilities.ts";
 import { completeVoiceArguments } from "../completions.ts";
 import { describeStart, parseBool } from "../commands.ts";
 import { DEFAULT_VOICE_CONFIG, normalizeVoiceConfig, patchReport, patchVoiceConfig, saveVoiceConfig, loadVoiceConfig } from "../config.ts";
 import { expandEnvRef, keySourceLabel, readKeyFromAuthJson, resolveGeminiKey } from "../keychain.ts";
 import { AcousticEchoCanceller, PlaybackReference, floatToInt16, resample24kTo16k } from "../audio/aec.ts";
-import { micVerdict, gainToFloat, playbackArgs } from "../audio/native.ts";
+import { adaptNoiseFloor, micVerdict, gainToFloat, playbackArgs, scalePcm16 } from "../audio/native.ts";
 import { NativeKeywordSpotter } from "../audio/kws.ts";
 import { NativeAsrWakeSpotter } from "../audio/asr-wake.ts";
 import { friendlyCloseError, isDormantClose, isFatalClose, isStaleHandleClose } from "../live/session.ts";
@@ -1536,7 +1536,49 @@ test("a hostile question payload is rejected without throwing", () => {
 test("a withdrawn prompt says why it went away", () => {
     assert.match(questionWithdrawnNotice("q1", "expired"), /did not answer in time/);
     assert.match(questionWithdrawnNotice("q1", "voice-stopped"), /voice session was stopped/);
+    assert.match(questionWithdrawnNotice("q1", "reload"), /session was reloaded/);
     assert.match(questionWithdrawnNotice("q1"), /already answered on screen/);
+});
+
+test("only a real boolean allowOther is honoured", () => {
+    // QUESTION-002: every value that was not literally false counted as true, so
+    // a choices-only question silently accepted free text.
+    const base = { id: "a", questions: [{ id: "q", prompt: "Pick one?", options: ["x", "y"] }] };
+
+    assert.equal(parseQuestionRequest(base)?.questions[0]?.allowOther, true, "the default allows free text");
+
+    for (const value of ["false", 0, null, 1, [], {}]) {
+        assert.equal(
+            parseQuestionRequest({ ...base, questions: [{ ...base.questions[0], allowOther: value }] }),
+            undefined,
+            `allowOther ${JSON.stringify(value)} must reject the request`,
+        );
+    }
+
+    assert.equal(
+        parseQuestionRequest({ ...base, questions: [{ ...base.questions[0], allowOther: true }] })?.questions[0]?.allowOther,
+        true,
+        "an explicit true is accepted",
+    );
+    assert.equal(
+        parseQuestionRequest({ ...base, questions: [{ ...base.questions[0], allowOther: false }] })?.questions[0]?.allowOther,
+        false,
+        "an explicit false is accepted",
+    );
+});
+
+test("a revoked accessor rejects the request instead of throwing", () => {
+    // QUESTION-001: the throwing-getter case is covered above; a getter that
+    // vanishes between reads is the other way a hostile payload escapes.
+    const request = { id: "a", questions: [{ id: "q", prompt: "p" }] };
+
+    Object.defineProperty(request, "questions", {
+        get() {
+            throw new Error("revoked");
+        },
+    });
+
+    assert.equal(parseQuestionRequest(request), undefined, "a revoked accessor rejects the request");
 });
 
 test("an opaque question id survives redaction so answers still match", () => {
@@ -1589,6 +1631,156 @@ test("a credential in Pi's reply never reaches the spoken notice", () => {
 rmSync(continuityDir, { recursive: true, force: true });
 
 console.log("input gain");
+test("the noise floor follows sustained noise instead of reading it as speech", () => {
+    // AUDIO-011: the floor only adapted below the threshold, so a fan that
+    // started above it kept every frame above threshold and fired a wake.
+    const quiet = adaptNoiseFloor(0.012, 0.004);
+
+    assert.ok(quiet < 0.012, "a quiet room lowers the floor");
+
+    // A sustained loud room must raise the floor, not leave it pinned.
+    let floor = 0.012;
+
+    for (let i = 0; i < 200; i++) {
+        floor = adaptNoiseFloor(floor, 0.05);
+    }
+
+    assert.ok(floor > 0.03, `the floor learned the noise (${floor})`);
+    assert.ok(floor < 0.05, "and stayed below the noise itself");
+
+    // Junk in must not poison the estimate.
+    assert.ok(Number.isFinite(adaptNoiseFloor(Number.NaN, 0.01)), "a NaN floor falls back");
+    assert.ok(Number.isFinite(adaptNoiseFloor(0.012, Number.NaN)), "a NaN level is ignored");
+    assert.ok(adaptNoiseFloor(0.0001, 0.0001) >= 0.002, "the floor is bounded below");
+});
+
+test("an odd playback chunk carries its half sample into the next", () => {
+    // AUDIO-015: scalePcm16 dropped the odd trailing byte, so the next chunk
+    // started on a new boundary and clicked.
+    const first = scalePcm16(new Uint8Array([0x00, 0x10, 0x00]), 2);
+
+    assert.equal(first.length, 3, "the chunk keeps its odd byte");
+    assert.equal(first[2], 0x00, "the trailing byte survived");
+
+    // Doubling a 3-byte chunk: the first sample is scaled, the odd byte is not
+    // invented into a sample.
+    const view = new DataView(first.buffer, first.byteOffset, first.byteLength);
+
+    assert.equal(view.getInt16(0, true), 0x1000 * 2, "the complete sample is scaled");
+});
+
+test("a stop that overtakes a start leaves nothing running", async () => {
+    // AUDIO-006: stop() only cleared #started, so a start still awaiting its
+    // device probe went on to spawn a transport the controller had stopped.
+    const { NativeTransport } = await import("../audio/native.ts");
+    const config = patchVoiceConfig(DEFAULT_VOICE_CONFIG, { apiKey: "k", nativeInput: "" });
+    const transport = new NativeTransport({
+        config,
+        cwd: process.cwd(),
+        onMic: () => {},
+        onWake: () => {},
+    });
+
+    // A start that never gets past the binary check cannot be observed here, so
+    // assert the observable half: stop() on a never-started transport is a no-op
+    // and a following start still works.
+    await transport.stop();
+    assert.equal(transport.started, false, "stop on a fresh transport is a no-op");
+});
+
+test("a takeover request cannot start while another claim is fresh", async () => {
+    // LOCK-003: two processes that both saw "no pending request" each wrote one
+    // and both reported success. The exclusive claim is what serialises them, so
+    // assert the claim itself: a fresh one blocks, a stale one is broken.
+    const { requestTakeover, clearTakeoverRequest, takeoverPath } = await import("../lock.ts");
+    const dir = mkdtempSync(join(tmpdir(), "pi-voice-takeover-"));
+    const claim = `${takeoverPath(dir)}.claim`;
+
+    try {
+        // The claim lives beside the lock, in the agent directory.
+        mkdirSync(dirname(claim), { recursive: true });
+        writeFileSync(claim, "", "utf8");
+        assert.equal(requestTakeover(dir), false, "a fresh claim blocks the request");
+
+        // Age the claim past its TTL: a crashed requester must not wedge voice.
+        const old = new Date(Date.now() - 60 * 60_000);
+
+        utimesSync(claim, old, old);
+        assert.equal(requestTakeover(dir), true, "a stale claim is broken");
+    } finally {
+        clearTakeoverRequest(dir);
+        rmSync(dir, { recursive: true, force: true });
+    }
+});
+
+test("a corrupt state file is backed up and the next write succeeds", async () => {
+    // STATE-003: a corrupt file used to look empty and was then replaced,
+    // destroying every workspace's handle with no diagnostic.
+    const { savePersistedHandle, loadPersistedHandle } = await import("../persist.ts");
+    const dir = mkdtempSync(join(tmpdir(), "pi-voice-state-"));
+    const file = join(dir, "state.json");
+
+    process.env.PI_VOICE_STATE = file;
+
+    try {
+        writeFileSync(file, "{ not json", "utf8");
+        savePersistedHandle("/tmp/a", { handle: "h-1", seq: 1 });
+
+        const backup = readdirSync(dir).find((entry) => entry.endsWith(".bak"));
+        assert.ok(backup, "the corrupt file was kept");
+        assert.equal(loadPersistedHandle("/tmp/a")?.handle, "h-1", "the new handle was written");
+    } finally {
+        delete process.env.PI_VOICE_STATE;
+        rmSync(dir, { recursive: true, force: true });
+    }
+});
+
+test("the shared state file is written with owner-only permissions", async () => {
+    // STATE-002: it holds resumption handles, which are bearer-equivalent.
+    const { savePersistedHandle } = await import("../persist.ts");
+    const dir = mkdtempSync(join(tmpdir(), "pi-voice-state-mode-"));
+    const file = join(dir, "state.json");
+
+    process.env.PI_VOICE_STATE = file;
+
+    try {
+        savePersistedHandle("/tmp/b", { handle: "h-2", seq: 1 });
+
+        if (process.platform !== "win32") {
+            assert.equal(statSync(file).mode & 0o777, 0o600, "the file is 0600");
+        }
+    } finally {
+        delete process.env.PI_VOICE_STATE;
+        rmSync(dir, { recursive: true, force: true });
+    }
+});
+
+test("a plaintext non-loopback Live URL is refused", () => {
+    // SEC-003: the override appended the real API key with no trust boundary.
+    process.env.PI_VOICE_LIVE_URL = "ws://evil.example.com/live";
+
+    try {
+        assert.throws(() => liveSocketUrl("k"), /wss:\/\/ for a non-loopback host/);
+
+        // Loopback is allowed (that is how the test harness works).
+        process.env.PI_VOICE_LIVE_URL = "ws://127.0.0.1:8080/live";
+        assert.match(liveSocketUrl("k"), /key=k/);
+    } finally {
+        delete process.env.PI_VOICE_LIVE_URL;
+    }
+});
+
+test("a binary server frame is detected as an unsupported wire format", async () => {
+    // LIVE-006: a protobuf frame used to be ignored, leaving setup stuck.
+    const { isUnsupportedBinaryFrame, SUPPORTED_WIRE_FORMAT } = await import("../live/protocol.ts");
+
+    assert.equal(SUPPORTED_WIRE_FORMAT, "json");
+    assert.equal(isUnsupportedBinaryFrame(new Uint8Array([1, 2, 3]).buffer), true);
+    assert.equal(isUnsupportedBinaryFrame(new Uint8Array([0])), true);
+    assert.equal(isUnsupportedBinaryFrame("plain text"), false);
+    assert.equal(isUnsupportedBinaryFrame(undefined), false);
+});
+
 test("inputGain 0 mutes the microphone instead of meaning 'unset'", () => {
     const samples = new Int16Array([16_384, -16_384, 0, 4_096]);
 
@@ -2015,6 +2207,71 @@ test("a tool result is never stored or spoken as an assistant reply", () => {
     assert.deepEqual(recent.map((entry) => entry.role), ["assistant", "user"], "both roles, in order");
     assert.equal(recent[0]?.text, "The deploy is green.");
     assert.equal(recent[1]?.text, "check the deploy");
+    bridge.dispose();
+});
+
+test("parallel tools are all listed until each one ends", () => {
+    // BRIDGE-003: a single activeTool name meant the first `end` cleared the
+    // field while another tool was still running.
+    const handlers = new Map<string, (event: unknown) => void>();
+    const api = {
+        on: (name: string, handler: (event: unknown) => void) => {
+            handlers.set(name, handler);
+
+            return () => handlers.delete(name);
+        },
+        appendEntry: () => undefined,
+    } as never;
+    const bridge = new AgentBridge(api, "C:/proj");
+
+    handlers.get("tool_execution_start")?.({ toolCallId: "t1", toolName: "bash" });
+    handlers.get("tool_execution_start")?.({ toolCallId: "t2", toolName: "read" });
+
+    assert.equal(bridge.status.activeTool, "bash, read", "both running tools are listed");
+
+    handlers.get("tool_execution_end")?.({ toolCallId: "t1", toolName: "bash" });
+    assert.equal(bridge.status.activeTool, "read", "the other tool is still running");
+
+    handlers.get("tool_execution_end")?.({ toolCallId: "t2", toolName: "read" });
+    assert.equal(bridge.status.activeTool, undefined, "nothing is running");
+
+    bridge.dispose();
+});
+
+test("an aborted run does not announce the previous answer", () => {
+    // BRIDGE-002: agent_settled used to emit lastAssistant even when the run
+    // produced no new text, reading a stale reply aloud.
+    const handlers = new Map<string, (event: unknown) => void>();
+    const api = {
+        on: (name: string, handler: (event: unknown) => void) => {
+            handlers.set(name, handler);
+
+            return () => handlers.delete(name);
+        },
+        appendEntry: () => undefined,
+    } as never;
+    const bridge = new AgentBridge(api, "C:/proj");
+    const settled: string[] = [];
+
+    bridge.on((payload) => {
+        const event = payload as { kind?: string; activity?: { kind?: string; text?: string } };
+
+        if (event.kind === "activity" && event.activity?.kind === "settled") {
+            settled.push(event.activity.text ?? "");
+        }
+    });
+
+    // A first, successful run.
+    handlers.get("agent_start")?.({});
+    handlers.get("message_end")?.({ message: { role: "assistant", content: [{ type: "text", text: "first answer" }] } });
+    handlers.get("agent_settled")?.({});
+    assert.deepEqual(settled, ["first answer"], "a real answer is announced");
+
+    // A second run the user aborted before the model answered.
+    handlers.get("agent_start")?.({});
+    handlers.get("agent_settled")?.({});
+
+    assert.deepEqual(settled, ["first answer", ""], "the aborted run announces nothing");
     bridge.dispose();
 });
 

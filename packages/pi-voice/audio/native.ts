@@ -98,6 +98,26 @@ export function invalidateDefaultInput(): void {
     }
 }
 
+/** Floor for the adaptive noise estimate. */
+const NOISE_FLOOR_MIN = 0.002;
+
+/** How fast the noise estimate follows the room. */
+const NOISE_FLOOR_GAIN = 0.005;
+
+/**
+ * Follow the room's noise level.
+ *
+ * Adapting always — not only when a frame is already below the threshold — is what
+ * stops a fan or an air conditioner that starts above the initial floor from being
+ * read as speech on every frame (AUDIO-011).
+ */
+export function adaptNoiseFloor(floor: number, rms: number): number {
+    const base = Number.isFinite(floor) ? floor : 0.012;
+    const level = Number.isFinite(rms) ? rms : 0;
+
+    return Math.max(NOISE_FLOOR_MIN, base * (1 - NOISE_FLOOR_GAIN) + level * NOISE_FLOOR_GAIN);
+}
+
 /** How long a detected Windows input device stays cached. */
 const INPUT_CACHE_TTL_MS = 24 * 60 * 60_000;
 
@@ -423,7 +443,7 @@ function cleanStderr(text: string): string {
 }
 
 /** Multiply raw int16 PCM by a gain, clamping at the 16-bit range. */
-function scalePcm16(bytes: Uint8Array, gain: number): Uint8Array {
+export function scalePcm16(bytes: Uint8Array, gain: number): Uint8Array {
     if (!Number.isFinite(gain) || Math.abs(gain - 1) < 0.001) {
         return bytes;
     }
@@ -1188,11 +1208,9 @@ export class NativeTransport implements AudioSink {
 
             // Energy wake with an adaptive noise floor, so a quiet mic still
             // wakes: a fixed threshold either misses soft speech or fires at
-            // room tone.
-            // Adapt the floor always, not only below the threshold: a fan or an air
-            // conditioner that starts above the initial floor kept every frame above
-            // it and fired a wake (AUDIO-011).
-            this.#noiseFloor = Math.max(0.002, this.#noiseFloor * 0.995 + wakeRms * 0.005);
+            // room tone. The floor adapts always, not only below the threshold, so
+            // sustained noise is learned instead of read as speech (AUDIO-011).
+            this.#noiseFloor = adaptNoiseFloor(this.#noiseFloor, wakeRms);
 
             if (wakeRms < threshold) {
                 this.#voicedMs = 0;
