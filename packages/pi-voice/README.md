@@ -673,7 +673,7 @@ test/                     smoke + lifecycle + installer suites
 ## Tests
 
 ```bash
-npm test   # smoke (111) + lifecycle (70) + process (6) + crashlog (4) + sherpa (13)
+npm test   # smoke (125) + lifecycle (70) + process (6) + crashlog (4) + sherpa (13) + features (19)
 npm run typecheck   # tsc --noEmit (manual check, not enforced by anything yet)
 ```
 

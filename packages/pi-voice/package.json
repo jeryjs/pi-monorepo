@@ -10,7 +10,7 @@
   },
   "scripts": {
     "typecheck": "tsc --noEmit -p tsconfig.json",
-    "test": "node test/smoke.ts && node test/lifecycle.ts && node test/process.ts && node test/crashlog.ts && node test/sherpa.ts"
+    "test": "node test/smoke.ts && node test/lifecycle.ts && node test/process.ts && node test/crashlog.ts && node test/sherpa.ts && node test/features.ts"
   },
   "keywords": [
     "pi-package",
