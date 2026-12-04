@@ -407,6 +407,18 @@ export function requestTakeover(cwd: string): boolean {
         return false;
     }
 
+    // Re-check under the claim: another process may have written a live request
+    // between the read above and the claim. Overwriting it let both processes
+    // shut down and both persist a final session, so the second start resumed
+    // from a stale handle and lost the user's last turn.
+    const rival = readTakeoverRaw(cwd);
+
+    if (rival && rival.pid !== process.pid && rival.token !== PROCESS_LOCK_TOKEN && isAlive(rival.pid) && isFresh(rival)) {
+        releaseTakeoverClaim(cwd);
+
+        return false;
+    }
+
     const request: TakeoverRequest = {
         pid: process.pid,
         token: PROCESS_LOCK_TOKEN,
