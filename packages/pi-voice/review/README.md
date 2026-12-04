@@ -4,7 +4,9 @@
 > `@jeryjs/pi-voice@0.9.0` (30 commits, `e47b0a9` being the last). The verdict
 > below is the *original* one and is kept for traceability — see
 > `roadmap/plan.md` for what shipped and `git log --oneline` for the commits.
-> Final state: `typecheck` clean, 204 checks pass.
+> Final state at HEAD (0.9.1): `typecheck` clean, 243 checks pass. The
+> immutable tag `pi-voice@0.9.0` had 204. Regression tests for the fixes
+> that shipped without them are in `roadmap/remaining.md`.
 
 > Package: `@jeryjs/pi-voice@0.8.4`  
 > Repository scope: `packages/pi-voice`  

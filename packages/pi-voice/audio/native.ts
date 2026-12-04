@@ -110,6 +110,31 @@ export function invalidateDefaultInput(): void {
     }
 }
 
+/**
+ * Should the streaming ASR recognizer be tried?
+ *
+ * `auto` prefers it when its model is present: it is the one that works on voices
+ * the 3.3M keyword spotter cannot hear.
+ */
+export function wantsAsrEngine(configured: VoiceConfig["wakeEngine"], asrReady: boolean): boolean {
+    return configured === "asr" || (configured === "auto" && asrReady);
+}
+
+/**
+ * Should the keyword spotter be tried after the ASR attempt?
+ *
+ * `auto` must not fall straight back to energy VAD when the ASR model exists but
+ * the recognizer could not start — the spotter is still there (AUDIO-008). An
+ * explicit `asr` asks for that engine and nothing else.
+ */
+export function wantsKwsEngine(configured: VoiceConfig["wakeEngine"], asrStarted: boolean): boolean {
+    if (configured === "energy" || configured === "asr") {
+        return false;
+    }
+
+    return !asrStarted;
+}
+
 /** Floor for the adaptive noise estimate. */
 const NOISE_FLOOR_MIN = 0.002;
 
@@ -451,6 +476,33 @@ function cleanStderr(text: string): string {
 }
 
 /** Multiply raw int16 PCM by a gain, clamping at the 16-bit range. */
+/**
+ * Scale a playback chunk, carrying half a sample across the boundary.
+ *
+ * An odd-length chunk is not a whole number of int16 samples. Leaving the odd byte
+ * behind and starting the next chunk on a new boundary clicked and pitch-shifted, so
+ * the byte is prepended to the next chunk and the sample is completed there
+ * (AUDIO-015).
+ */
+export function scalePcm16Carry(
+    bytes: Uint8Array,
+    gain: number,
+    carry: number,
+): { out: Uint8Array; carry: number } {
+    let input = bytes;
+
+    if (carry) {
+        input = new Uint8Array(bytes.length + 1);
+        input[0] = carry;
+        input.set(bytes, 1);
+    }
+
+    const out = scalePcm16(input, gain);
+    const next = out.length % 2 === 1 ? (out[out.length - 1] as number) : 0;
+
+    return { out, carry: next };
+}
+
 export function scalePcm16(bytes: Uint8Array, gain: number): Uint8Array {
     if (!Number.isFinite(gain) || Math.abs(gain - 1) < 0.001) {
         return bytes;
@@ -635,8 +687,7 @@ export class NativeTransport implements AudioSink {
         // it is the one that works on voices the 3.3M keyword spotter cannot hear.
         const asrDir = resolvedAsrModelDir(config.asrModelDir);
         const asrReady = asrModelStatus(asrDir).ok;
-        const wantsAsr = config.wakeEngine === "asr" || (config.wakeEngine === "auto" && asrReady);
-        const wantsKws = !wantsAsr && config.wakeEngine !== "energy";
+        const wantsAsr = wantsAsrEngine(config.wakeEngine, asrReady);
 
         // 0..1 sensitivity: at the default 0.5 this is the tuned 2.2x factor.
         const sensitivity = Number.isFinite(config.wakeSensitivity) ? Math.min(1, Math.max(0, config.wakeSensitivity)) : 0.5;
@@ -659,9 +710,9 @@ export class NativeTransport implements AudioSink {
 
         // `auto` must not go straight to energy VAD when the ASR model exists but
         // the recognizer could not start: the keyword spotter is still there.
-        const useKws = wantsKws || (config.wakeEngine === "auto" && !this.#asr);
-
-        if (useKws && config.wakeEngine !== "energy") {
+        // Decided after the attempt: `auto` falls back to the spotter when the
+        // recognizer could not start (AUDIO-008).
+        if (wantsKwsEngine(config.wakeEngine, Boolean(this.#asr))) {
             this.#kws = await NativeKeywordSpotter.create({
                 modelDir,
                 keywords: config.kwsKeywords,
@@ -799,17 +850,11 @@ export class NativeTransport implements AudioSink {
         // Output gain is applied once, here, so the AEC reference stays exact.
         // An odd trailing byte is half a sample: carry it into the next chunk
         // rather than leaving a zero behind, which clicked (AUDIO-015).
-        let input = bytes;
+        const scaled = scalePcm16Carry(bytes, this.options.config.outputGain, this.#gainCarry);
 
-        if (this.#gainCarry) {
-            input = new Uint8Array(bytes.length + 1);
-            input[0] = this.#gainCarry;
-            (input as Uint8Array).set(bytes, 1);
-        }
+        this.#gainCarry = scaled.carry;
 
-        const source = scalePcm16(input, this.options.config.outputGain);
-
-        this.#gainCarry = source.length % 2 === 1 ? (source[source.length - 1] as number) : 0;
+        const source = scaled.out;
 
         // A stalled player must not build an unbounded buffer: better to drop audio
         // than to fall seconds behind the conversation.

@@ -91,16 +91,21 @@ regression inside one is hard to localise.
 
 ## Status
 
-- **R1 — DONE** (commit `b741e66`): 12 tests.
-- **R2 — PARTIAL** (commit `1a87a46`): staging path and input cache covered.
-  The ffplay ladder, barge-in prefix, npm tree kill and probe device release
-  still need a fake binary on the test path.
-- **R3 — DONE** (commit `90ae151`): 19 direct feature-module checks in
-  `test/features.ts`.
-- **R4 — DONE** (commit `c8ff648`): remote fixed, `pack:check` added,
-  register banner added.
+The original count of 20 was wrong: **27** fixes shipped in 0.9.0 without an
+exact regression assertion. The seven the first pass omitted (AUDIO-007/008,
+LIVE-009/010, LIFE-009/011/012) are now covered too.
 
-Suite: 233 checks (was 204). `typecheck` 0 errors.
+- **R1 — DONE**: pure-logic fixes, plus the seven omissions.
+- **R2 — PARTIAL**: staging path, input cache and STATE-001 covered. The
+  ffplay ladder, barge-in prefix, npm tree kill, probe device release and
+  AUDIO-006 still need a fake binary on the test path.
+- **R3 — DONE**: direct checks for all five feature modules (including
+  `features/session.ts`) in `test/features.ts`.
+- **R4 — DONE**: remote fixed, `pack:check` added, register banner added.
+
+Suite: **243** checks at HEAD (129 smoke + 71 lifecycle + 6 process + 4
+crashlog + 13 sherpa + 24 feature). The immutable tag `pi-voice@0.9.0`
+has 204. `typecheck` 0 errors.
 
 ## Order and conflicts
 

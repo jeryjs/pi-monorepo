@@ -14,7 +14,7 @@ import { describeStart, parseBool } from "../commands.ts";
 import { DEFAULT_VOICE_CONFIG, normalizeVoiceConfig, patchReport, patchVoiceConfig, saveVoiceConfig, loadVoiceConfig } from "../config.ts";
 import { expandEnvRef, keySourceLabel, readKeyFromAuthJson, resolveGeminiKey } from "../keychain.ts";
 import { AcousticEchoCanceller, PlaybackReference, floatToInt16, resample24kTo16k } from "../audio/aec.ts";
-import { adaptNoiseFloor, micVerdict, gainToFloat, playbackArgs, scalePcm16 } from "../audio/native.ts";
+import { adaptNoiseFloor, micVerdict, gainToFloat, playbackArgs, scalePcm16Carry, wantsAsrEngine, wantsKwsEngine } from "../audio/native.ts";
 import { NativeKeywordSpotter } from "../audio/kws.ts";
 import { NativeAsrWakeSpotter } from "../audio/asr-wake.ts";
 import { friendlyCloseError, isDormantClose, isFatalClose, isStaleHandleClose } from "../live/session.ts";
@@ -1655,38 +1655,30 @@ test("the noise floor follows sustained noise instead of reading it as speech", 
 });
 
 test("an odd playback chunk carries its half sample into the next", () => {
-    // AUDIO-015: scalePcm16 dropped the odd trailing byte, so the next chunk
-    // started on a new boundary and clicked.
-    const first = scalePcm16(new Uint8Array([0x00, 0x10, 0x00]), 2);
+    // AUDIO-015: the odd trailing byte was left as a zero and the next chunk began
+    // on a new boundary, which clicked. The byte must complete the split sample.
+    const first = scalePcm16Carry(new Uint8Array([0x00, 0x10, 0xAB]), 1, 0);
 
-    assert.equal(first.length, 3, "the chunk keeps its odd byte");
-    assert.equal(first[2], 0x00, "the trailing byte survived");
+    assert.equal(first.out.length, 3, "the chunk keeps its odd byte");
+    assert.equal(first.carry, 0xAB, "the odd byte is carried, not zeroed");
 
-    // Doubling a 3-byte chunk: the first sample is scaled, the odd byte is not
-    // invented into a sample.
-    const view = new DataView(first.buffer, first.byteOffset, first.byteLength);
+    // The next chunk starts with that byte, completing the sample the first chunk
+    // could not: bytes AB 10 are little-endian 0x10AB, scaled by 2.
+    const second = scalePcm16Carry(new Uint8Array([0x10, 0x00]), 2, first.carry);
+    const view = new DataView(second.out.buffer, second.out.byteOffset, second.out.byteLength);
 
-    assert.equal(view.getInt16(0, true), 0x1000 * 2, "the complete sample is scaled");
+    assert.equal(view.getInt16(0, true), 0x10AB * 2, "the split sample is completed");
+    assert.equal(second.carry, 0, "an even chunk leaves nothing behind");
+
+    // Unity gain still carries the odd byte rather than dropping it.
+    const passthrough = scalePcm16Carry(new Uint8Array([0x00, 0x10, 0xAB]), 1, 0);
+
+    assert.equal(passthrough.carry, 0xAB, "unity gain still carries");
 });
 
-test("a stop that overtakes a start leaves nothing running", async () => {
-    // AUDIO-006: stop() only cleared #started, so a start still awaiting its
-    // device probe went on to spawn a transport the controller had stopped.
-    const { NativeTransport } = await import("../audio/native.ts");
-    const config = patchVoiceConfig(DEFAULT_VOICE_CONFIG, { apiKey: "k", nativeInput: "" });
-    const transport = new NativeTransport({
-        config,
-        cwd: process.cwd(),
-        onMic: () => {},
-        onWake: () => {},
-    });
-
-    // A start that never gets past the binary check cannot be observed here, so
-    // assert the observable half: stop() on a never-started transport is a no-op
-    // and a following start still works.
-    await transport.stop();
-    assert.equal(transport.started, false, "stop on a fresh transport is a no-op");
-});
+// AUDIO-006 (stop overtaking an in-flight start) needs a fake ffmpeg/ffplay pair on
+// the test path so the device probe can be held open; a stop() on a never-started
+// transport proves nothing. Tracked in review/roadmap/remaining.md under R2.
 
 test("a takeover request cannot start while another claim is fresh", async () => {
     // LOCK-003: two processes that both saw "no pending request" each wrote one
@@ -1729,6 +1721,32 @@ test("a corrupt state file is backed up and the next write succeeds", async () =
         const backup = readdirSync(dir).find((entry) => entry.endsWith(".bak"));
         assert.ok(backup, "the corrupt file was kept");
         assert.equal(loadPersistedHandle("/tmp/a")?.handle, "h-1", "the new handle was written");
+    } finally {
+        delete process.env.PI_VOICE_STATE;
+        rmSync(dir, { recursive: true, force: true });
+    }
+});
+
+test("two workspaces keep their handles across interleaved writes", async () => {
+    // STATE-001: the read-modify-write was guarded only by a re-read, so two
+    // processes could still lose each other's entry.
+    const { savePersistedHandle, loadPersistedHandle } = await import("../persist.ts");
+    const dir = mkdtempSync(join(tmpdir(), "pi-voice-state-two-"));
+
+    process.env.PI_VOICE_STATE = join(dir, "state.json");
+
+    try {
+        savePersistedHandle("/work/a", { handle: "h-a", seq: 1 });
+        savePersistedHandle("/work/b", { handle: "h-b", seq: 1 });
+
+        assert.equal(loadPersistedHandle("/work/a")?.handle, "h-a", "the first workspace survived");
+        assert.equal(loadPersistedHandle("/work/b")?.handle, "h-b", "the second was written");
+
+        // A later write for one workspace must not disturb the other.
+        savePersistedHandle("/work/a", { handle: "h-a2", seq: 2 });
+
+        assert.equal(loadPersistedHandle("/work/a")?.handle, "h-a2");
+        assert.equal(loadPersistedHandle("/work/b")?.handle, "h-b");
     } finally {
         delete process.env.PI_VOICE_STATE;
         rmSync(dir, { recursive: true, force: true });
@@ -1819,6 +1837,69 @@ test("the Windows input cache is keyed by ffmpeg and can be invalidated", async 
         rmSync(path, { force: true });
     }
 });
+
+test("the project workspace is consulted before the shell cwd for sherpa", async () => {
+    // AUDIO-007: resolution used process.cwd() only, so a documented project-local
+    // install was still reported missing.
+    const { resolutionRefs } = await import("../sherpa.ts");
+    const workspace = join("/work", "project");
+    const refs = resolutionRefs(workspace);
+    const mine = refs.filter((ref) => ref.startsWith(workspace));
+
+    // The workspace and its node_modules are both searched, not just the shell cwd.
+    assert.ok(mine.some((ref) => ref.endsWith("package.json")), `the workspace is searched: ${refs.join(", ")}`);
+    assert.ok(
+        mine.some((ref) => ref.includes("node_modules")),
+        "and so is the workspace's own node_modules",
+    );
+});
+
+test("auto falls back to the keyword spotter when the ASR cannot start", () => {
+    // AUDIO-008: `auto` skipped KWS whenever the ASR model existed, even if the
+    // recognizer could not start, and a later failure did not re-arm it.
+    assert.equal(wantsAsrEngine("auto", true), true, "auto tries ASR when its model is there");
+    assert.equal(wantsAsrEngine("auto", false), false, "and not when it is missing");
+    assert.equal(wantsAsrEngine("asr", false), true, "an explicit asr is always tried");
+    assert.equal(wantsAsrEngine("energy", true), false, "energy never uses a recognizer");
+
+    assert.equal(wantsKwsEngine("auto", false), true, "auto falls back to KWS when ASR did not start");
+    assert.equal(wantsKwsEngine("auto", true), false, "and not when it did");
+    assert.equal(wantsKwsEngine("asr", false), false, "an explicit asr does not fall back");
+    assert.equal(wantsKwsEngine("energy", false), false, "energy never uses the spotter");
+});
+
+test("a critical outbox payload is never dropped for a notice", async () => {
+    // LIVE-009: overflow dropped the oldest entry, which could be a tool result.
+    const { isCriticalPayload } = await import("../live/session.ts");
+
+    assert.equal(isCriticalPayload(JSON.stringify({ toolResponse: {} })), true, "a tool result is critical");
+    assert.equal(isCriticalPayload("voice_approve"), true, "an approval is critical");
+    assert.equal(isCriticalPayload("[Pi replied] hello"), false, "a notice is not");
+});
+
+test("an empty numeric TUI field keeps the current value", async () => {
+    // LIFE-011: Number("") is 0, which the validators clamp to the minimum, so
+    // clearing a field to retype persisted the most extreme legal value.
+    const { applyChange } = await import("../features/settings.ts");
+    const patches: unknown[] = [];
+    const runtime = {
+        getConfig: () => patchVoiceConfig(DEFAULT_VOICE_CONFIG, { idleSleepMs: 45_000 }),
+        patch: (patch: unknown) => {
+            patches.push(patch);
+
+            return DEFAULT_VOICE_CONFIG;
+        },
+    } as never;
+
+    applyChange(runtime, "idleSleepMs", "");
+    assert.deepEqual(patches, [], "an empty field changes nothing");
+
+    applyChange(runtime, "idleSleepMs", "1000");
+    assert.deepEqual(patches, [{ idleSleepMs: 1000 }], "a real value is applied");
+});
+
+// LIFE-009 (config sink re-pointed on reload) needs the controller harness; it is
+// covered in test/lifecycle.ts, which has makePi/makeCtx/SilentAudio.
 
 test("inputGain 0 mutes the microphone instead of meaning 'unset'", () => {
     const samples = new Int16Array([16_384, -16_384, 0, 4_096]);

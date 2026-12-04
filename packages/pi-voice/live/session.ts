@@ -223,6 +223,16 @@ function asText(data: unknown): string | undefined {
     return undefined;
 }
 
+/**
+ * A payload the model or the user is blocked on.
+ *
+ * Tool results and approval prompts must never be silently dropped; a notice that
+ * is lost is a gap in the conversation, not a wedged session.
+ */
+export function isCriticalPayload(payload: string): boolean {
+    return payload.includes("toolResponse") || payload.includes("voice_approve");
+}
+
 export class LiveSession extends Emitter<LiveSessionEvents> {
     #ws: WebSocketLike | undefined;
     #state: LiveState = "idle";
@@ -644,7 +654,7 @@ export class LiveSession extends Emitter<LiveSessionEvents> {
      * that is lost is a gap in the conversation, not a wedged session.
      */
     static #isCritical(payload: string): boolean {
-        return payload.includes("toolResponse") || payload.includes("voice_approve");
+        return isCriticalPayload(payload);
     }
 
     #setState(state: LiveState): void {

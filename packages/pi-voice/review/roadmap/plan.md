@@ -89,11 +89,15 @@ that hide AUDIO-004).
 > blind-review BLOCK was answered. See `git log --oneline` for the per-phase and
 > per-review commits.
 >
-> Final state: `typecheck` 0 errors (also 0 under `--noUnusedLocals
-> --noUnusedParameters`), 204 checks pass (111 smoke + 70 lifecycle + 6
-> process + 4 crashlog + 13 sherpa), CI runs on Linux and Windows, and
+> Two baselines, because the tag is immutable:
+>
+> - **At the tag `pi-voice@0.9.0`:** 204 checks, 12 type errors.
+> - **At current HEAD (0.9.1):** 243 checks (129 smoke + 71 lifecycle + 6
+>   process + 4 crashlog + 13 sherpa + 24 feature), 0 type errors.
+>
 > `controller.ts` is down from 1824 to 1289 lines across five feature
-> modules (`features/questions|notices|ownership|session|status`).
+> modules (`features/questions|notices|ownership|session|status`), and CI
+> runs on Linux and Windows.
 >
 > Resolved by decision: AEC = full playback clock; LIVE-006 = JSON-only with a
 > loud failure; AUDIO-017 = keep the documented wake-matching tradeoff;

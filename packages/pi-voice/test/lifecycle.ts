@@ -93,6 +93,8 @@ interface FakeLive {
     resetConcurrency(): void;
     toolResponses(connection: FakeConnection): Record<string, unknown>[];
     send(connection: FakeConnection, message: unknown): void;
+    /** Send a raw (possibly binary) frame, for protocol-mismatch tests. */
+    sendRaw(connection: FakeConnection, data: string | Buffer): void;
     closeConnection(connection: FakeConnection, code: number, reason: string): void;
     close(): Promise<void>;
 }
@@ -274,6 +276,15 @@ function startFakeLive(): Promise<FakeLive> {
                     }
 
                     peer.send(JSON.stringify(message));
+                },
+                sendRaw: (connection, data) => {
+                    const peer = peers.get(connection.id);
+
+                    if (!peer) {
+                        throw new Error(`fake live: connection ${connection.id} is not open`);
+                    }
+
+                    peer.send(data);
                 },
                 // Server-side close, exactly how Gemini ends an idle session.
                 closeConnection: (connection, code, reason) => {
@@ -767,6 +778,30 @@ assert.equal(
 ok("wake phrase and sensitivity changes are applied, not silently dropped");
 
 await wakeCfg.stop();
+
+// ---------------------------------------------------------------------------
+// 5a-3. a binary frame fails loudly instead of hanging in connecting (LIVE-006)
+// ---------------------------------------------------------------------------
+
+const binarySession = makeLiveSession();
+const binaryBase = live.connections.length;
+const binaryErrors: Error[] = [];
+
+binarySession.on("error", (error) => binaryErrors.push(error));
+binarySession.connect();
+await until(() => Boolean(live.connections[binaryBase]?.setup), "binary frame: setup");
+await until(() => binarySession.state === "live", "binary frame: live");
+
+// A server that selects protobuf: the transport speaks JSON only. It used to be
+// ignored, leaving the session in `connecting` until the setup timeout.
+live.sendRaw(live.connections[binaryBase]!, Buffer.from([0x0a, 0x02, 0x08, 0x01]));
+await until(() => binaryErrors.length > 0, "a binary frame is reported");
+
+assert.match(binaryErrors[0]!.message, /binary frame/i, "the error names the wire format");
+assert.match(binaryErrors[0]!.message, /JSON/, "and says what this transport speaks");
+ok("a binary server frame fails loudly instead of hanging in connecting");
+
+await binarySession.close();
 
 // ---------------------------------------------------------------------------
 // 5b. idle gate: quiet time gates the mic but keeps the session

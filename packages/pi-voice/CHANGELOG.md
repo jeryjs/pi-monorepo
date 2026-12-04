@@ -1,5 +1,22 @@
 # Changelog
 
+## [0.9.1] - 2026-12-04
+
+### Fixed
+
+- The tarball ships `features/` (0.9.0 omitted it, so an install would
+  fail at load).
+- `LIFE-011` is now enforced by a test: an empty numeric TUI field keeps
+  its current value.
+
+### Added
+
+- Regression tests for the 0.9.0 fixes that shipped without them:
+  AUDIO-007/008, LIVE-009/010, LIFE-009/011/012, STATE-001, and a
+  direct test for `features/session.ts`.
+- `npm run pack:check` asserts the tarball contents.
+
+
 ## [0.9.0] - 2026-12-04
 
 A full technical-debt pass. No new features; every change closes a

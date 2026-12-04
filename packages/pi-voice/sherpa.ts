@@ -151,7 +151,8 @@ function packageRoot(): string {
 }
 
 /** Where to look for `sherpa-onnx-node`: our managed dir first, then the usual places. */
-function resolutionRefs(cwd = process.cwd()): string[] {
+/** Where sherpa is looked for, in order. Exported so the order can be asserted. */
+export function resolutionRefs(cwd = process.cwd()): string[] {
     return [
         join(managedDepsDir(), "package.json"),
         join(packageRoot(), "package.json"),

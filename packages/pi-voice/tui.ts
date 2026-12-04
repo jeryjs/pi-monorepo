@@ -29,6 +29,7 @@ import { liveModelIds } from "./capabilities.ts";
 import type { VoiceConfig } from "./config.ts";
 import { keySourceLabel } from "./keychain.ts";
 import type { VoiceRuntime } from "./runtime.ts";
+import { applyChange } from "./features/settings.ts";
 import { KWS_MODEL, managedDepsDir, sherpaStatus, setupSherpaWake } from "./sherpa.ts";
 import { PREBUILT_VOICES } from "./voices.ts";
 
@@ -44,20 +45,7 @@ const VERSION: string = (() => {
     }
 })();
 
-const BOOLEAN_IDS = new Set<string>([
-    "enabled", "autoStart", "alwaysOn", "connectOnWake",
-    "searchGrounding", "inputTranscription", "outputTranscription", "proactiveAudio",
-    "proactiveVideo", "affectiveDialog", "bargeIn", "voiceApprovals",
-    "announce", "debug",
-]);
 
-const NUMBER_IDS = new Set<string>([
-    "temperature", "wakeSensitivity", "thinkingBudget", "vadSilenceMs", "vadPrefixMs",
-    "idleSleepMs", "maxSessionMs", "digestTurns", "digestChars",
-    "inputGain", "outputGain",
-]);
-
-const LIST_IDS = new Set<string>(["wakePhrases", "customVocabulary"]);
 
 function boolItem(id: string, label: string, description: string, current: boolean): SettingItem {
     return {
@@ -498,36 +486,6 @@ function buildItems(
         textItem("persona", "Persona", "Extra instructions appended to the voice system prompt", config.persona, theme, tui),
         boolItem("debug", "Debug logging", "PI_VOICE_DEBUG output", config.debug),
     ];
-}
-
-function applyChange(runtime: VoiceRuntime, id: string, value: string): void {
-    const key = id as keyof VoiceConfig;
-    let next: unknown = value;
-
-    if (BOOLEAN_IDS.has(id)) {
-        next = value === "On";
-    } else if (NUMBER_IDS.has(id)) {
-        // An empty field means "leave it alone". Number("") is 0, which the
-        // validators clamp to the MINIMUM, so clearing a field to retype used to
-        // persist the most extreme legal value.
-        if (value.trim() === "") {
-            return;
-        }
-
-        const number = Number(value);
-
-        if (!Number.isFinite(number)) {
-            return;
-        }
-
-        next = number;
-    } else if (LIST_IDS.has(id)) {
-        next = value.split(",").map((entry) => entry.trim()).filter(Boolean);
-    } else if (id === "thinkingLevel") {
-        next = value === "Default" ? "" : value;
-    }
-
-    runtime.patch({ [key]: next } as Partial<VoiceConfig>);
 }
 
 function headerText(runtime: VoiceRuntime, theme: Theme): string {

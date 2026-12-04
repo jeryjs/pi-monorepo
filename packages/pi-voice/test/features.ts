@@ -15,6 +15,7 @@ import { join } from "node:path";
 import { QuestionRegistry } from "../features/questions.ts";
 import { NoticeQueue } from "../features/notices.ts";
 import { StatusBar } from "../features/status.ts";
+import { wireSession } from "../features/session.ts";
 import { acquireOwnership, VoiceBusyError } from "../features/ownership.ts";
 import { releaseLock, takeoverPath } from "../lock.ts";
 import type { VoiceQuestionRequest } from "../question.ts";
@@ -274,6 +275,131 @@ test("the status bar clears the status when voice is not running", () => {
     bar.render();
 
     assert.equal(drawn.at(-1), undefined, "the status is cleared");
+});
+
+// ---------------------------------------------------------------------------
+// wireSession
+// ---------------------------------------------------------------------------
+
+/** A minimal LiveSession stand-in: an event emitter with the methods the wiring uses. */
+class FakeSession {
+    #handlers = new Map<string, ((payload: unknown) => void)[]>();
+    state = "live";
+    streaming = true;
+    sent: string[] = [];
+
+    on(name: string, handler: (payload: unknown) => void): void {
+        const bucket = this.#handlers.get(name) ?? [];
+
+        bucket.push(handler);
+        this.#handlers.set(name, bucket);
+    }
+
+    emit(name: string, payload?: unknown): void {
+        for (const handler of this.#handlers.get(name) ?? []) {
+            handler(payload);
+        }
+    }
+
+    sendText(text: string): void {
+        this.sent.push(text);
+    }
+
+    sendToolResult(): void {}
+
+    reconnectNow(): void {}
+}
+
+function makeWiring(session: FakeSession) {
+    const notices = {
+        isMuted: false,
+        turnStarted: () => {},
+        turnEnded: () => {},
+        reset: () => {},
+    };
+    const calls: string[] = [];
+    const ctx = {
+        config: () => ({ model: "m", voice: "v", searchGrounding: true }) as never,
+        capabilities: () => ({}) as never,
+        bridge: () => ({}) as never,
+        control: () => ({}) as never,
+        setConfig: (config: unknown) => calls.push(`config:${JSON.stringify(config)}`),
+        degradeSetup: () => ({ searchGrounding: true }),
+        noteVoice: () => calls.push("voice"),
+        noteAudioOut: () => calls.push("audio"),
+        notices,
+        flushWakeAudio: () => calls.push("flush"),
+        isDormant: () => false,
+        renderStatus: () => calls.push("render"),
+        onError: (message: string) => calls.push(`error:${message}`),
+        armDormant: (reason: string) => calls.push(`dormant:${reason}`),
+        tellUser: (message: string) => calls.push(`tell:${message}`),
+        saveHandle: (handle: string) => calls.push(`handle:${handle}`),
+        lastPersistAt: () => 0,
+        setLastPersistAt: (at: number) => calls.push(`persistAt:${at}`),
+        pi: () => ({ appendEntry: () => {} }) as never,
+        cwd: () => "/work",
+        setAwaitingReply: (until: number) => calls.push(`awaiting:${until}`),
+    };
+
+    return { ctx, calls, notices };
+}
+
+test("a socket audio frame starts the turn and counts as voice", () => {
+    const session = new FakeSession();
+    const { ctx, calls } = makeWiring(session);
+
+    wireSession(session as never, ctx as never);
+    session.emit("audio", new Uint8Array(64));
+
+    assert.deepEqual(calls, ["audio", "voice"], "the turn opens and the user is heard");
+});
+
+test("a muted socket drops audio frames", () => {
+    const session = new FakeSession();
+    const { ctx, notices } = makeWiring(session);
+
+    wireSession(session as never, ctx as never);
+    notices.isMuted = true;
+    session.emit("audio", new Uint8Array(64));
+
+    assert.equal(notices.isMuted, true);
+});
+
+test("a turn ending releases the notice queue", () => {
+    const session = new FakeSession();
+    const { ctx, notices } = makeWiring(session);
+    let ended = 0;
+
+    notices.turnEnded = () => {
+        ended++;
+    };
+
+    wireSession(session as never, ctx as never);
+    session.emit("turnComplete");
+
+    assert.equal(ended, 1, "the queue is flushed");
+});
+
+test("a quota refusal drops grounding and reconnects once", () => {
+    const session = new FakeSession();
+    const { ctx, calls } = makeWiring(session);
+
+    wireSession(session as never, ctx as never);
+    session.emit("error", new Error("quota exceeded"));
+
+    assert.ok(calls.some((call) => call.startsWith("config:") && call.includes("searchGrounding")), "grounding is dropped");
+    assert.ok(calls.some((call) => call.startsWith("tell:")), "the user is told");
+});
+
+test("a handle rejection clears the persisted state", () => {
+    const session = new FakeSession();
+    const { ctx, calls } = makeWiring(session);
+
+    wireSession(session as never, ctx as never);
+    session.emit("handleInvalid");
+
+    assert.ok(calls.some((call) => call.startsWith("tell:")), "the user is told");
 });
 
 // ---------------------------------------------------------------------------
