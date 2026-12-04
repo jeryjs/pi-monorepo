@@ -87,17 +87,21 @@ that hide AUDIO-004).
 
 > **Status: COMPLETE.** Phases 0–6 plus the structural split landed, and every
 > blind-review BLOCK was answered. See `git log --oneline` for the per-phase and
-> per-review commits. Final state: `typecheck` 0 errors, 204 checks pass
-> (111 smoke + 70 lifecycle + 6 process + 4 crashlog + 13 sherpa).
+> per-review commits.
+>
+> Final state: `typecheck` 0 errors (also 0 under `--noUnusedLocals
+> --noUnusedParameters`), 204 checks pass (111 smoke + 70 lifecycle + 6
+> process + 4 crashlog + 13 sherpa), CI runs on Linux and Windows, and
+> `controller.ts` is down from 1824 to 1289 lines across five feature
+> modules (`features/questions|notices|ownership|session|status`).
 >
 > Resolved by decision: AEC = full playback clock; LIVE-006 = JSON-only with a
 > loud failure; AUDIO-017 = keep the documented wake-matching tradeoff;
 > controller split = done behind an unchanged facade, in `features/`.
 >
-> Deferred by decision: CI (PACK-001) stays out of scope; `typecheck` is a
-> manual check.
-> The "gate" wording below is corrected: `npm run typecheck` is a **manual
-> command**, not an enforced gate (CI is P2-deferred by decision).
+> Also done after the original plan: CI (PACK-001) and the publish workflow.
+> `npm run typecheck` remains a manual local command, but CI now runs it on
+> every change.
 
 ## Phase 0 — make the truth visible
 
