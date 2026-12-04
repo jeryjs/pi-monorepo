@@ -108,7 +108,7 @@ test("the setup follows the current model, not the one that was configured at st
     // capabilities and the declarations once, so the new model kept receiving
     // NON_BLOCKING async tools it does not support.
     let current = capabilitiesFor("gemini-3.8-live");
-    const model = { ...DEFAULT_VOICE_CONFIG, thinkingLevel: "" };
+    const model = { ...DEFAULT_VOICE_CONFIG, thinkingLevel: "" as const };
     const dynamic = createSetupBuilder({
         config: model,
         capabilities: () => current,
@@ -877,7 +877,7 @@ test("AEC leaves the mic untouched when the reference is silent", () => {
         mic[i] = Math.sin(i * 0.11) * 0.2;
     }
 
-    let cleaned = mic;
+    let cleaned: Float32Array<ArrayBufferLike> = mic;
 
     for (let frame = 0; frame < 500; frame++) {
         aec.pushReference(new Float32Array(320));

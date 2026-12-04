@@ -88,13 +88,15 @@ test("phrases are tokenised the way sherpa expects, not written raw", () => {
     assert.equal(hey.ok && hey.tokens, "\u2581HE Y \u2581PI");
 
     // Lower case input is normalised, and the same phrase is stable.
-    assert.equal(tokenizeKeyword(modelDir, "hey pi").ok && tokenizeKeyword(modelDir, "hey pi").tokens, "\u2581HE Y \u2581PI");
+    const lower = tokenizeKeyword(modelDir, "hey pi");
+    assert.equal(lower.ok && lower.tokens, "\u2581HE Y \u2581PI");
 
     const lovely = tokenizeKeyword(modelDir, "LOVELY CHILD");
     assert.equal(lovely.ok && lovely.tokens, "\u2581LOVE LY \u2581CHI L D");
 
     // Longest match wins: ▁THE exists, so it must not degrade to  ▁ + T + HE.
-    assert.equal(tokenizeKeyword(modelDir, "THE").ok && tokenizeKeyword(modelDir, "THE").tokens, "\u2581THE");
+    const the = tokenizeKeyword(modelDir, "THE");
+    assert.equal(the.ok && the.tokens, "\u2581THE");
 });
 
 test("an uncoverable phrase fails with a useful reason", () => {

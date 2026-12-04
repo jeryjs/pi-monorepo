@@ -195,10 +195,10 @@ function num(key: keyof VoiceConfig, min = Number.NEGATIVE_INFINITY, max = Numbe
     };
 }
 
-function oneOf<T extends string>(key: keyof VoiceConfig, allowed: readonly T[]) {
-    return (value: unknown) => (
+function oneOf<K extends keyof VoiceConfig>(key: K, allowed: readonly VoiceConfig[K][]) {
+    return (value: unknown): VoiceConfig[K] => (
         typeof value === "string" && (allowed as readonly string[]).includes(value)
-            ? (value as T)
+            ? (value as VoiceConfig[K])
             : DEFAULT_VOICE_CONFIG[key]
     );
 }

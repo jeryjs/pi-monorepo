@@ -767,12 +767,13 @@ export class LiveSession extends Emitter<LiveSessionEvents> {
             return;
         }
 
-        if (message.sessionResumptionUpdate?.newHandle) {
-            const update = message.sessionResumptionUpdate;
+        const resumption = message.sessionResumptionUpdate;
+        const newHandle = resumption?.newHandle;
 
-            if (update.resumable !== false) {
-                this.#handle = update.newHandle;
-                this.emit("resumption", update.newHandle);
+        if (newHandle) {
+            if (resumption?.resumable !== false) {
+                this.#handle = newHandle;
+                this.emit("resumption", newHandle);
             } else {
                 // The server says this session cannot be resumed. Keeping the old
                 // handle meant the next connect sent one the server had just told us
@@ -781,7 +782,7 @@ export class LiveSession extends Emitter<LiveSessionEvents> {
                 this.emit("handleInvalid", undefined);
                 log("live", "server marked the session unresumable; cleared the handle");
             }
-        } else if (message.sessionResumptionUpdate?.resumable === false && this.#handle) {
+        } else if (resumption?.resumable === false && this.#handle) {
             // Same update shape without a new handle: never ignore it.
             this.#handle = undefined;
             this.emit("handleInvalid", undefined);

@@ -19,7 +19,7 @@ import type { VoiceConfig } from "../config.ts";
 import { log, warn, RingBuffer, float32ToPcm16 } from "../util.ts";
 import { crashTrail } from "../crashlog.ts";
 import { AcousticEchoCanceller, floatToInt16, resample24kTo16k } from "./aec.ts";
-import { absorbPipeErrors, killTree, spawnManaged } from "./process.ts";
+import { absorbPipeErrors, killTree, spawnManaged, STDIO_IGNORE, STDIO_IN_PIPE, STDIO_OUT_PIPE } from "./process.ts";
 import { NativeAsrWakeSpotter } from "./asr-wake.ts";
 import { NativeKeywordSpotter } from "./kws.ts";
 import { asrModelStatus, resolvedAsrModelDir, resolvedModelDir, sherpaStatus } from "../sherpa.ts";
@@ -81,7 +81,7 @@ export function gainToFloat(samples: Int16Array, gain: number): Float32Array {
 
 function hasBinary(command: string): boolean {
     try {
-        const result = spawnSync(command, ["-version"], { stdio: "ignore", timeout: 5000, windowsHide: true });
+        const result = spawnSync(command, ["-version"], { stdio: STDIO_IGNORE, timeout: 5000, windowsHide: true });
 
         return result.status === 0;
     } catch {
@@ -282,9 +282,9 @@ export async function probeMic(config: VoiceConfig, seconds = 3): Promise<MicPro
 
         try {
             child = spawnManaged(config.ffmpegPath, args, {
-                stdio: ["ignore", "pipe", "pipe"],
+                stdio: STDIO_OUT_PIPE,
                 windowsHide: true,
-            }) as ChildProcessWithoutNullStreams;
+            });
         } catch (error) {
             resolve({ ...result, error: String(error) });
 
@@ -771,9 +771,9 @@ export class NativeTransport implements AudioSink {
         const { config } = this.options;
 
         const child = spawnManaged(config.ffplayPath, playbackArgs(this.#playerMinimal), {
-            stdio: ["pipe", "ignore", "pipe"],
+            stdio: STDIO_IN_PIPE,
             windowsHide: true,
-        }) as ChildProcessWithoutNullStreams;
+        });
 
         this.#playerSpawnedAt = Date.now();
         crashTrail("ffplay spawned");
@@ -870,9 +870,9 @@ export class NativeTransport implements AudioSink {
         ];
 
         const child = spawnManaged(config.ffmpegPath, args, {
-            stdio: ["ignore", "pipe", "pipe"],
+            stdio: STDIO_OUT_PIPE,
             windowsHide: true,
-        }) as ChildProcessWithoutNullStreams;
+        });
 
         this.#captureSpawnedAt = Date.now();
         child.stdout.on("data", (chunk: Buffer) => this.#onCapture(chunk));

@@ -406,7 +406,10 @@ export default function voiceExtension(pi: ExtensionAPI): void {
                 await start();
 
                 if (forced) {
-                    controller?.setAlwaysOn(true);
+                    // Read back from the registry: `controller` is `undefined` as far
+                    // as control flow is concerned (start() assigns it in a closure),
+                    // and the registered instance is the one that actually started.
+                    getController(ctx.cwd)?.setAlwaysOn(true);
                 }
             } catch (error) {
                 warn("extension", `auto-start failed: ${String(error)}`);
@@ -573,6 +576,9 @@ export default function voiceExtension(pi: ExtensionAPI): void {
         return;
     });
 
+    // Tool results must carry `details`; every branch returns the same text twice.
+    const toolText = (text: string) => ({ content: [{ type: "text" as const, text }], details: { text } });
+
     // Let the main agent speak and steer the voice channel.
     pi.registerTool({
         name: "voice",
@@ -610,47 +616,47 @@ export default function voiceExtension(pi: ExtensionAPI): void {
                     `start: ${describeStart(config)}`,
                 ];
 
-                return { content: [{ type: "text", text: lines.join("\n") }] };
+                return toolText(lines.join("\n"));
             }
 
             if (!controller?.running) {
-                return { content: [{ type: "text", text: "voice is off: ask the user to run /voice on" }] };
+                return toolText("voice is off: ask the user to run /voice on");
             }
 
             if (action === "speak") {
                 const text = typeof params.text === "string" ? params.text.trim() : "";
 
                 if (!text) {
-                    return { content: [{ type: "text", text: "text is required for action=speak" }] };
+                    return toolText("text is required for action=speak");
                 }
 
                 // `speak` returns false when the session is reconnecting or closed;
                 // answering "spoken" regardless told the main agent the user had heard
                 // something they never heard.
                 if (!controller.speak(text)) {
-                    return { content: [{ type: "text", text: "the voice session could not speak right now (reconnecting or asleep); try again in a moment" }] };
+                    return toolText("the voice session could not speak right now (reconnecting or asleep); try again in a moment");
                 }
 
-                return { content: [{ type: "text", text: "spoken" }] };
+                return toolText("spoken");
             }
 
             if (action === "listen") {
                 controller.wake();
 
-                return { content: [{ type: "text", text: "listening" }] };
+                return toolText("listening");
             }
 
             if (action === "sleep") {
                 controller.sleep("agent");
 
-                return { content: [{ type: "text", text: "asleep — the microphone is muted until the wake phrase or a voice_listen call" }] };
+                return toolText("asleep — the microphone is muted until the wake phrase or a voice_listen call");
             }
 
             if (action === "always_on") {
                 // `params.enabled === true` made an omitted field mean "off": the agent
                 // could mute the wake word by calling always_on with no value.
                 if (typeof params.enabled !== "boolean") {
-                    return { content: [{ type: "text", text: "enabled (true/false) is required for action=always_on" }] };
+                    return toolText("enabled (true/false) is required for action=always_on");
                 }
 
                 const enabled = params.enabled;
@@ -664,10 +670,10 @@ export default function voiceExtension(pi: ExtensionAPI): void {
 
                 controller.setAlwaysOn(enabled);
 
-                return { content: [{ type: "text", text: `always-on ${enabled ? "on" : "off"}` }] };
+                return toolText(`always-on ${enabled ? "on" : "off"}`);
             }
 
-            return { content: [{ type: "text", text: "unknown action" }] };
+            return toolText("unknown action");
         },
     });
 

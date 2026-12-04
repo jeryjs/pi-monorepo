@@ -28,7 +28,13 @@ export interface VoiceControl {
         id: string,
         answers: unknown,
         cancel?: boolean,
-    ): { status: "answered" | "cancelled" | "partial"; count: number; unknown: string[] } | undefined;
+    ): {
+        status: "answered" | "cancelled" | "partial";
+        count: number;
+        unknown: string[];
+        /** False when nothing matched and no question accepts free text. */
+        freeText?: boolean;
+    } | undefined;
 }
 
 export interface ToolDeps {

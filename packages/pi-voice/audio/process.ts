@@ -14,7 +14,24 @@
  */
 
 import { spawn, spawnSync } from "node:child_process";
-import type { ChildProcess, ChildProcessWithoutNullStreams, SpawnOptionsWithoutStdio } from "node:child_process";
+import type { ChildProcess, ChildProcessWithoutNullStreams, SpawnOptionsWithoutStdio, StdioPipe } from "node:child_process";
+
+/**
+ * Node's `StdioPipe` omits `"ignore"`, but both `spawn` and `spawnSync` accept it at
+ * runtime — it is how the capture and player paths avoid a pipe nothing reads.
+ * These aliases keep that gap in one place instead of an unsound
+ * `as ChildProcessWithoutNullStreams` at every call site.
+ */
+export type ManagedStdio = StdioPipe | "ignore";
+
+/** Stdio tuple for a child whose stdin is a pipe we write PCM into. */
+export const STDIO_IN_PIPE: ManagedStdio[] = ["pipe", "ignore", "pipe"];
+
+/** Stdio tuple for a child that only produces output (capture, probes). */
+export const STDIO_OUT_PIPE: ManagedStdio[] = ["ignore", "pipe", "pipe"];
+
+/** Stdio for a child whose streams are all unused. */
+export const STDIO_IGNORE = "ignore";
 
 /** Pids we spawned and have not confirmed dead yet. */
 const managed = new Map<number, ChildProcess>();
@@ -49,17 +66,18 @@ function installExitHook(): void {
 export function spawnManaged(
     command: string,
     args: string[],
-    options: SpawnOptionsWithoutStdio,
+    options: Omit<SpawnOptionsWithoutStdio, "stdio"> & { stdio?: ManagedStdio | ManagedStdio[] },
 ): ChildProcessWithoutNullStreams {
     installExitHook();
 
+    // The only cast bridging `ManagedStdio` back to Node's narrower `StdioPipe`.
     const child = spawn(command, args, {
         ...options,
         // A new process group is what makes the POSIX group kill possible. On
         // Windows `detached` would instead create a new console (and break the
         // console-signal behaviour we rely on), so it stays attached there.
         detached: process.platform !== "win32",
-    }) as ChildProcessWithoutNullStreams;
+    } as SpawnOptionsWithoutStdio) as ChildProcessWithoutNullStreams;
 
     if (typeof child.pid === "number") {
         managed.set(child.pid, child);
