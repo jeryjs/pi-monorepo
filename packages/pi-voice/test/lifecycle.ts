@@ -15,7 +15,7 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { createServer } from "node:http";
-import { mkdtempSync, readdirSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
@@ -29,7 +29,7 @@ import { LiveSession } from "../live/session.ts";
 import type { VoiceAnswerResult } from "../question.ts";
 import { DEFAULT_VOICE_CONFIG, patchVoiceConfig } from "../config.ts";
 import type { VoiceConfig } from "../config.ts";
-import { clearTakeoverRequest, readLock } from "../lock.ts";
+import { clearTakeoverRequest, lockPath, readLock, releaseLock } from "../lock.ts";
 import voiceExtension from "../extension.ts";
 import { agentDir } from "../keychain.ts";
 
@@ -696,6 +696,23 @@ await until(() => raceCtl.liveState === "live", "lock race: live");
 await raceCtl.stop();
 assert.equal(readLock(cwd), undefined, "stop released our own lock");
 
+// A lock carrying OUR pid but a foreign token is not ours either: releaseLock
+// compares both, so a same-pid impostor must survive. This is the half of the
+// ownership guard a second process cannot exercise.
+const foreignPath = lockPath(cwd);
+
+try {
+    writeFileSync(
+        foreignPath,
+        `${JSON.stringify({ pid: process.pid, cwd, startedAt: new Date().toISOString(), token: "foreign-token" })}\n`,
+    );
+    releaseLock(cwd);
+    assert.ok(existsSync(foreignPath), "a foreign token is not ours, even under our pid");
+    ok("releaseLock only removes a lock carrying this process's token");
+} finally {
+    rmSync(foreignPath, { force: true });
+}
+
 const lockHolder = spawn(process.execPath, [
     "--input-type=module",
     "-e",
@@ -704,24 +721,29 @@ const lockHolder = spawn(process.execPath, [
      setInterval(() => {}, 1000);`,
 ], { stdio: "ignore" });
 
-await until(() => readLock(cwd)?.pid === lockHolder.pid, "a second process took the lock");
+try {
+    await until(() => readLock(cwd)?.pid === lockHolder.pid, "a second process took the lock");
 
-// The cancelled-start path runs teardown a second time. That must be a no-op now
-// that somebody else owns the workspace, or two Pi sessions would both hold voice.
-await raceCtl.stop();
-assert.equal(readLock(cwd)?.pid, lockHolder.pid, "a redundant stop left the other owner's lock alone");
-ok("a redundant stop does not release another process's lock");
+    // The cancelled-start path runs teardown a second time. That must be a no-op now
+    // that somebody else owns the workspace, or two Pi sessions would both hold voice.
+    await raceCtl.stop();
+    assert.equal(readLock(cwd)?.pid, lockHolder.pid, "a redundant stop left the other owner's lock alone");
+    ok("a redundant stop does not release another process's lock");
+} finally {
+    lockHolder.kill();
+    await until(() => {
+        try {
+            process.kill(lockHolder.pid as number, 0);
 
-lockHolder.kill();
-await until(() => {
-    try {
-        process.kill(lockHolder.pid as number, 0);
-
-        return false;
-    } catch {
-        return true;
-    }
-}, "holder process gone");
+            return false;
+        } catch {
+            return true;
+        }
+    }, "holder process gone").catch(() => undefined);
+    // A killed holder cannot clean up after itself; clear the stale lock so the
+    // sections below start from a known state.
+    rmSync(lockPath(cwd), { force: true });
+}
 
 // ---------------------------------------------------------------------------
 // 5b. idle gate: quiet time gates the mic but keeps the session
@@ -1984,6 +2006,39 @@ await voiceCommand('set {"enabled":true,"autoStart":false}', extCtx);
 await new Promise((resolve) => setTimeout(resolve, 500));
 assert.equal(live.connections.length, extIndex + 1, "re-enabling without autoStart stays quiet");
 ok("re-enabling without autoStart does not dial");
+
+// An explicit restart on a stopped-but-enabled session starts it again, the way
+// /voice restart always behaved.
+await voiceCommand("off", extCtx);
+await until(() => readLock(cwd) === undefined, "extension: off released the lock");
+
+const beforeRestart = live.connections.length;
+
+await voiceCommand("restart", extCtx);
+await until(() => live.connections.length > beforeRestart, "extension: restart started voice");
+ok("/voice restart starts a stopped-but-enabled session");
+
+// A transport settings change followed by an explicit restart must produce ONE
+// stop/start cycle. A boolean "already queued" flag used to drop the second
+// request; two independent restarts used to overlap.
+const beforeCoalesce = live.connections.length;
+
+await voiceCommand('set {"nativeAec":"half-duplex"}', extCtx);
+await voiceCommand("restart", extCtx);
+await until(() => live.connections.length > beforeCoalesce, "extension: coalesced restart");
+
+await new Promise((resolve) => setTimeout(resolve, 800));
+assert.equal(
+    live.connections.length - beforeCoalesce,
+    1,
+    `one stop/start cycle, saw ${live.connections.length - beforeCoalesce}`,
+);
+ok("a settings change plus an explicit restart coalesce into one cycle");
+
+// Shutdown must leave voice off, not merely stop accepting new work.
+ext.pi.emit("session_shutdown", { reason: "quit" });
+await until(() => readLock(cwd) === undefined, "extension: shutdown released the lock");
+ok("session_shutdown stops voice and releases the lock");
 
 await live.close();
 rmSync(sandbox, { recursive: true, force: true });

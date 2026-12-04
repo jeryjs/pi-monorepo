@@ -11,7 +11,7 @@
  */
 
 import { createHash, randomBytes } from "node:crypto";
-import { closeSync, mkdirSync, openSync, readFileSync, statSync, unlinkSync, writeFileSync, renameSync } from "node:fs";
+import { closeSync, fsyncSync, mkdirSync, openSync, readFileSync, statSync, unlinkSync, writeFileSync, renameSync, utimesSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { agentDir } from "./keychain.ts";
 
@@ -26,10 +26,19 @@ export interface VoiceLock {
 /** Stable for the life of this process, so update/release always match. */
 const PROCESS_LOCK_TOKEN = randomBytes(8).toString("hex");
 
-/** A lock older than this is taken over even if the PID still exists (reuse). */
-const STALE_AFTER_MS = 12 * 60 * 60_000;
+/**
+ * How long a live owner may go without refreshing its heartbeat before its lock
+ * is treated as abandoned.
+ *
+ * Age alone was never a safe staleness signal: a Pi session that legitimately ran
+ * for hours was taken over from under a live owner. Liveness is now the primary
+ * signal, and the heartbeat only catches a process that is still running but no
+ * longer able to refresh (hung, or killed without cleanup).
+ */
+const LOCK_HEARTBEAT_MS = 30_000;
 
-function lockPath(cwd: string): string {
+/** Where this workspace's lock lives. Exported so tests can forge one. */
+export function lockPath(cwd: string): string {
     const hash = createHash("sha1").update(cwd).digest("hex").slice(0, 16);
 
     return join(agentDir(), `pi-voice-${hash}.lock`);
@@ -71,10 +80,14 @@ function isOurs(lock: VoiceLock | undefined): boolean {
     return Boolean(lock && lock.pid === process.pid && lock.token === PROCESS_LOCK_TOKEN);
 }
 
-function isStale(lock: VoiceLock): boolean {
-    const started = Date.parse(lock.startedAt ?? "");
+function isStale(lock: VoiceLock, ageMs: number): boolean {
+    // A dead owner is always stale, however fresh its heartbeat looks.
+    if (!isAlive(lock.pid)) {
+        return true;
+    }
 
-    return !Number.isFinite(started) || Date.now() - started > STALE_AFTER_MS;
+    // A live owner that stopped refreshing is hung or was killed without cleanup.
+    return ageMs > LOCK_HEARTBEAT_MS;
 }
 
 export type AcquireResult =
@@ -155,12 +168,10 @@ export function acquireLock(cwd: string): AcquireResult {
 
     // Exclusive create first: two processes starting at the same moment cannot
     // both observe "no lock" and then both write one.
-    let created = false;
+    let createdFd: number | undefined;
 
     try {
-        const fd = openSync(path, "wx");
-        closeSync(fd);
-        created = true;
+        createdFd = openSync(path, "wx");
     } catch (error) {
         if ((error as NodeJS.ErrnoException).code !== "EEXIST") {
             // Cannot inspect or create (permissions); treat as available.
@@ -170,6 +181,18 @@ export function acquireLock(cwd: string): AcquireResult {
         }
     }
 
+    if (createdFd !== undefined) {
+        // We own the pathname. Write the payload through that same descriptor and
+        // never rename: a later rename could land on top of a lock another process
+        // took over in the meantime, which is how both callers ended up "holding"
+        // voice at once.
+        const written = writeLockToFd(createdFd, cwd);
+
+        return written
+            ? { ok: true }
+            : { ok: false, lock: readLock(cwd) ?? selfLock(cwd), reason: "unwritable" };
+    }
+
     const existing = readLock(cwd);
 
     if (
@@ -177,13 +200,9 @@ export function acquireLock(cwd: string): AcquireResult {
         && !isOurs(existing)
         && existing.pid !== process.pid
         && isAlive(existing.pid)
-        && !isStale(existing)
+        && !isStale(existing, lockAgeMs(path))
     ) {
         return { ok: false, lock: existing, reason: "busy" };
-    }
-
-    if (created) {
-        return writeLock(cwd) ? { ok: true } : { ok: false, lock: existing ?? selfLock(cwd), reason: "unwritable" };
     }
 
     // Stale, empty or ours: take it over under a claim, then confirm the write won.
@@ -196,7 +215,13 @@ export function acquireLock(cwd: string): AcquireResult {
     try {
         const again = readLock(cwd);
 
-        if (again && !isOurs(again) && again.pid !== process.pid && isAlive(again.pid) && !isStale(again)) {
+        if (
+            again
+            && !isOurs(again)
+            && again.pid !== process.pid
+            && isAlive(again.pid)
+            && !isStale(again, lockAgeMs(path))
+        ) {
             return { ok: false, lock: again, reason: "busy" };
         }
 
@@ -220,6 +245,39 @@ function selfLock(cwd: string): VoiceLock {
 }
 
 /** Write the lock atomically (unique temp name). Returns false only on real failure. */
+/** Age of the lock file in ms, or +Infinity when it is missing. */
+function lockAgeMs(path: string): number {
+    try {
+        return Date.now() - statSync(path).mtimeMs;
+    } catch {
+        return Number.POSITIVE_INFINITY;
+    }
+}
+
+/**
+ * Write our lock through a descriptor we already created exclusively.
+ *
+ * The payload must go through that same `wx` descriptor: writing a temporary file
+ * and renaming it over the lock could land on top of a lock another process took
+ * over in the meantime, which is how both callers ended up believing they held it.
+ */
+function writeLockToFd(fd: number, cwd: string): boolean {
+    try {
+        writeFileSync(fd, `${JSON.stringify(selfLock(cwd), null, 2)}\n`, "utf8");
+        fsyncSync(fd);
+
+        return true;
+    } catch {
+        return false;
+    } finally {
+        try {
+            closeSync(fd);
+        } catch {
+            // already closed
+        }
+    }
+}
+
 function writeLock(cwd: string): boolean {
     const path = lockPath(cwd);
     const lock = selfLock(cwd);
@@ -244,6 +302,22 @@ function writeLock(cwd: string): boolean {
         // A read-only agent directory cannot hold a lock at all. Reporting it as
         // "busy" would be a lie, so the caller gets a distinct reason.
         return false;
+    }
+}
+
+/**
+ * Refresh our lock's heartbeat.
+ *
+ * A live owner must never be taken over for being old; the heartbeat only lets a
+ * hung or abandoned owner be reclaimed after `LOCK_HEARTBEAT_MS`.
+ */
+export function touchLock(cwd: string): void {
+    try {
+        const now = new Date();
+
+        utimesSync(lockPath(cwd), now, now);
+    } catch {
+        // already gone, or a read-only directory: the lock stays advisory
     }
 }
 

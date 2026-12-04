@@ -262,9 +262,27 @@ export default function voiceExtension(
      * order it was asked for, and a caller that awaits still sees its own result.
      */
     let lifecycle: Promise<void> = Promise.resolve();
+    /**
+     * Set on `/reload` and on shutdown. A reload replaces this module instance but
+     * not the controller, so queued work from the discarded instance must not touch
+     * the shared controller afterwards.
+     */
+    let disposed = false;
+    /** New work is refused once shutdown begins; already-queued work still drains. */
+    let accepting = true;
 
     const enqueue = <T>(task: () => Promise<T>): Promise<T> => {
-        const run = lifecycle.then(task);
+        if (!accepting) {
+            return Promise.reject(new Error("voice is shutting down"));
+        }
+
+        const run = lifecycle.then(() => {
+            if (disposed) {
+                throw new Error("voice extension was reloaded");
+            }
+
+            return task();
+        });
 
         // The chain must survive a failed task, or one bad restart would wedge voice.
         lifecycle = run.then(() => undefined, () => undefined);
@@ -272,13 +290,18 @@ export default function voiceExtension(
         return run;
     };
 
-    /** Stop, then start again only if voice was running and is still enabled. */
+    /**
+     * Stop, then start again if voice is still enabled.
+     *
+     * The start is unconditional on `enabled` rather than on "was running", so an
+     * explicit `/voice restart` on a stopped-but-enabled session starts it again the
+     * way it always did. When voice is disabled the start fails and the caller
+     * reports that, instead of the restart silently doing nothing.
+     */
     const restartNow = async (reason?: string): Promise<void> => {
-        const wasRunning = Boolean(controller?.running);
-
         await stop();
 
-        if (wasRunning && config.enabled) {
+        if (config.enabled) {
             await start();
         }
 
@@ -287,26 +310,40 @@ export default function voiceExtension(
         }
     };
 
-    /** Coalesce bursts of settings changes into a single restart. */
-    let restartQueued = false;
+    /**
+     * Coalesce a burst of changes into ONE stop/start cycle.
+     *
+     * A boolean "already queued" flag dropped every change that arrived while a
+     * restart was in flight, so a transport setting changed mid-restart was never
+     * applied. A dirty flag guarantees exactly one follow-up cycle, and callers
+     * share the same promise so an installer that also restarts cannot produce a
+     * second stop/start on top of the automatic one.
+     */
+    let restartPromise: Promise<void> | undefined;
+    let restartPending = false;
 
-    const queueRestart = (reason: string): void => {
-        if (restartQueued) {
-            return;
+    const queueRestart = (reason: string): Promise<void> => {
+        restartPending = true;
+
+        if (restartPromise) {
+            return restartPromise;
         }
 
-        restartQueued = true;
-
-        void enqueue(async () => {
+        restartPromise = enqueue(async () => {
             try {
-                await restartNow(reason);
+                do {
+                    restartPending = false;
+                    await restartNow(reason);
+                } while (restartPending);
             } catch (error) {
                 warn("extension", `restart after a settings change failed: ${String(error)}`);
                 notify("error", `Voice did not restart: ${String(error)}. Run /voice restart.`);
             } finally {
-                restartQueued = false;
+                restartPromise = undefined;
             }
         });
+
+        return restartPromise;
     };
 
     const applyConfig = (patch: Partial<VoiceConfig>): VoiceConfig => {
@@ -331,18 +368,24 @@ export default function voiceExtension(
         // the switch lies until the next Pi restart. Turning it back on starts again
         // when the config says voice should start on its own.
         if (config.enabled !== wasEnabled) {
+            // Snapshot the target: a second settings change while this is queued must
+            // not re-target the closure and apply the wrong transition.
+            const target = config.enabled;
+
             void enqueue(async () => {
                 try {
-                    if (!config.enabled) {
+                    if (!target) {
                         await stop();
                         notify("info", "Voice disabled.");
                     } else if (config.autoStart && !controller?.running) {
                         await start();
                     }
                 } catch (error) {
+                    // A background transition has no caller to report to, so say so.
                     warn("extension", `enabled transition failed: ${String(error)}`);
+                    notify("error", `Voice ${target ? "did not start" : "did not stop"}: ${String(error)}`);
                 }
-            });
+            }).catch(() => undefined);
 
             return config;
         }
@@ -352,7 +395,7 @@ export default function voiceExtension(
         // That result used to be discarded, so those settings silently did nothing
         // until the next manual restart.
         if (result?.restart && controller?.running) {
-            queueRestart("transport settings changed");
+            void queueRestart("transport settings changed");
         }
 
         return config;
@@ -364,8 +407,12 @@ export default function voiceExtension(
         controller: () => controller,
         start: () => enqueue(start),
         stop: () => enqueue(stop),
-        /** Restart through the lifecycle queue, so it cannot overlap another change. */
-        restart: (reason?: string) => enqueue(() => restartNow(reason)),
+        /**
+         * Restart through the lifecycle queue, coalesced with any restart the
+         * settings change already scheduled, so it can never overlap another change
+         * or produce a second stop/start cycle.
+         */
+        restart: (reason = "restart") => queueRestart(reason),
         diagnose: async () => {
             const resolved = await resolveGeminiKey({
                 configKey: config.apiKey,
@@ -429,6 +476,14 @@ export default function voiceExtension(
     };
 
     pi.on("session_start", async (event, ctx) => {
+        // This module instance owns the queue again: a reload hands the shared
+        // controller to a fresh instance, and the discarded one must go quiet.
+        accepting = true;
+        disposed = false;
+
+        // Session start is a lifecycle mutation like any other: queue it so it
+        // cannot overlap a restart or a shutdown that is still draining.
+        await enqueue(async () => {
         context = ctx;
         config = loadVoiceConfig();
 
@@ -501,6 +556,7 @@ export default function voiceExtension(
                 notify("error", `Voice did not start: ${String(error)}`);
             }
         }
+        });
     });
 
     pi.on("session_shutdown", async (event) => {
@@ -510,12 +566,30 @@ export default function voiceExtension(
         // are invalidated. Cancel here, while the old bus can still deliver, or the
         // provider waits out its own timeout (rebind() repeats it as a safety net).
         if (event.reason === "reload") {
+            // Refuse new work and make already-queued work a no-op: the reloaded
+            // module owns the shared controller now, so a queued start from this
+            // instance would open a second socket.
+            accepting = false;
+            disposed = true;
             controller?.cancelQuestions("reload");
 
             return;
         }
 
-        await stop();
+        // Queue the final stop while work is still accepted, THEN stop accepting:
+        // the stop lands behind whatever is already running, so voice always ends
+        // up off, and no new work can be queued behind it.
+        const stopping = enqueue(stop);
+
+        accepting = false;
+
+        try {
+            await stopping;
+        } catch (error) {
+            warn("extension", `shutdown stop failed: ${String(error)}`);
+        }
+
+        disposed = true;
     });
 
     // Spoken answers for questions other extensions are blocked on.

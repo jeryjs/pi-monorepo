@@ -14,7 +14,8 @@
  */
 
 import { spawn, spawnSync } from "node:child_process";
-import type { ChildProcess, ChildProcessWithoutNullStreams, SpawnOptionsWithoutStdio, StdioPipe } from "node:child_process";
+import type { ChildProcess, ChildProcessByStdio, SpawnOptionsWithoutStdio, StdioPipe } from "node:child_process";
+import type { Readable, Writable } from "node:stream";
 
 /**
  * Node's `StdioPipe` omits `"ignore"`, but both `spawn` and `spawnSync` accept it at
@@ -24,14 +25,19 @@ import type { ChildProcess, ChildProcessWithoutNullStreams, SpawnOptionsWithoutS
  */
 export type ManagedStdio = StdioPipe | "ignore";
 
-/** Stdio tuple for a child whose stdin is a pipe we write PCM into. */
-export const STDIO_IN_PIPE: ManagedStdio[] = ["pipe", "ignore", "pipe"];
+/**
+ * Stdio tuple for a child whose stdin is a pipe we write PCM into.
+ *
+ * `as const` keeps the tuple immutable and exact, so the overloads below can
+ * promise `stdin: Writable` and `stdout: null` — the shape Node actually produces.
+ */
+export const STDIO_IN_PIPE = ["pipe", "ignore", "pipe"] as const;
 
 /** Stdio tuple for a child that only produces output (capture, probes). */
-export const STDIO_OUT_PIPE: ManagedStdio[] = ["ignore", "pipe", "pipe"];
+export const STDIO_OUT_PIPE = ["ignore", "pipe", "pipe"] as const;
 
 /** Stdio for a child whose streams are all unused. */
-export const STDIO_IGNORE = "ignore";
+export const STDIO_IGNORE = "ignore" as const;
 
 /** Pids we spawned and have not confirmed dead yet. */
 const managed = new Map<number, ChildProcess>();
@@ -63,21 +69,54 @@ function installExitHook(): void {
  * - Windows: left attached; tree removal goes through `taskkill /T`.
  * - Tracked, so `killAllManaged()` and the `exit` hook can reap it.
  */
+/** Spawn options that may name `"ignore"` in any position. */
+export type ManagedSpawnOptions = Omit<SpawnOptionsWithoutStdio, "stdio"> & {
+    stdio?: ManagedStdio | readonly ManagedStdio[];
+};
+
+/**
+ * Spawn a child that only reads from its stdin (the player).
+ *
+ * The overloads are what keep the return type honest: `ChildProcessWithoutNullStreams`
+ * promised three live streams even for `stdio: "ignore"`, which type-checked
+ * `child.stdout.on(...)` on a child whose stdout is `null`.
+ */
 export function spawnManaged(
     command: string,
     args: string[],
-    options: Omit<SpawnOptionsWithoutStdio, "stdio"> & { stdio?: ManagedStdio | ManagedStdio[] },
-): ChildProcessWithoutNullStreams {
+    options: ManagedSpawnOptions & { stdio: typeof STDIO_IN_PIPE },
+): ChildProcessByStdio<Writable, null, Readable>;
+
+/** Spawn a child that only writes to its stdout/stderr (capture, probes). */
+export function spawnManaged(
+    command: string,
+    args: string[],
+    options: ManagedSpawnOptions & { stdio: typeof STDIO_OUT_PIPE },
+): ChildProcessByStdio<null, Readable, Readable>;
+
+/** Spawn a child with any other stdio; the streams are nullable. */
+export function spawnManaged(
+    command: string,
+    args: string[],
+    options: ManagedSpawnOptions,
+): ChildProcess;
+
+export function spawnManaged(
+    command: string,
+    args: string[],
+    options: ManagedSpawnOptions,
+): ChildProcessByStdio<Writable | null, Readable | null, Readable | null> {
     installExitHook();
 
     // The only cast bridging `ManagedStdio` back to Node's narrower `StdioPipe`.
+    // The overloads above, not this assertion, decide what callers may assume.
     const child = spawn(command, args, {
         ...options,
         // A new process group is what makes the POSIX group kill possible. On
         // Windows `detached` would instead create a new console (and break the
         // console-signal behaviour we rely on), so it stays attached there.
         detached: process.platform !== "win32",
-    } as SpawnOptionsWithoutStdio) as ChildProcessWithoutNullStreams;
+    } as SpawnOptionsWithoutStdio) as ChildProcessByStdio<Writable | null, Readable | null, Readable | null>;
 
     if (typeof child.pid === "number") {
         managed.set(child.pid, child);

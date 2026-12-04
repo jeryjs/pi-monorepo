@@ -26,6 +26,7 @@ import {
     isAlive,
     readTakeoverRequest,
     releaseLock,
+    touchLock,
     requestTakeover,
 } from "./lock.ts";
 import { clearPersistedHandle, loadPersistedHandle, persistedSeq, savePersistedHandle } from "./persist.ts";
@@ -117,6 +118,8 @@ export class VoiceController implements VoiceControl {
     #session: LiveSession | undefined;
     #native: AudioSink | undefined;
     #idleTimer: ReturnType<typeof setInterval> | undefined;
+    /** Refreshes the workspace lock so a live owner is never taken over. */
+    #lockBeat: ReturnType<typeof setInterval> | undefined;
     #running = false;
     /** In-flight start, so `autoStart` + `/voice on` cannot open two sessions. */
     #startPromise: Promise<StartResult> | undefined;
@@ -649,6 +652,11 @@ export class VoiceController implements VoiceControl {
         this.#idleTimer = setInterval(() => this.#tickIdle(), 2000);
         (this.#idleTimer as { unref?: () => void }).unref?.();
 
+        // Keep the workspace lock's heartbeat fresh so a long, healthy session is
+        // never mistaken for an abandoned one (see LOCK_HEARTBEAT_MS).
+        this.#lockBeat = setInterval(() => touchLock(this.ctx.cwd), 10_000);
+        (this.#lockBeat as { unref?: () => void }).unref?.();
+
         if (!this.#dormant) {
             this.#scheduleMaxSession();
             // Asleep there is no handle yet, and writing `undefined` would look like a
@@ -671,6 +679,11 @@ export class VoiceController implements VoiceControl {
         if (this.#idleTimer) {
             clearInterval(this.#idleTimer);
             this.#idleTimer = undefined;
+        }
+
+        if (this.#lockBeat) {
+            clearInterval(this.#lockBeat);
+            this.#lockBeat = undefined;
         }
 
         this.#clearMaxSession();

@@ -11,7 +11,8 @@
  */
 
 import { spawnSync } from "node:child_process";
-import type { ChildProcessWithoutNullStreams } from "node:child_process";
+import type { ChildProcess, ChildProcessByStdio } from "node:child_process";
+import type { Readable, Writable } from "node:stream";
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -278,7 +279,7 @@ export async function probeMic(config: VoiceConfig, seconds = 3): Promise<MicPro
     ];
 
     return new Promise<MicProbe>((resolve) => {
-        let child: ChildProcessWithoutNullStreams;
+        let child: ChildProcessByStdio<null, Readable, Readable>;
 
         try {
             child = spawnManaged(config.ffmpegPath, args, {
@@ -399,8 +400,8 @@ function scalePcm16(bytes: Uint8Array, gain: number): Uint8Array {
 }
 
 export class NativeTransport implements AudioSink {
-    #capture: ChildProcessWithoutNullStreams | undefined;
-    #player: ChildProcessWithoutNullStreams | undefined;
+    #capture: ChildProcessByStdio<null, Readable, Readable> | undefined;
+    #player: ChildProcessByStdio<Writable, null, Readable> | undefined;
     #streaming = true;
     #playingUntil = 0;
     #preRoll = new RingBuffer(16_000 * 0.6); // ~600 ms at 16 kHz
@@ -609,7 +610,7 @@ export class NativeTransport implements AudioSink {
             this.#captureTimer = undefined;
         }
 
-        const children = [this.#capture, this.#player].filter((child): child is ChildProcessWithoutNullStreams => Boolean(child));
+        const children = [this.#capture, this.#player].filter((child): child is NonNullable<typeof child> => Boolean(child));
 
         this.#capture = undefined;
         this.#player = undefined;
@@ -622,7 +623,7 @@ export class NativeTransport implements AudioSink {
     }
 
     /** SIGTERM, then SIGKILL after a grace period; resolves once the child is gone. */
-    static #killAndWait(child: ChildProcessWithoutNullStreams, graceMs = 1500): Promise<void> {
+    static #killAndWait(child: ChildProcess, graceMs = 1500): Promise<void> {
         return new Promise<void>((resolve) => {
             let settled = false;
 

@@ -14,7 +14,7 @@
 
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
-import { absorbPipeErrors, killAllManaged, killTree, managedPids, spawnManaged } from "../audio/process.ts";
+import { STDIO_IN_PIPE, absorbPipeErrors, killAllManaged, killTree, managedPids, spawnManaged } from "../audio/process.ts";
 
 let passed = 0;
 
@@ -190,7 +190,8 @@ await test("a write into a killed child's stdin is absorbed, not an uncaught EPI
     process.on("uncaughtException", safety);
 
     try {
-        const child = spawnManaged(process.execPath, ["-e", "setTimeout(() => {}, 60000)"], { stdio: ["pipe", "ignore", "ignore"] });
+        // Exactly the player's shape: stdin is a pipe, stdout/stderr are not.
+        const child = spawnManaged(process.execPath, ["-e", "setTimeout(() => {}, 60000)"], { stdio: STDIO_IN_PIPE });
         let reported: NodeJS.ErrnoException | undefined;
 
         absorbPipeErrors(child.stdin, (error) => {
