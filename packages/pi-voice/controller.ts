@@ -30,16 +30,9 @@ import {
     requestTakeover,
 } from "./lock.ts";
 import { clearPersistedHandle, loadPersistedHandle, persistedSeq, savePersistedHandle } from "./persist.ts";
-import {
-    QUESTION_TTL_MS,
-    questionNotice,
-    questionWithdrawnNotice,
-    resolveAnswers,
-    waitingForInputNotice,
-    type VoiceAnswerItem,
-    type VoiceAnswerResult,
-    type VoiceQuestionRequest,
-} from "./question.ts";
+import { QUESTION_TTL_MS, type VoiceAnswerResult, type VoiceQuestionRequest } from "./question.ts";
+import { QuestionRegistry } from "./features/questions.ts";
+import { NoticeQueue } from "./features/notices.ts";
 import { setVoiceStatus, voiceStatusText } from "./ui.ts";
 import { log, sleep, warn } from "./util.ts";
 
@@ -175,17 +168,12 @@ export class VoiceController implements VoiceControl {
      * is still streaming down and would play on top of the new one. Dropped until the
      * server ends that turn, with a cap so it cannot stick.
      */
-    #dropAudio = false;
-    #dropAudioTimer: ReturnType<typeof setTimeout> | undefined;
     /**
      * The server is (or was, a moment ago) generating a turn. A notice pushed while
      * this is true is spoken *in addition* to the sentence that is still being
      * generated, which is how two voices ended up talking at once.
      */
-    #modelTurnOpen = false;
     /** Notices held back until the model's turn ends, so they never overlap. */
-    #deferredNotices: string[] = [];
-    #deferredNoticesTimer: ReturnType<typeof setTimeout> | undefined;
     /**
      * Prompts waiting for a spoken answer, keyed by the provider's id.
      *
@@ -194,31 +182,15 @@ export class VoiceController implements VoiceControl {
      * than in the extension so a `/reload` cannot leave a prompt answerable by a socket
      * that no longer exists.
      */
-    #questions = new Map<
-        string,
-        {
-            request: VoiceQuestionRequest;
-            at: number;
-            /**
-             * Answers collected so far. A spoken answer usually covers one question at a
-             * time ("postgres" ... "and ship it Friday"), so a prompt is only complete
-             * when every question has one — and answering the same question again
-             * replaces it instead of being counted twice.
-             */
-            answers: Map<string, VoiceAnswerItem>;
-            /** The prompt's own deadline, independent of the idle tick. */
-            timer?: ReturnType<typeof setTimeout>;
-        }
-    >();
-    /** Tool calls already announced read-only, so a long tool does not talk twice. */
-    #announcedToolCalls = new Set<string>();
-
+    /** Open prompts and their deadlines (see features/questions.ts). */
+    #questions: QuestionRegistry;
+    /** Held notices and the cut-sentence mute (see features/notices.ts). */
+    #notices: NoticeQueue;
     #pi: ExtensionAPI;
     #ctx: ExtensionContext;
     #createAudio: (options: NativeTransportOptions) => AudioSink;
     #onConfigChange: ((config: VoiceConfig) => void) | undefined;
     #onQuestionAnswer: ((result: VoiceAnswerResult) => void) | undefined;
-    readonly #questionTtlMs: number;
 
     constructor(pi: ExtensionAPI, ctx: ExtensionContext, config: VoiceConfig, options: VoiceControllerOptions = {}) {
         this.#pi = pi;
@@ -227,10 +199,25 @@ export class VoiceController implements VoiceControl {
         this.#createAudio = options.createAudio ?? ((transportOptions) => new NativeTransport(transportOptions));
         this.#onConfigChange = options.onConfigChange;
         this.#onQuestionAnswer = options.onQuestionAnswer;
-        this.#questionTtlMs = options.questionTtlMs ?? QUESTION_TTL_MS;
         this.#takeoverWaitMs = options.takeoverWaitMs ?? TAKEOVER_WAIT_MS;
         this.#capabilities = capabilitiesFor(config.model);
         this.#bridge = new AgentBridge(pi, ctx.cwd);
+        this.#questions = new QuestionRegistry({
+            ttlMs: options.questionTtlMs ?? QUESTION_TTL_MS,
+            relay: (result) => this.#onQuestionAnswer?.(result),
+            notice: (build, interrupt) => this.#notice(build, interrupt),
+            canSpeak: () => this.#running,
+            onUserSpoke: () => {
+                this.#lastVoiceAt = Date.now();
+            },
+        });
+        this.#notices = new NoticeQueue({
+            session: () => this.#session,
+            flushPlayback: () => this.#native?.flush(),
+            onUserSpoke: () => {
+                this.#lastVoiceAt = Date.now();
+            },
+        });
         this.#seedBridgeFromSession();
     }
 
@@ -735,24 +722,13 @@ export class VoiceController implements VoiceControl {
         this.#awaitingReplyUntil = 0;
         this.#lastLevelAt = 0;
         this.#lastAudioOutAt = 0;
-        this.#endDroppedAudio();
-
-        // A held notice belongs to the session that was just closed: leaving the
-        // timer armed let it fire into the next one.
-        if (this.#deferredNoticesTimer) {
-            clearTimeout(this.#deferredNoticesTimer);
-            this.#deferredNoticesTimer = undefined;
-        }
-
-        this.#deferredNotices = [];
-        this.#dropAudio = false;
-        // A turn left open by a session that died must not block the idle gate of the
-        // next one forever.
-        this.#modelTurnOpen = false;
+        // Held notices and the cut-sentence mute belong to the session that just
+        // closed: leaving either armed let it fire into the next one, and a turn left
+        // open by a session that died must not block the next idle gate forever.
+        this.#notices.reset();
         // Prompts belonged to the socket that just closed: their ids can never be
         // answered by a new session, and the provider keeps its own UI.
         this.cancelQuestions("voice-stopped");
-        this.#announcedToolCalls.clear();
         releaseLock(this.ctx.cwd);
     }
 
@@ -1076,6 +1052,11 @@ export class VoiceController implements VoiceControl {
         this.#renderStatus(true);
     }
 
+    /** Deliver a notice without talking over the model (see features/notices.ts). */
+    #notice(build: (interrupted: boolean) => string, interrupt = true): boolean {
+        return this.#notices.deliver(build, this.#native?.playingUntil ?? 0, interrupt);
+    }
+
     /** Make the voice model say something (used by Pi's `voice` tool). */
     speak(text: string): boolean {
         // Same treatment as Pi's replies: cut the current sentence instead of
@@ -1106,242 +1087,52 @@ export class VoiceController implements VoiceControl {
     // Voice questions (the `voice:question` protocol, see question.ts)
     // -----------------------------------------------------------------------
 
-    /** Relay a spoken/closed prompt to the provider, surviving a disposed extension. */
-    #relayAnswer(result: VoiceAnswerResult): void {
-        try {
-            this.#onQuestionAnswer?.(result);
-        } catch (error) {
-            warn("controller", `could not relay the answer for ${result.id}: ${String(error)}`);
-        }
-    }
+    // -----------------------------------------------------------------------
+    // Voice questions (the `voice:question` protocol, see question.ts)
+    // -----------------------------------------------------------------------
 
-    /**
-     * Close one prompt and tell both sides.
-     *
-     * `expired`/`voice-stopped`/`reload` all end a prompt the provider is still
-     * blocked on, so the provider is told (and can fall back to its own UI) instead of
-     * waiting out its timeout.
-     */
-    #expireQuestion(id: string, reason: "expired" | "voice-stopped" | "reload"): void {
-        const entry = this.#questions.get(id);
-
-        if (!entry) {
-            return;
-        }
-
-        if (entry.timer) {
-            clearTimeout(entry.timer);
-        }
-
-        this.#questions.delete(id);
-        log("controller", `question ${id} closed (${reason})`);
-
-        if (reason === "expired") {
-            // The model would otherwise keep asking about a prompt nobody can answer.
-            this.#notice(() => questionWithdrawnNotice(id, reason), false);
-        }
-
-        this.#relayAnswer({ id, answers: [], cancelled: true, reason });
-    }
-
-    /**
-     * Point the answer relay at a new extension runtime.
-     *
-     * The controller outlives `/reload`, but the callback it holds was created by the
-     * module instance that was just disposed; relaying through the old `pi` rejects once
-     * that runtime is invalidated.
-     */
+    /** Point the answer relay at a new extension runtime (the controller outlives `/reload`). */
     setAnswerRelay(relay: (result: VoiceAnswerResult) => void): void {
-        this.#onQuestionAnswer = relay;
+        this.#questions.setRelay(relay);
     }
 
-    /**
-     * Close every open prompt (teardown, restart, `/reload`).
-     */
+    /** Close every open prompt (teardown, restart, `/reload`). */
     cancelQuestions(reason: "voice-stopped" | "reload"): void {
-        for (const id of [...this.#questions.keys()]) {
-            this.#expireQuestion(id, reason);
-        }
+        this.#questions.cancel(reason);
     }
 
-    /** Drop prompts past their deadline and report the ones still live. */
-    #liveQuestions(now = Date.now()): VoiceQuestionRequest[] {
-        for (const [id, entry] of [...this.#questions]) {
-            if (now - entry.at > this.#questionTtlMs) {
-                this.#expireQuestion(id, "expired");
-            }
-        }
-
-        return [...this.#questions.values()].map((entry) => entry.request);
-    }
-
-    /**
-     * Announce a prompt and keep it answerable.
-     *
-     * Returns false when nothing could be spoken (voice off, socket down, the same id
-     * already open): the provider then keeps its own UI as the only way to answer, and
-     * a headless provider can fail fast instead of waiting out its timeout.
-     */
+    /** Announce a prompt and keep it answerable; false when nothing could be spoken. */
     presentQuestion(request: VoiceQuestionRequest): boolean {
-        if (!this.#running) {
-            return false;
-        }
-
-        // A second live prompt under the same id would overwrite the first, and answers
-        // are matched by id alone — one provider could receive another's answer.
-        if (this.#questions.has(request.id)) {
-            warn("controller", `voice_question id ${request.id} is already open; ignoring the duplicate`);
-
-            return false;
-        }
-
-        if (this.#questions.size >= 8) {
-            warn("controller", "too many open questions; ignoring the newest");
-
-            return false;
-        }
-
-        const timer = setTimeout(() => this.#expireQuestion(request.id, "expired"), this.#questionTtlMs);
-
-        // Do not hold the process open for a prompt nobody can answer.
-        (timer as { unref?: () => void }).unref?.();
-        this.#questions.set(request.id, { request, at: Date.now(), answers: new Map(), timer });
-
-        // The user is being asked something: the mic must stay open, or a spoken
-        // answer arrives after the idle gate has muted it.
-        this.#lastVoiceAt = Date.now();
-
-        const spoken = this.#notice(() => questionNotice(request), true);
-
-        if (!spoken) {
-            this.#expireQuestion(request.id, "voice-stopped");
-        }
-
-        return spoken;
+        return this.#questions.present(request);
     }
 
     /** The provider resolved the prompt on screen (or gave up). */
     withdrawQuestion(id: string): boolean {
-        const entry = this.#questions.get(id);
-
-        if (!entry) {
-            return false;
-        }
-
-        if (entry.timer) {
-            clearTimeout(entry.timer);
-        }
-
-        this.#questions.delete(id);
-
-        // Tell the model to drop it too, or its next sentence asks about a
-        // question that is already answered.
-        this.#notice(() => questionWithdrawnNotice(id), false);
-
-        return true;
+        return this.#questions.withdraw(id);
     }
 
     /** Is a registered prompt waiting on this tool call? (suppresses the fallback notice) */
     hasQuestionForToolCall(toolCallId: string | undefined): boolean {
-        if (!toolCallId) {
-            return false;
-        }
-
-        return this.#liveQuestions().some((request) => request.toolCallId === toolCallId);
+        return this.#questions.hasForToolCall(toolCallId);
     }
 
-    /**
-     * Read-only notice for a blocked tool that never adopted the protocol.
-     *
-     * Voice cannot answer it — the tool is waiting on its own UI — so the note only
-     * tells the user where the question is.
-     */
+    /** Read-only notice for a blocked tool that never adopted the protocol. */
     announceWaitingForInput(toolName: string, prompts: string[], toolCallId?: string): boolean {
-        if (!this.#running || prompts.length === 0) {
-            return false;
-        }
-
-        const key = toolCallId ?? `${toolName}:${prompts[0] ?? ""}`;
-
-        if (this.#announcedToolCalls.has(key) || this.hasQuestionForToolCall(toolCallId)) {
-            return false;
-        }
-
-        // Bounded: one entry per announcing tool call, and a long session can run
-        // thousands of them. The ids are only used to avoid a second announcement, so
-        // forgetting old ones is harmless.
-        if (this.#announcedToolCalls.size > 64) {
-            this.#announcedToolCalls.clear();
-        }
-
-        this.#announcedToolCalls.add(key);
-
-        return this.#notice(() => waitingForInputNotice(toolName, prompts), false);
+        return this.#questions.announceWaitingForInput(toolName, prompts, toolCallId);
     }
 
-    /**
-     * The voice model answered. `undefined` means the id is unknown or expired.
-     *
-     * The model's strings are matched against the offered options here, so a provider
-     * only ever receives an option it actually offered (or free text it allowed).
-     */
+    /** The voice model answered; `undefined` means the id is unknown or expired. */
     answerQuestion(
         id: string,
         raw: unknown,
         cancel = false,
     ): { status: "answered" | "cancelled" | "partial"; count: number; unknown: string[]; freeText?: boolean } | undefined {
-        this.#liveQuestions();
-
-        const entry = this.#questions.get(id);
-
-        if (!entry) {
-            return undefined;
-        }
-
-        if (cancel) {
-            this.#expireQuestion(id, "voice-stopped");
-
-            return { status: "cancelled", count: 0, unknown: [] };
-        }
-
-        const { answers, unknown } = resolveAnswers(entry.request.questions, raw);
-
-        if (answers.length === 0) {
-            // Nothing usable: keep the prompt live so the model can try again rather
-            // than silently dropping a question the user is still waiting on. `freeText`
-            // is only ever true when *some* blocked question allows it, so the tool tells
-            // the model to prefer a listed option and to use free text only where the
-            // question permits it (a mixed request used to suggest it for all of them).
-            const blocked = entry.request.questions.filter((question) => !entry.answers.has(question.id));
-            const freeText = blocked.some((question) => question.allowOther !== false);
-
-            return { status: "partial", count: 0, unknown, freeText };
-        }
-
-        for (const answer of answers) {
-            entry.answers.set(answer.questionId, answer);
-        }
-
-        const complete = entry.request.questions.every((question) => entry.answers.has(question.id));
-
-        if (complete) {
-            if (entry.timer) {
-                clearTimeout(entry.timer);
-            }
-
-            this.#questions.delete(id);
-        }
-
-        // Only the new answers are relayed: the provider merges them into its own state,
-        // so re-sending earlier ones would be noise (and could re-ask a question).
-        this.#relayAnswer({ id, answers, cancelled: false });
-
-        return { status: complete ? "answered" : "partial", count: answers.length, unknown };
+        return this.#questions.answer(id, raw, cancel);
     }
 
     /** Prompts still open, for `/voice status`. */
     get pendingQuestions(): number {
-        return this.#liveQuestions().length;
+        return this.#questions.pending;
     }
 
     // -----------------------------------------------------------------------
@@ -1352,13 +1143,13 @@ export class VoiceController implements VoiceControl {
         session.on("audio", (bytes) => {
             // The tail of a sentence we deliberately cut: playing it would put two
             // voices on top of each other, which is exactly what the user heard.
-            if (this.#dropAudio) {
+            if (this.#notices.isMuted) {
                 return;
             }
 
             this.#lastAudioOutAt = Date.now();
             // A turn is open from its first audio frame until the server ends it.
-            this.#modelTurnOpen = true;
+            this.#notices.turnStarted();
             // The model speaking counts as conversation activity, so the idle gate
             // counts from the end of its sentence rather than from the last thing we
             // said.
@@ -1367,10 +1158,8 @@ export class VoiceController implements VoiceControl {
         });
 
         session.on("turnComplete", () => {
-            this.#modelTurnOpen = false;
-            this.#endDroppedAudio();
             // The old turn is finished: a notice held back for that reason can go now.
-            this.#flushDeferredNotices();
+            this.#notices.turnEnded();
         });
 
         session.on("toolCall", (call) => {
@@ -1399,9 +1188,7 @@ export class VoiceController implements VoiceControl {
         });
 
         session.on("interrupted", () => {
-            this.#modelTurnOpen = false;
-            this.#endDroppedAudio();
-            this.#flushDeferredNotices();
+            this.#notices.turnEnded();
         });
 
         session.on("state", (state) => {
@@ -1439,9 +1226,7 @@ export class VoiceController implements VoiceControl {
         // with an honest status, so the next "hey pi" opens a fresh session instead
         // of the user having to restart Pi.
         session.on("dormant", ({ reason }) => {
-            this.#modelTurnOpen = false;
-            this.#endDroppedAudio();
-            this.#deferredNotices = [];
+            this.#notices.reset();
             this.#lastError = undefined;
             warn("live", `session closed (${reason}); listening for the wake phrase again`);
             this.#armDormant(`Gemini closed the voice session (${reason}). Say the wake phrase to start a new one.`);
@@ -1505,146 +1290,6 @@ export class VoiceController implements VoiceControl {
     // Talking over the model
     // -----------------------------------------------------------------------
 
-    /**
-     * Is the model still talking — generating, or still audible?
-     *
-     * Three signals, because each one alone left a gap: the server is mid-turn
-     * (`#modelTurnOpen`), we are deliberately muting the rest of a cut sentence
-     * (`#dropAudio`), or frames have been handed to the player and it is still
-     * draining them (`native.playingUntil`, which already includes the speaker tail).
-     */
-    #modelSpeaking(): boolean {
-        if (this.#modelTurnOpen || this.#dropAudio) {
-            return true;
-        }
-
-        const until = Math.max(this.#lastAudioOutAt, this.#native?.playingUntil ?? 0);
-
-        return Date.now() < until;
-    }
-
-    /**
-     * Deliver a notice into the live conversation without ever talking over it.
-     *
-     * `interrupt` cuts the current sentence (right for an answer the user is waiting
-     * for); the alternative waits for the sentence to end, but a notice that arrives
-     * while the server is still generating is now *held* until that turn completes.
-     * Pushing it early is what produced two voices: the old sentence and the new
-     * answer were generated and played on top of each other.
-     */
-    #notice(build: (interrupted: boolean) => string, interrupt = true): boolean {
-        const session = this.#session;
-        const state = session?.state;
-
-        if (!session || (state !== "live" && state !== "sleeping")) {
-            return false;
-        }
-
-        // A reply delivered into an idle-gated session was heard but its answer was
-        // not: the mic has to be open before the model speaks. This includes a
-        // session that died and went dormant — the notice is held in the session's
-        // outbox and delivered once the wake reconnects it.
-        if (state === "sleeping") {
-            log("controller", "notice while asleep: re-opening the mic so the answer is heard");
-            this.wake();
-        }
-
-        const interrupted = interrupt && this.#cutPlayback();
-        const text = build(interrupted);
-
-        if (this.#modelTurnOpen) {
-            this.#deferNotice(text);
-
-            return true;
-        }
-
-        session.sendText(text);
-
-        return true;
-    }
-
-    /** Cut local playback and mute the rest of the sentence that is streaming down. */
-    #cutPlayback(): boolean {
-        if (!this.#modelSpeaking()) {
-            return false;
-        }
-
-        log("controller", "cutting playback: the notice arrived mid-sentence");
-        this.#native?.flush();
-
-        // Only a turn the server is still generating keeps sending frames. When the
-        // tail of an already-finished turn is simply draining from the player, the
-        // flush is enough — muting here would swallow the *new* answer instead.
-        if (!this.#modelTurnOpen) {
-            return true;
-        }
-
-        this.#dropAudio = true;
-
-        if (this.#dropAudioTimer) {
-            clearTimeout(this.#dropAudioTimer);
-        }
-
-        // Cap: if the server never reports the turn ending, resume instead of staying mute.
-        this.#dropAudioTimer = setTimeout(() => this.#endDroppedAudio(), 4000);
-        (this.#dropAudioTimer as { unref?: () => void }).unref?.();
-
-        return true;
-    }
-
-    /** Hold a notice until the model's turn ends (see #notice). */
-    #deferNotice(text: string): void {
-        log("controller", "model mid-turn: holding the notice until that turn ends");
-        this.#deferredNotices.push(text);
-
-        if (this.#deferredNoticesTimer) {
-            return;
-        }
-
-        // Cap: a server that never ends the turn must not silence the answer.
-        this.#deferredNoticesTimer = setTimeout(() => {
-            log("controller", "held notice timed out; delivering it now");
-            this.#flushDeferredNotices();
-        }, 2500);
-        (this.#deferredNoticesTimer as { unref?: () => void }).unref?.();
-    }
-
-    #flushDeferredNotices(): void {
-        if (this.#deferredNoticesTimer) {
-            clearTimeout(this.#deferredNoticesTimer);
-            this.#deferredNoticesTimer = undefined;
-        }
-
-        const pending = this.#deferredNotices.splice(0, this.#deferredNotices.length);
-        const session = this.#session;
-
-        if (!session) {
-            return;
-        }
-
-        for (const text of pending) {
-            log("controller", "delivering a held notice");
-            session.sendText(text);
-        }
-    }
-
-    #endDroppedAudio(): void {
-        this.#dropAudio = false;
-
-        if (this.#dropAudioTimer) {
-            clearTimeout(this.#dropAudioTimer);
-            this.#dropAudioTimer = undefined;
-        }
-    }
-
-    /**
-     * Seed the digest from the Pi session Pi is *already* showing the user.
-     *
-     * Without this, `/resume` produced a voice assistant that answered "what did the
-     * agent do in this session?" with "I have no context yet": message events only
-     * ever arrive for messages sent *after* the extension started, and a resumed
-     * session's history never replays.
-     */
     #seedBridgeFromSession(): void {
         try {
             const manager = this.ctx.sessionManager as unknown as {
@@ -1763,7 +1408,7 @@ export class VoiceController implements VoiceControl {
         // A turn the server is still generating is activity, not idleness: with a
         // short idleSleepMs (5 s is allowed) extended thinking or a slow tool call
         // gated the mic mid-answer, so barge-in and the user's reply were dropped.
-        if (this.#modelTurnOpen) {
+        if (this.#notices.isTurnOpen) {
             this.#lastVoiceAt = Date.now();
 
             return;
@@ -1773,7 +1418,7 @@ export class VoiceController implements VoiceControl {
         // must stay open. Gating here made the user say the wake phrase in the middle
         // of answering a question. The TTL bounds it, so an abandoned prompt cannot
         // keep the socket awake forever.
-        if (this.#liveQuestions().length > 0) {
+        if (this.#questions.live().length > 0) {
             this.#lastVoiceAt = Date.now();
 
             return;
