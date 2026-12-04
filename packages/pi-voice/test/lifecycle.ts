@@ -44,6 +44,11 @@ process.env.PI_AGENT_DIR = join(sandbox, "agent");
 process.env.PI_VOICE_STATE = join(sandbox, "voice-state.json");
 process.env.PI_VOICE_AUTH = join(sandbox, "auth.json");
 process.env.PI_VOICE_DEBUG = "";
+// The fake Live endpoint accepts any key. Setting one keeps the suite hermetic:
+// it used to depend on the host having Google connected, so it passed on a
+// Windows box with a real key and failed on a clean Linux one ("No Gemini API
+// key"), which looked like a lifecycle regression but was not.
+process.env.GEMINI_API_KEY = "test-key";
 
 let passed = 0;
 
