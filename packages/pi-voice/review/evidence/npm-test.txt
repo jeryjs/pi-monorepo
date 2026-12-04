@@ -1,0 +1,221 @@
+$ npm test
+
+> @jeryjs/pi-voice@0.8.4 test
+> node test/smoke.ts && node test/lifecycle.ts && node test/process.ts && node test/crashlog.ts && node test/sherpa.ts
+
+capabilities
+  ok  normalizes models/ prefix and knows async tools
+  ok  flash preview is sync-only
+  ok  unknown model falls back safely
+setup shaping
+  ok  setup has model, audio modality and compression
+  ok  resumption handle is threaded through
+  ok  the setup follows the current model, not the one that was configured at start
+  ok  tools include functions, mic VAD configured
+  ok  barge-in can be turned off (no server interruptions)
+  ok  search grounding is opt-in
+  ok  builder rebuilds after grounding is disabled (auto-degrade)
+  ok  sync-only model never gets NON_BLOCKING declarations
+  ok  proactivity and transcription are opt-in
+wire protocol
+  ok  pcm base64 round-trips
+  ok  audio/text/tool messages are well-formed
+  ok  server messages parse and tolerate noise
+  ok  socket url encodes the key
+config
+  ok  garbage normalizes to defaults
+  ok  patch applies and re-normalizes
+  ok  voice starts asleep by default (no Live session until the wake phrase)
+  ok  /voice set reports what the validators did, instead of always 'config updated'
+  ok  saving the config writes a complete file with no temp litter
+prompt
+  ok  there is exactly one transport: no browser keys survive in the config
+  ok  the playback device is not a setting: ffplay has no output-device option
+  ok  persona encodes bridge role and autonomy
+  ok  the voice model is told never to refuse on Pi's behalf
+  ok  pi_ask defaults to steering, not queueing
+  ok  the session digest is in the prompt, and only claimed when real
+  ok  the system instruction is rebuilt per connect
+  ok  pi_ask is described as a general agent hand-off, not a coding tool
+util
+  ok  ring buffer keeps the most recent samples
+  ok  float32 -> pcm16 clamps
+  ok  backoff grows and stays bounded
+  ok  clip collapses whitespace
+  ok  credentials are stripped before a command is spoken or transmitted
+  ok  PI_VOICE_DEBUG is honoured even when the config setting is off
+completions
+  ok  empty argument lists subcommands
+  ok  partial subcommand completes to the full argument
+  ok  nested model completion replaces the whole argument
+  ok  current model is annotated
+  ok  enum values complete with the subcommand prefix
+  ok  voice names complete
+  ok  set completes JSON snippets
+  ok  fuzzy subsequence works
+  ok  unknown input yields no completions
+keychain
+  ok  reads the google api key from auth.json
+  ok  oauth-only credentials are ignored
+  ok  the key source is explained even before voice starts
+  ok  /voice status start line states all four combinations
+  ok  a boolean verb rejects nonsense instead of silently meaning off
+  ok  explicit config key wins
+  ok  auth.json wins over env
+  ok  registry is the last resort
+failure classification
+  ok  quota and config closes are fatal (no retry storm)
+  ok  the server's own "Session closed" is recoverable, not fatal
+  ok  friendly message points at diagnose
+  ok  extended-thinking gets a thinking level by default
+  ok  flash live still omits thinking unless configured
+status bar
+  ok  level bar reflects mic energy
+  ok  status text shows state, waveform and wake flag
+  ok  rejected resumption handle is recoverable, not fatal
+  ok  flash omits affective dialog (it rejects it)
+  ok  affective dialog is gated off (3.8 rejects audio when set)
+release
+  ok  package version matches the changelog
+native AEC
+  ok  NLMS cancels a delayed echo
+  ok  AEC leaves the mic untouched when the reference is silent
+  ok  24k playback resamples to 16k for the AEC reference
+  ok  native AEC defaults to NLMS full duplex
+  ok  ffplay args never use ffmpeg-only options such as -ac
+
+lock + state files
+  ok  the lock records this process and is released cleanly
+  ok  a foreign lock is left alone, a stale one is taken over
+  ok  taking over a stale lock is atomic and leaves no claim behind
+  ok  resumption handles never move backwards
+  ok  a hash-named keyword file tracks the configured wake phrase
+microphone probe
+  ok  a silent device is named as such, not blamed on the wake phrase
+  ok  a working mic reports signal instead of a warning
+  ok  quiet-but-present audio points at gain or sensitivity
+  ok  a capture failure and an empty capture are different messages
+  ok  the status bar keeps a flat waveform rather than a 'no mic signal' caption
+logging is quiet unless debug is on
+  ok  nothing reaches stderr with debug off, including warnings
+  ok  PI_VOICE_DEBUG=false / 0 / off do not enable logging
+wake phrase matching (ASR engine)
+  ok  real ASR output for 'hey pi' matches, ordinary speech does not
+  ok  ordinary speech does not wake the ASR engine
+  ok  the phrase does not have to be at the start of the sentence
+  ok  every configured wake phrase is tried, not just the first
+  ok  edit distance is a real distance
+interruption
+  ok  a reply that cuts the model off asks for a human reaction, not a repeat
+  ok  an ordinary reply is not framed as an interruption
+input gain
+  ok  inputGain 0 mutes the microphone instead of meaning 'unset'
+voice questions (the voice:question protocol)
+  ok  a malformed protocol payload is rejected instead of half-applied
+  ok  options match by value, label, number or a single mention
+  ok  a spoken answer is resolved into the provider's own terms
+  ok  the notice carries ids, options and the exact call to make
+  ok  a questionnaire-shaped tool gets a read-only notice, not a fake answer path
+  ok  a request that cannot be represented in full is rejected whole
+  ok  an answer carries the offered option, not the utterance
+  ok  matching is word-based, refuses ambiguity, and survives other scripts
+  ok  nothing spoken to the model or the user can carry a credential
+bridge
+  ok  a tool result is never stored or spoken as an assistant reply
+
+98 checks passed
+  ok  5x start/stop cycles keep running state, lock and sockets clean
+  ok  each start opened exactly one Live socket (no duplicates, no leaks)
+  ok  every audio sink was started exactly once and stopped exactly once
+  ok  restart passes the previous resumption handle back to the server
+  ok  double start / autoStart race opens a single Live session
+  ok  stop() during start cancels cleanly, releases the lock and closes any socket
+  ok  start works again after a cancelled start (resumption intact)
+  ok  /reload rebind keeps the Live socket and hands subscriptions to the new bridge
+  ok  idle time gates the mic upstream instead of dropping the session
+  ok  wake after an idle gate resumes listening on the same session
+  ok  speech keeps the session awake past the idle window
+  ok  silence after speech still reaches the idle gate
+  ok  the idle gate waits for the open model turn instead of cutting the answer
+  ok  connectOnWake starts asleep: no Gemini session exists until the wake phrase
+  ok  the wake phrase opens the Live session and it goes live
+  ok  connectOnWake=false keeps the eager behaviour (socket open at startup)
+  ok  a config change while asleep does not connect the session
+  ok  disabling always-on while asleep connects instead of leaving dead air
+  ok  voice_always_on off while asleep connects the session and persists the change
+  ok  a renew while the mic is gated rotates one socket and the session comes back live
+  ok  reconnectNow closes the old socket before dialling the next one
+  ok  a transient 1008 'already connected' refusal recovers to a live session
+  ok  a GoAway proactively rotates through one Live socket
+  ok  a close the server never answers still re-dials once, after the bounded wait
+  ok  stopping while a resume-close is in flight waits for that close before reporting done
+  ok  pi_status round-trips through the real Live session
+  ok  pi_ask reports a real failure instead of claiming the message was sent
+  ok  pi_ask delivers the spoken request to Pi
+  ok  pi_ask defaults to steering the running turn
+  ok  pi_ask queue mode states the follow-up behaviour explicitly
+  ok  pi_stop performs a real abort (ctx.abort) plus a steering instruction
+  ok  no Pi event subscriptions leak across restarts
+  ok  a resumed Pi session is seeded into the voice prompt (last turns + latest request)
+  ok  an empty session is described as empty instead of inventing context
+  ok  1008 'Session closed' parks the session instead of leaving voice dead
+  ok  a parked session does not burn quota reconnecting by itself
+  ok  the wake phrase opens a fresh session after the close (no restart needed)
+  ok  a rejected handle issued by the server reconnects fresh instead of dying
+  ok  sleep mutes the microphone and the wake phrase unmutes it
+  ok  without always-on listening the session retries itself as before
+  ok  a policy refusal is reported and still leaves a way back in
+  ok  a Pi answer arriving mid-turn is held back instead of talking over the model
+  ok  the held notice is delivered the moment the turn completes
+  ok  a second Pi process in the same workspace cannot duplicate the session
+  ok  a stale lock from a dead process is taken over instead of blocking voice
+  ok  a live owner hands voice over to a second session instead of duplicating it
+  ok  a question is read to the user and remembered as pending
+  ok  a spoken option choice reaches the provider as the option it offered
+  ok  answering a prompt that is already closed is refused, not faked
+  ok  a multi-question prompt is answered one question at a time
+  ok  an answer given on screen retires the prompt and tells the model to drop it
+  ok  a cancel request closes the provider's prompt
+  ok  a pending question holds the mic open past the idle timeout
+  ok  stopping voice drops pending prompts
+  ok  an unanswered prompt expires on its own clock and tells the provider
+  ok  reusing a live prompt id is refused instead of overwriting the first one
+  ok  stopping voice closes pending prompts with a reason instead of stranding the provider
+  ok  a reload closes pending prompts and tells the provider, even if its old API throws
+  ok  setAnswerRelay re-points the controller at the reloaded runtime
+
+59 lifecycle checks passed (start/stop/restart/reload/tool-calls/locking).
+  ok  spawnManaged tracks the child and forgets it once it exits
+  ok  killTree takes the grandchildren too
+  ok  killAllManaged clears the registry and every child
+  ok  killTree on an already-exited child is a no-op
+  ok  a write into a killed child's stdin is absorbed, not an uncaught EPIPE
+
+5 process checks passed
+  ok  installing the recorder writes a start record with the version
+  ok  the activity trail is kept with debug off
+  ok  a stream error is recorded and still reaches the other listeners
+  ok  the trail is capped so a long session cannot bloat the log
+
+4 crash-log checks passed
+keyword tokenisation
+  ok  phrases are tokenised the way sherpa expects, not written raw
+  ok  an uncoverable phrase fails with a useful reason
+  ok  keyword specs carry an optional per-keyword boost
+  ok  the keywords file is tokenised, digest-named and cached
+status
+  ok  an empty setup reports both pieces as missing
+  ok  a complete model directory is recognised, and gaps are listed
+  ok  an explicit model dir is used as-is, otherwise the managed one
+installer (runtime)
+  ok  the installer runs npm with our prefix and reports the version
+  ok  a failing npm is surfaced, not swallowed
+installer (model)
+  ok  the model installer downloads, extracts, verifies and moves it into place
+  ok  a broken download fails cleanly and leaves no partial model
+guided setup
+  ok  cancelling changes nothing and says so
+  ok  a full guided run ends ready and asks for both pieces
+
+13 sherpa checks passed
+exit=0

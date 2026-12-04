@@ -1,0 +1,27 @@
+$ tsc --ignoreConfig --noEmit ... (production sources only; strict, TS 6.0.3)
+audio/native.ts(285,25): error TS2322: Type '"ignore"' is not assignable to type 'StdioPipe'.
+audio/native.ts(774,29): error TS2322: Type '"ignore"' is not assignable to type 'StdioPipe'.
+audio/native.ts(873,21): error TS2322: Type '"ignore"' is not assignable to type 'StdioPipe'.
+bridge/tools.ts(284,35): error TS2339: Property 'freeText' does not exist on type '{ status: "answered" | "cancelled" | "partial"; count: number; unknown: string[]; }'.
+config.ts(228,5): error TS2322: Type '(value: unknown) => string | number | boolean | string[]' is not assignable to type '(value: unknown) => WakeEngine'.
+  Type 'string | number | boolean | string[]' is not assignable to type 'WakeEngine'.
+    Type 'string' is not assignable to type 'WakeEngine'.
+config.ts(243,5): error TS2322: Type '(value: unknown) => string | number | boolean | string[]' is not assignable to type '(value: unknown) => ThinkingLevelOption'.
+  Type 'string | number | boolean | string[]' is not assignable to type 'ThinkingLevelOption'.
+    Type 'string' is not assignable to type 'ThinkingLevelOption'.
+config.ts(255,5): error TS2322: Type '(value: unknown) => string | number | boolean | string[]' is not assignable to type '(value: unknown) => "off" | "nlms" | "half-duplex"'.
+  Type 'string | number | boolean | string[]' is not assignable to type '"off" | "nlms" | "half-duplex"'.
+    Type 'string' is not assignable to type '"off" | "nlms" | "half-duplex"'.
+config.ts(256,5): error TS2322: Type '(value: unknown) => string | number | boolean | string[]' is not assignable to type '(value: unknown) => Autonomy'.
+  Type 'string | number | boolean | string[]' is not assignable to type 'Autonomy'.
+    Type 'string' is not assignable to type 'Autonomy'.
+extension.ts(283,9): error TS2322: Type '() => Promise<StartResult>' is not assignable to type '() => Promise<void>'.
+  Type 'Promise<StartResult>' is not assignable to type 'Promise<void>'.
+    Type 'StartResult' is not assignable to type 'void'.
+extension.ts(409,33): error TS2339: Property 'setAlwaysOn' does not exist on type 'never'.
+extension.ts(597,15): error TS2322: Type '(_toolCallId: string, params: { enabled?: boolean | undefined; text?: string | undefined; action: "status" | "always_on" | "listen" | "sleep" | "speak"; }) => Promise<{ content: { type: "text"; text: string; }[]; }>' is not assignable to type '(toolCallId: string, params: { enabled?: boolean | undefined; text?: string | undefined; action: "status" | "always_on" | "listen" | "sleep" | "speak"; }, signal: AbortSignal | undefined, onUpdate: AgentToolUpdateCallback<...> | undefined, ctx: ExtensionToolContext) => Promise<...>'.
+  Type 'Promise<{ content: { type: "text"; text: string; }[]; }>' is not assignable to type 'Promise<AgentToolResult<unknown>>'.
+    Property 'details' is missing in type '{ content: { type: "text"; text: string; }[]; }' but required in type 'AgentToolResult<unknown>'.
+live/session.ts(775,41): error TS2345: Argument of type 'string | undefined' is not assignable to parameter of type 'string'.
+  Type 'undefined' is not assignable to type 'string'.
+exit=2
