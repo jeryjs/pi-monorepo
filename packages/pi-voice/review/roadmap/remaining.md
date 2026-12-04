@@ -96,14 +96,16 @@ exact regression assertion. The seven the first pass omitted (AUDIO-007/008,
 LIVE-009/010, LIFE-009/011/012) are now covered too.
 
 - **R1 — DONE**: pure-logic fixes, plus the seven omissions.
-- **R2 — PARTIAL**: staging path, input cache and STATE-001 covered. The
-  ffplay ladder, barge-in prefix, npm tree kill, probe device release and
-  AUDIO-006 still need a fake binary on the test path.
+- **R2 — PARTIAL**: staging path, input cache (keying and TTL), the ffplay
+  ladder (AUDIO-009), the barge-in gate (AUDIO-010) and STATE-001 covered.
+  AUDIO-006, AUDIO-012 (concurrency), AUDIO-013 and AUDIO-016 still need a
+  fake ffmpeg/ffplay binary or a network stub on the test path; AUDIO-013's
+  tree kill is covered indirectly by the AUDIO-004 process-group test.
 - **R3 — DONE**: direct checks for all five feature modules (including
   `features/session.ts`) in `test/features.ts`.
 - **R4 — DONE**: remote fixed, `pack:check` added, register banner added.
 
-Suite: **243** checks at HEAD (129 smoke + 71 lifecycle + 6 process + 4
+Suite: **246** checks at HEAD (129 smoke + 71 lifecycle + 6 process + 4
 crashlog + 13 sherpa + 24 feature). The immutable tag `pi-voice@0.9.0`
 has 204. `typecheck` 0 errors.
 
