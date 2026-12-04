@@ -1,5 +1,26 @@
 # Changelog
 
+## [0.9.2] - 2026-12-04
+
+### Fixed
+
+- The test suite is now actually green on Linux, not only on Windows. Four
+  test bugs, no product changes:
+  - `lifecycle.ts` depended on the host having a Google API key; it now sets
+    one, so a clean machine can run it.
+  - `process.ts` spawned its wrapper with `stdio: "ignore"`, leaving
+    `parent.stdout` null, and kept the wrapper alive for 60s so it could
+    never "exit first". Both are POSIX-only paths that Windows skips.
+  - The input-cache check is Windows-only and now skips elsewhere.
+- `test/fakebin.ts` compiles `test/fixtures/fake-ff.c` with gcc and drives
+  the real spawn paths (ffplay ladder, barge-in gate, mic probe). It skips
+  cleanly when no compiler is present.
+
+### Removed
+
+- The `review/` folder. The audit is closed; the remaining coverage gaps
+  (AUDIO-006, AUDIO-013, AUDIO-016) are recorded in the commit history.
+
 ## [0.9.1] - 2026-12-04
 
 ### Fixed
