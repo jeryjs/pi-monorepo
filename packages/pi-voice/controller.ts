@@ -164,9 +164,11 @@ export class VoiceController implements VoiceControl {
             relay: (result) => this.#onQuestionAnswer?.(result),
             notice: (build, interrupt) => this.#notice(build, interrupt),
             canSpeak: () => this.#running,
-            onUserSpoke: () => {
-                this.#lastVoiceAt = Date.now();
-            },
+            // A queued question means the user just spoke. That has to re-open the
+            // mic: the idle gate stopped the capture process, and only wake() starts
+            // it again - setting #lastVoiceAt alone left the session unable to hear
+            // the answer, so the question timed out in silence.
+            onUserSpoke: () => this.wake(),
         });
         this.#status = new StatusBar({
             isRunning: () => this.#running,
@@ -178,9 +180,9 @@ export class VoiceController implements VoiceControl {
         this.#notices = new NoticeQueue({
             session: () => this.#session,
             flushPlayback: () => this.#native?.flush(),
-            onUserSpoke: () => {
-                this.#lastVoiceAt = Date.now();
-            },
+            // Same as the question path: a notice queued for an idle-gated session
+            // must re-open the mic, or the answer is spoken to a closed channel.
+            onUserSpoke: () => this.wake(),
         });
         this.#seedBridgeFromSession();
     }

@@ -264,11 +264,15 @@ export class LiveSession extends Emitter<LiveSessionEvents> {
     #closePromise: Promise<void> | undefined;
     #streaming: boolean;
     #setupComplete = false;
+    /** Timer that abandons a socket which never sends `setupComplete`. */
+    #setupTimer: ReturnType<typeof setTimeout> | undefined;
     /** Held payloads, each tagged so overflow can drop the disposable ones. */
     #outbox: { payload: string; critical: boolean }[] = [];
 
     /** Cap on held text so a long outage cannot grow unbounded. */
     static readonly OUTBOX_LIMIT = 64;
+    /** How long to wait for `setupComplete` before abandoning the socket. */
+    static readonly SETUP_TIMEOUT_MS = 15_000;
     #lastActivity = Date.now();
     #fatal = false;
 
@@ -360,6 +364,22 @@ export class LiveSession extends Emitter<LiveSessionEvents> {
             }
 
             log("live", "socket open; sending setup");
+
+            // Without this, a socket that opens but never sends `setupComplete`
+            // left the session "connecting" forever: every later send was queued
+            // into the outbox until it filled, and the user heard nothing at all.
+            this.#setupTimer = setTimeout(() => {
+                this.#setupTimer = undefined;
+
+                if (generation !== this.#generation || this.#setupComplete) {
+                    return;
+                }
+
+                log("live", "setup timed out; dropping the socket");
+                this.emit("error", new Error("Live setup timed out"));
+                void this.#closeSocket(socket, 1000, "setup timeout");
+            }, LiveSession.SETUP_TIMEOUT_MS);
+            (this.#setupTimer as { unref?: () => void }).unref?.();
 
             try {
                 socket.send(JSON.stringify({ setup: this.options.buildSetup(this.#handle) }));
@@ -890,6 +910,11 @@ export class LiveSession extends Emitter<LiveSessionEvents> {
         }
 
         if (message.setupComplete) {
+            if (this.#setupTimer) {
+                clearTimeout(this.#setupTimer);
+                this.#setupTimer = undefined;
+            }
+
             this.#setupComplete = true;
             this.#sawSetup = true;
             this.#liveSince = Date.now();
