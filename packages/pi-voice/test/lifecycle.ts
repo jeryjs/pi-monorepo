@@ -25,7 +25,7 @@ import { acceptWebSocket } from "./ws-server.ts";
 import type { WebSocketPeer } from "./ws-server.ts";
 import { VoiceBusyError, VoiceController } from "../controller.ts";
 import type { VoiceControllerOptions } from "../controller.ts";
-import { LiveSession } from "../live/session.ts";
+import { LiveSession, MAX_RECONNECT_ATTEMPTS } from "../live/session.ts";
 import type { VoiceAnswerResult } from "../question.ts";
 import { DEFAULT_VOICE_CONFIG, patchVoiceConfig } from "../config.ts";
 import type { VoiceConfig } from "../config.ts";
@@ -1087,8 +1087,8 @@ ok("a close the server never answers still re-dials once, after the bounded wait
 
 // A server that accepts setup and then closes cleanly over and over used to redial
 // every 300 ms forever: a clean close did not count, so no cap could ever stop it.
-// It must park the session once the budget is spent, leaving the wake phrase as the
-// way back in.
+// It must stop after exactly MAX_RECONNECT_ATTEMPTS retries and park the session,
+// leaving the wake phrase as the way back in.
 live.resetConcurrency();
 const cleanCloseSession = makeLiveSession();
 const cleanBase = live.connections.length;
@@ -1100,22 +1100,64 @@ cleanCloseSession.on("dormant", () => {
 cleanCloseSession.connect();
 await until(() => cleanCloseSession.state === "live", "clean close: live");
 
-for (let i = 0; i < 8 && cleanDormant === 0; i++) {
-    const connection = live.connections[live.connections.length - 1]!;
+// Event-driven: each iteration waits for the next dial OR the park, never a
+// wall-clock guess, so a slow handshake cannot consume an iteration.
+for (let i = 0; i < 12 && cleanDormant === 0; i++) {
+    const before = live.connections.length;
+    const connection = live.connections[before - 1]!;
 
     live.closeConnection(connection, 1000, "rotation");
-    await new Promise((resolve) => setTimeout(resolve, 700));
+    await until(
+        () => live.connections.length > before || cleanDormant > 0,
+        `clean close ${i + 1}: redial or park`,
+        5000,
+    );
 }
 
-await until(() => cleanDormant > 0, "a clean-close loop parks the session");
+assert.ok(cleanDormant > 0, "the clean-close loop parked the session");
 assert.equal(cleanCloseSession.state, "sleeping", "the session is asleep, not redialling");
-assert.ok(
-    live.connections.length <= cleanBase + 6,
-    `the clean-close loop stopped dialling (${live.connections.length - cleanBase} connections)`,
+assert.equal(
+    live.connections.length - cleanBase,
+    MAX_RECONNECT_ATTEMPTS + 1,
+    `exactly ${MAX_RECONNECT_ATTEMPTS} retries plus the first dial`,
 );
-ok("a server that keeps closing cleanly parks the session instead of redialling forever");
+ok("a server that keeps closing cleanly parks the session after exactly the cap");
 
 await cleanCloseSession.close();
+
+// The same loop without a wake phrase must terminate, not redial forever: the
+// no-wake default used to have no cap at all.
+live.resetConcurrency();
+const noWakeClean = new LiveSession({
+    apiKey: "test-key",
+    buildSetup: () => ({ model: DEFAULT_VOICE_CONFIG.model }),
+    wakeAvailable: false,
+});
+const noWakeBase = live.connections.length;
+let noWakeError: Error | undefined;
+
+noWakeClean.on("error", (error) => {
+    noWakeError = error;
+});
+noWakeClean.connect();
+await until(() => noWakeClean.state === "live", "no-wake clean: live");
+
+for (let i = 0; i < 12 && !noWakeError; i++) {
+    const before = live.connections.length;
+    const connection = live.connections[before - 1]!;
+
+    live.closeConnection(connection, 1000, "rotation");
+    await until(
+        () => live.connections.length > before || Boolean(noWakeError),
+        `no-wake clean ${i + 1}: redial or error`,
+        5000,
+    );
+}
+
+assert.ok(noWakeError, "the no-wake loop reported an error instead of redialling forever");
+assert.ok(noWakeClean.fatal, "the session is marked fatal");
+await noWakeClean.close();
+ok("a clean-close loop without a wake phrase terminates instead of redialling forever");
 
 // A stop that lands while a resume-close is still in flight must wait for that close
 // too. close() is what lets the caller release the workspace, so resolving early would

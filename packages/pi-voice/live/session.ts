@@ -79,12 +79,14 @@ interface WebSocketLike {
 }
 
 const OPEN = 1;
-const MAX_RECONNECT_ATTEMPTS = 5;
+export const MAX_RECONNECT_ATTEMPTS = 5;
 /**
  * How long a connection must stay live before a later clean close is treated as a
  * normal rotation rather than part of a clean-close loop.
  */
 const STABLE_LIVE_MS = 30_000;
+/** How many 1008 "already connected" refusals to accept before giving up. */
+const MAX_CONCURRENT_REFUSALS = 5;
 
 /**
  * How long to wait for a socket's `close` event before concluding the socket is
@@ -226,18 +228,20 @@ export class LiveSession extends Emitter<LiveSessionEvents> {
     #handle: string | undefined;
     /** Pending proactive-resume timer from a GoAway, scoped to its connection. */
     #goAwayTimer: ReturnType<typeof setTimeout> | undefined;
-    #attempt = 0;
     /**
-     * Consecutive clean (1000 / no-code) closes since the last successful setup.
+     * The authoritative retry epoch: consecutive server-initiated closes since the
+     * last genuinely stable connection (or the last user-authorised start).
      *
-     * A clean close used to reconnect promptly without counting, so a server that
-     * accepted setup and then closed cleanly over and over produced an endless
-     * 300 ms redial loop that no cap could ever stop. Counted separately from
-     * `#attempt` because a clean rotation is normal in small numbers.
+     * There used to be two overlapping budgets — a hard-failure `#attempt` that
+     * setup reset, and a clean-close counter that setup did not — so an alternating
+     * clean/non-clean loop could evade both. Close *kind* now only selects the
+     * delay; this counter alone decides when to stop.
      */
-    #cleanCloses = 0;
-    /** When the current connection reached `live`; see `STABLE_LIVE_MS`. */
+    #unstable = 0;
+    /** When the current connection reached `live`; 0 = it never did. */
     #liveSince = 0;
+    /** Did the current connection reach `setupComplete`? See `STABLE_LIVE_MS`. */
+    #sawSetup = false;
     #generation = 0;
     #closedByUser = false;
     #reconnectTimer: ReturnType<typeof setTimeout> | undefined;
@@ -321,7 +325,11 @@ export class LiveSession extends Emitter<LiveSessionEvents> {
         const generation = ++this.#generation;
         this.#setupComplete = false;
         this.#fatal = false;
-        this.#setState(this.#attempt === 0 ? "connecting" : "reconnecting");
+        // A new dial is a new connection: it has not proved itself stable yet, so
+        // it must not inherit the previous connection's stability timestamp.
+        this.#liveSince = 0;
+        this.#sawSetup = false;
+        this.#setState(this.#unstable === 0 ? "connecting" : "reconnecting");
 
         let socket: WebSocketLike;
 
@@ -395,6 +403,9 @@ export class LiveSession extends Emitter<LiveSessionEvents> {
         this.#streaming = streaming;
 
         if (streaming) {
+            // A user-authorized wake is a fresh start: any budget spent while the
+            // session was parked must not make the next quick close park it again.
+            this.#unstable = 0;
             this.#lastActivity = Date.now();
             this.#setState(this.#setupComplete ? "live" : this.#state);
         } else {
@@ -498,6 +509,12 @@ export class LiveSession extends Emitter<LiveSessionEvents> {
 
         this.#closedByUser = true;
         this.#generation++;
+        // close() is what makes the instance reusable (connect() clears the flag),
+        // so the retry epoch starts over here too.
+        this.#unstable = 0;
+        this.#concurrentRefusals = 0;
+        this.#liveSince = 0;
+        this.#sawSetup = false;
 
         if (this.#goAwayTimer) {
             clearTimeout(this.#goAwayTimer);
@@ -638,6 +655,37 @@ export class LiveSession extends Emitter<LiveSessionEvents> {
         }
     }
 
+    /** Park the session: no socket, and the wake phrase is the way back in. */
+    #park(code: number | undefined, reason: string | undefined): void {
+        this.#setState("sleeping");
+        this.emit("dormant", { reason: (reason ?? "").trim() || `closed ${code ?? "?"}` });
+    }
+
+    /**
+     * Stop retrying: park when a wake phrase can bring the session back, otherwise
+     * fail. Without this the cap was a dead end for the default no-wake setup.
+     */
+    #stopRetrying(code: number | undefined, reason: string | undefined): void {
+        if (this.options.wakeAvailable) {
+            this.#park(code, reason);
+        } else {
+            this.#terminate(code, reason);
+        }
+    }
+
+    /** Give up: no socket, no retry, and the user has to restart voice. */
+    #terminate(code: number | undefined, reason: string | undefined): void {
+        this.#fatal = true;
+        this.#setState("error");
+        this.emit(
+            "error",
+            new Error(
+                `Gemini Live kept closing (${code ?? "?"}): ${(reason ?? "").trim() || "no reason"}. `
+                + "Stopped retrying; run /voice restart when it should work again.",
+            ),
+        );
+    }
+
     #scheduleReconnect(code: number | undefined, reason: string | undefined): void {
         if (this.#closedByUser || this.#reconnectTimer) {
             return;
@@ -651,7 +699,8 @@ export class LiveSession extends Emitter<LiveSessionEvents> {
         // dead handle on every wake.
         if (this.#handle && isStaleHandleClose(code, reason)) {
             this.#handle = undefined;
-            this.#attempt = 0;
+            // A fresh session is a fresh start, not another retry.
+            this.#unstable = 0;
             this.emit("handleInvalid", undefined);
             log("live", "resumption handle rejected; starting a fresh session");
             this.#setState("reconnecting");
@@ -678,6 +727,21 @@ export class LiveSession extends Emitter<LiveSessionEvents> {
                 log("live", "server refused the resumed session twice; dropping the handle (a fresh dial is never refused)");
             }
 
+            // The refusal loop needs its own bound: the delay below grows with the
+            // refusal count, so without this a server that refuses forever redials
+            // without end. It counts toward the shared epoch as well.
+            if (this.#concurrentRefusals >= MAX_CONCURRENT_REFUSALS) {
+                this.#unstable = MAX_RECONNECT_ATTEMPTS;
+            }
+
+            if (this.#unstable >= MAX_RECONNECT_ATTEMPTS) {
+                this.#stopRetrying(code, reason);
+
+                return;
+            }
+
+            this.#unstable++;
+
             this.#setState("reconnecting");
 
             this.#reconnectTimer = setTimeout(() => {
@@ -698,54 +762,37 @@ export class LiveSession extends Emitter<LiveSessionEvents> {
         }
 
         // 1000 = clean server-side rotation: reconnect promptly, but still count it.
-        // The counter is capped below, so a server that keeps closing cleanly parks
-        // the session instead of redialling forever.
+        // Close kind now only picks the delay; the shared epoch decides when to stop.
         const clean = code === 1000 || code === undefined;
 
-        if (clean) {
-            // A connection that was genuinely live for a while is not part of a loop,
-            // so a normal rotation starts the budget again. A rapid clean-close loop
-            // never reaches the window and accumulates until it parks.
-            if (Date.now() - this.#liveSince > STABLE_LIVE_MS) {
-                this.#cleanCloses = 0;
-            }
-
-            this.#cleanCloses++;
-        } else {
-            this.#cleanCloses = 0;
-            this.#attempt++;
+        // A connection that was genuinely live for a while is not part of a loop, so
+        // a normal rotation starts a new epoch. A rapid loop never reaches the window
+        // and accumulates until it stops.
+        if (this.#sawSetup && Date.now() - this.#liveSince > STABLE_LIVE_MS) {
+            this.#unstable = 0;
         }
 
-        // Nothing here is worth retrying on a loop when a wake word can open a
-        // fresh socket on demand: the user is not left with a dead voice, and an
-        // idle session that the server closed does not burn quota reconnecting.
-        if (
-            this.options.wakeAvailable
-            && (isDormantClose(code, reason)
-                || this.#attempt >= MAX_RECONNECT_ATTEMPTS
-                || this.#cleanCloses >= MAX_RECONNECT_ATTEMPTS)
-        ) {
-            this.#setState("sleeping");
-            this.emit("dormant", { reason: (reason ?? "").trim() || `closed ${code ?? "?"}` });
+        // A dormant close is the server telling us the session is over, not a retry
+        // that should be counted against the budget — but only a session with a wake
+        // phrase can be brought back that way. Without one it must retry as before.
+        if (this.options.wakeAvailable && isDormantClose(code, reason)) {
+            this.#park(code, reason);
 
             return;
         }
 
-        if (this.#attempt >= MAX_RECONNECT_ATTEMPTS) {
-            this.#fatal = true;
-            this.#setState("error");
-            this.emit(
-                "error",
-                new Error(
-                    `Gemini Live kept closing (${code ?? "?"}): ${(reason ?? "").trim() || "no reason"}. `
-                    + "Stopped retrying; run /voice restart when it should work again.",
-                ),
-            );
+        // Test the cap with the pre-increment value, then compute the delay from it,
+        // then increment: the order the non-clean path has always used, so a single
+        // failure backs off exactly as it did before.
+        if (this.#unstable >= MAX_RECONNECT_ATTEMPTS) {
+            this.#stopRetrying(code, reason);
 
             return;
         }
 
-        const delay = clean ? 300 : backoffDelay(this.#attempt, 800, 30_000);
+        const delay = clean ? 300 : backoffDelay(this.#unstable, 800, 30_000);
+
+        this.#unstable++;
 
         this.#setState("reconnecting");
 
@@ -792,7 +839,7 @@ export class LiveSession extends Emitter<LiveSessionEvents> {
 
         if (message.setupComplete) {
             this.#setupComplete = true;
-            this.#attempt = 0;
+            this.#sawSetup = true;
             this.#liveSince = Date.now();
             this.#concurrentRefusals = 0;
             this.#setState(this.#streaming ? "live" : "sleeping");
