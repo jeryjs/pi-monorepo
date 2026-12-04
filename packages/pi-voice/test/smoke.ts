@@ -1516,6 +1516,30 @@ test("an env credential reference is expanded, not sent literally", () => {
     }
 });
 
+test("a hostile question payload is rejected without throwing", () => {
+    const hostile = {
+        get id() {
+            throw new Error("boom");
+        },
+        questions: [],
+    };
+
+    assert.equal(parseQuestionRequest(hostile), undefined, "a throwing getter rejects the request");
+
+    const badAllowOther = {
+        id: "q1",
+        questions: [{ id: "a", prompt: "Pick?", allowOther: "yes" }],
+    };
+
+    assert.equal(parseQuestionRequest(badAllowOther), undefined, "a non-boolean allowOther rejects the request");
+});
+
+test("a withdrawn prompt says why it went away", () => {
+    assert.match(questionWithdrawnNotice("q1", "expired"), /did not answer in time/);
+    assert.match(questionWithdrawnNotice("q1", "voice-stopped"), /voice session was stopped/);
+    assert.match(questionWithdrawnNotice("q1"), /already answered on screen/);
+});
+
 test("an opaque question id survives redaction so answers still match", () => {
     // The model must echo the id back verbatim. A credential-shaped id used to be
     // rewritten by the whole-notice redaction, so a valid answer stopped matching.

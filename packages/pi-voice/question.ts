@@ -186,6 +186,16 @@ function parseOptions(value: unknown): VoiceQuestionOption[] | undefined {
  * provider waiting on a prompt voice believed it had fully answered.
  */
 export function parseQuestionRequest(value: unknown): VoiceQuestionRequest | undefined {
+    try {
+        return parseQuestionRequestUnsafe(value);
+    } catch {
+        // A hostile payload can carry a throwing or revoked getter. The whole
+        // request is rejected, and the caller still emits a top-level rejection.
+        return undefined;
+    }
+}
+
+function parseQuestionRequestUnsafe(value: unknown): VoiceQuestionRequest | undefined {
     if (!value || typeof value !== "object") {
         return undefined;
     }
@@ -229,6 +239,13 @@ export function parseQuestionRequest(value: unknown): VoiceQuestionRequest | und
         try {
             options = parseOptions(question.options);
         } catch {
+            return undefined;
+        }
+
+        // `allowOther` must be a boolean when present. Every other value used to be
+        // treated as true, so a choices-only question silently accepted free text
+        // (QUESTION-002).
+        if (question.allowOther !== undefined && typeof question.allowOther !== "boolean") {
             return undefined;
         }
 
@@ -584,9 +601,16 @@ export function questionNotice(request: VoiceQuestionRequest): string {
 }
 
 /** The note that retires a prompt (answered on screen, or expired). */
-export function questionWithdrawnNotice(id: string): string {
-    return `[Answer no longer needed] id=${id}: the user already answered on screen. `
-        + "Drop that question; do not ask it again.";
+export function questionWithdrawnNotice(id: string, reason = "answered"): string {
+    const why = reason === "expired"
+        ? "the user did not answer in time"
+        : reason === "voice-stopped"
+            ? "the voice session was stopped"
+            : reason === "reload"
+                ? "the session was reloaded"
+                : "the user already answered on screen";
+
+    return `[Answer no longer needed] id=${id}: ${why}. Drop that question; do not ask it again.`;
 }
 
 /**

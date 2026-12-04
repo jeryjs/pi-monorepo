@@ -1138,7 +1138,7 @@ export class VoiceController implements VoiceControl {
 
         if (reason === "expired") {
             // The model would otherwise keep asking about a prompt nobody can answer.
-            this.#notice(() => questionWithdrawnNotice(id), false);
+            this.#notice(() => questionWithdrawnNotice(id, reason), false);
         }
 
         this.#relayAnswer({ id, answers: [], cancelled: true, reason });

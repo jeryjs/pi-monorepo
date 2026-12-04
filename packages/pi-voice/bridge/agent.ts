@@ -17,6 +17,7 @@ export interface RecentMessage {
 
 export interface AgentStatus {
     busy: boolean;
+    /** Names of the tools running right now; parallel calls keep them all. */
     activeTool?: string;
     turnIndex: number;
     lastAssistant?: string;
@@ -87,6 +88,10 @@ export class AgentBridge {
     #listeners = new Set<Listener>();
     #pending = new Map<string, (allow: boolean | undefined) => void>();
     #unsubscribes: (() => void)[] = [];
+    /** toolCallId -> tool name, so parallel tools are all represented. */
+    #activeTools = new Map<string, string>();
+    /** Did the current run produce assistant text? See the settled handler. */
+    #assistantThisRun = false;
     #approvalSeq = 0;
 
     readonly #pi: ExtensionAPI;
@@ -110,6 +115,17 @@ export class AgentBridge {
 
     private get keepMessages(): number {
         return this.#keepMessages;
+    }
+
+    #syncActiveTool(): void {
+        const names = [...this.#activeTools.values()];
+        const activeTool = names.length === 0 ? undefined : names.join(", ");
+
+        if (activeTool === this.#status.activeTool) {
+            return;
+        }
+
+        this.#status = { ...this.#status, activeTool };
     }
 
     get status(): AgentStatus {
@@ -147,14 +163,25 @@ export class AgentBridge {
         };
 
         track(pi.on("agent_start", () => {
-            this.#status = { ...this.#status, busy: true, activeTool: undefined };
+            this.#assistantThisRun = false;
+            this.#status = { ...this.#status, busy: true };
+            this.#activeTools.clear();
+            this.#syncActiveTool();
             this.#emit({ kind: "activity", activity: { kind: "start", text: "" } });
         }));
 
-        track(pi.on("agent_settled", () => {
-            this.#status = { ...this.#status, busy: false, activeTool: undefined };
-            const last = this.#status.lastAssistant;
-            this.#emit({ kind: "activity", activity: { kind: "settled", text: last ?? "" } });
+        track(pi.on("agent_settled", (event) => {
+            this.#status = { ...this.#status, busy: false };
+            this.#activeTools.clear();
+            this.#syncActiveTool();
+
+            // A run that produced no new assistant text (aborted, or failed
+            // before the model answered) must not announce the previous answer
+            // as its result: that read a stale reply aloud (BRIDGE-002).
+            const text = this.#assistantThisRun ? this.#status.lastAssistant ?? "" : "";
+
+            this.#assistantThisRun = false;
+            this.#emit({ kind: "activity", activity: { kind: "settled", text } });
         }));
 
         track(pi.on("turn_start", (event) => {
@@ -165,13 +192,36 @@ export class AgentBridge {
             this.#emit({ kind: "turnEnd", turnEnd: { turnIndex: event.turnIndex } });
         }));
 
+        // Pi runs tools in parallel, so a single name cannot represent them: the
+        // first `end` used to clear the field while another tool was still running
+        // (BRIDGE-003).
         track(pi.on("tool_execution_start", (event) => {
             const name = (event as { toolName?: unknown }).toolName;
-            this.#status = { ...this.#status, activeTool: typeof name === "string" ? name : undefined };
+            const id = (event as { toolCallId?: unknown }).toolCallId;
+
+            if (typeof name !== "string") {
+                return;
+            }
+
+            this.#activeTools.set(typeof id === "string" ? id : name, name);
+            this.#syncActiveTool();
         }));
 
-        track(pi.on("tool_execution_end", () => {
-            this.#status = { ...this.#status, activeTool: undefined };
+        track(pi.on("tool_execution_end", (event) => {
+            const id = (event as { toolCallId?: unknown }).toolCallId;
+
+            if (typeof id === "string") {
+                this.#activeTools.delete(id);
+            } else {
+                // No id: fall back to clearing the oldest single entry.
+                const oldest = this.#activeTools.keys().next();
+
+                if (!oldest.done) {
+                    this.#activeTools.delete(oldest.value);
+                }
+            }
+
+            this.#syncActiveTool();
         }));
 
         track(pi.on("message_end", (event) => {
@@ -201,6 +251,7 @@ export class AgentBridge {
             };
 
             if (role === "assistant") {
+                this.#assistantThisRun = true;
                 this.#emit({ kind: "reply", reply: { text } });
             }
         }));
