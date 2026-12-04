@@ -95,13 +95,15 @@ export function functionDeclarations(capabilities: ModelCapabilities): FunctionD
         ask,
         {
             name: "pi_stop",
-            description: "Stop the main Pi agent's current work immediately.",
+            description:
+                "Stop the main Pi agent's current work immediately. "
+                + "Unavailable at the concierge autonomy level.",
             parameters: obj({}),
         },
         {
             name: "voice_sleep",
             description:
-                "Mute the microphone (the model stops hearing the user) until the wake phrase or voice_listen. "
+                "Mute the microphone (the model stops hearing the user) until the wake phrase fires. "
                 + "Call this when the user signals they are done talking "
                 + "(finished, leaving, goodnight, “we can stop”, “that's all”), after one short goodbye.",
             parameters: obj({ reason: { type: "string" } }),
@@ -115,7 +117,7 @@ export function functionDeclarations(capabilities: ModelCapabilities): FunctionD
             name: "voice_approve",
             description:
                 "Answer a pending tool-approval request from Pi. Only use the id you were given when asking "
-                + "the user to approve or deny.",
+                + "the user to approve or deny. Only available when voice approvals are enabled.",
             parameters: obj(
                 {
                     id: { type: "string", description: "The approval request id." },

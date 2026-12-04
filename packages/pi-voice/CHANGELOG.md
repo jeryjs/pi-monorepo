@@ -1,5 +1,43 @@
 # Changelog
 
+## [0.9.0] - 2026-12-04
+
+A full technical-debt pass. No new features; every change closes a
+confirmed defect or a documented debt item from `review/`.
+
+### Fixed
+
+- The package type-checks again: 24 diagnostics to 0, with `@types/node`
+  pinned and a `typecheck` script.
+- Lifecycle: one queue for start/stop/restart, so two changes can no
+  longer overlap; `enabled:false` tears the session down immediately;
+  wake phrase and sensitivity edits reach the running transport; a
+  corrupt config or state file is backed up instead of overwritten.
+- Live transport: one retry epoch covers clean and hard closes, with a
+  cap in both wake and no-wake modes; a binary frame fails loudly;
+  outbox overflow drops a notice rather than a tool result; env
+  credential references are expanded.
+- Audio: the AEC reference is released on the playback clock (per chunk,
+  frame-locked); KWS and ASR reset after a wake and fail closed if they
+  cannot; ffplay respawns on a ladder; the barge-in prefix is kept; the
+  noise floor adapts; an odd PCM byte is carried; the mic probe awaits
+  device release.
+- Bridge: a run with no assistant text no longer announces a stale
+  reply; parallel tools are all tracked; concierge is queue-only;
+  redaction covers Basic/Bearer/Token auth, cookies, quoted JSON with
+  escapes, PEM blocks and connection strings, at every egress.
+- Locking: the lock is written through its exclusive descriptor and
+  refreshed by a heartbeat, so a live owner is never taken over.
+- Packaging: LICENSE and CHANGELOG now ship in the tarball.
+
+### Changed
+
+- `spawnManaged` is overloaded on the stdio tuple and returns
+  `ChildProcessByStdio`, so the child streams are typed honestly.
+- The controller is split into feature folders behind an unchanged
+  `VoiceController` facade.
+
+
 All notable changes to `@jeryjs/pi-voice` are documented here.
 
 Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
@@ -30,7 +68,7 @@ kept piling up after every stop, restart and settings change.
 ### Added
 
 - `test/process.ts`: spawns a real parent → grandchild chain and asserts both are
-  gone after a kill, so this cannot regress silently. 167 checks total.
+  gone after a kill, so this cannot regress silently. 204 checks total.
 
 ## [0.8.3] - 2026-12-02
 

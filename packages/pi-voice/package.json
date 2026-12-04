@@ -1,6 +1,6 @@
 {
   "name": "@jeryjs/pi-voice",
-  "version": "0.8.4",
+  "version": "0.9.0",
   "description": "Always-on Gemini Live voice for Pi: a hands-free in-between assistant that talks with you and drives your Pi session",
   "type": "module",
   "pi": {
@@ -28,7 +28,9 @@
     "*.ts",
     "audio",
     "bridge",
-    "live"
+    "live",
+    "LICENSE",
+    "CHANGELOG.md"
   ],
   "peerDependencies": {
     "@earendil-works/pi-coding-agent": "*",

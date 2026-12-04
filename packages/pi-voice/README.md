@@ -52,7 +52,9 @@ work is needed. It is not a second coding agent — it is the go-between.
 ## Quick start
 
 ```bash
-# from the monorepo root
+# install into Pi (from the monorepo root)
+pi install npm:@jeryjs/pi-voice
+
 /voice          # open the settings screen
 /voice on       # start the voice session
 ```
@@ -671,7 +673,8 @@ test/                     smoke + lifecycle + installer suites
 ## Tests
 
 ```bash
-npm test   # smoke (98) + lifecycle (52) + sherpa (13)
+npm test   # smoke (111) + lifecycle (70) + process (6) + crashlog (4) + sherpa (13)
+npm run typecheck   # tsc --noEmit (manual check, not enforced by anything yet)
 ```
 
 `test/smoke.ts` covers capability filtering, setup shaping, wire protocol, config
