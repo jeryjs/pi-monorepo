@@ -1,17 +1,17 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "https://raw.githubusercontent.com/jeryjs/pi-keyrouter/refs/heads/main/schema.json",
+  "$id": "https://raw.githubusercontent.com/jeryjs/pi-monorepo/refs/heads/main/packages/pi-keyrouter/schema.json",
   "title": "pi-keyrouter configuration",
   "description": "Configuration for pi-keyrouter credential pools. This schema is intended for ~/.pi/agent/pi-keyrouter.json and provides IDE completion, hover documentation, and validation without changing keyrouter's runtime behavior.",
   "type": "object",
   "properties": {
     "$schema": {
       "type": "string",
-      "const": "https://raw.githubusercontent.com/jeryjs/pi-keyrouter/refs/heads/main/schema.json",
-      "default": "https://raw.githubusercontent.com/jeryjs/pi-keyrouter/refs/heads/main/schema.json",
+      "const": "https://raw.githubusercontent.com/jeryjs/pi-monorepo/refs/heads/main/packages/pi-keyrouter/schema.json",
+      "default": "https://raw.githubusercontent.com/jeryjs/pi-monorepo/refs/heads/main/packages/pi-keyrouter/schema.json",
       "description": "Optional JSON Schema reference. Put this property first in ~/.pi/agent/pi-keyrouter.json to enable schema-aware completion and validation in editors that support JSON Schema. keyrouter does not add or migrate this property for existing configurations.",
       "examples": [
-        "https://raw.githubusercontent.com/jeryjs/pi-keyrouter/refs/heads/main/schema.json"
+        "https://raw.githubusercontent.com/jeryjs/pi-monorepo/refs/heads/main/packages/pi-keyrouter/schema.json"
       ]
     },
     "providers": {
@@ -50,7 +50,7 @@
   "additionalProperties": true,
   "examples": [
     {
-      "$schema": "https://raw.githubusercontent.com/jeryjs/pi-keyrouter/refs/heads/main/schema.json",
+      "$schema": "https://raw.githubusercontent.com/jeryjs/pi-monorepo/refs/heads/main/packages/pi-keyrouter/schema.json",
       "providers": [
         {
           "name": "tokenharbor",
@@ -73,7 +73,7 @@
       "notifications": "all"
     },
     {
-      "$schema": "https://raw.githubusercontent.com/jeryjs/pi-keyrouter/refs/heads/main/schema.json",
+      "$schema": "https://raw.githubusercontent.com/jeryjs/pi-monorepo/refs/heads/main/packages/pi-keyrouter/schema.json",
       "providers": [
         {
           "name": "cline",
@@ -106,16 +106,16 @@
   "$defs": {
     "provider": {
       "type": "object",
-      "description": "One provider's credential pool.",
+      "description": "One provider's credential pool. Exactly one of keys or accounts is required, and that choice is what decides which of the fields below are meaningful: the pool is either a list of API keys or a list of OAuth logins, never both.",
       "properties": {
         "name": {
           "type": "string",
           "minLength": 1,
-          "description": "Provider id as pi knows it: a built-in id such as google or anthropic, a models.json id, or an id registered by another extension. Provider ids are matched case-insensitively."
+          "description": "**Both pool kinds.** Provider id as pi knows it: a built-in id such as google or anthropic, a models.json id, or an id registered by another extension. Provider ids are matched case-insensitively."
         },
         "keys": {
           "type": "array",
-          "description": "API keys in this pool. An empty list is allowed so the pool can be filled later with /keyrouter add. Mutually exclusive with accounts.",
+          "description": "**API-key pools only.** API keys in this pool. An empty list is allowed so the pool can be filled later with /keyrouter add. Mutually exclusive with accounts.",
           "items": {
             "$ref": "#/$defs/apiKeyEntry"
           },
@@ -123,7 +123,7 @@
         },
         "accounts": {
           "type": "array",
-          "description": "OAuth logins in this pool. An empty list is allowed so the pool can be filled later with /keyrouter add. Mutually exclusive with keys.",
+          "description": "**OAuth pools only.** OAuth logins in this pool. An empty list is allowed so the pool can be filled later with /keyrouter add. Mutually exclusive with keys.",
           "items": {
             "$ref": "#/$defs/accountEntry"
           },
@@ -135,21 +135,21 @@
             "type": "string"
           },
           "deprecated": true,
-          "description": "Legacy URL substrings. Accepted for backward compatibility but ignored; rotation is keyed by provider id instead."
+          "description": "**Both pool kinds.** Legacy URL substrings. Accepted for backward compatibility but ignored; rotation is keyed by provider id instead."
         },
         "takeoverOAuth": {
           "type": "boolean",
           "default": false,
-          "description": "For a keys pool, inject pooled API keys even when pi already has a stored OAuth login for this provider. Off by default because a runtime API key shadows the stored login. Only applies to keys pools."
+          "description": "**API-key pools only.** Inject pooled API keys even when pi already has a stored OAuth login for this provider. Off by default because a runtime API key shadows the stored login."
         },
         "rotateOnQuota": {
           "type": "boolean",
           "default": true,
-          "description": "For an accounts pool, rotate when an account-level quota or billing error is reported. Defaults to true because separate OAuth accounts are separate subscriptions. Only applies to accounts pools."
+          "description": "**OAuth pools only.** Rotate when an account-level quota or billing error is reported. Defaults to true because separate OAuth accounts are separate subscriptions. A keys pool ignores it: such an error is account-wide, so switching keys cannot lift it."
         },
         "rotationTriggers": {
           "type": "object",
-          "description": "Extra provider-specific error patterns that make this pool rotate. Patterns are JavaScript regular expressions matched case-insensitively against the assistant error message. A custom trigger is explicit opt-in, so it also applies to keys pools.",
+          "description": "**Both pool kinds.** Extra provider-specific error patterns that make this pool rotate. Patterns are JavaScript regular expressions matched case-insensitively against the assistant error message. A custom trigger is explicit opt-in, so it also applies to keys pools.",
           "properties": {
             "rate-limited": {
               "type": "array",
@@ -187,27 +187,28 @@
         "active": {
           "type": "string",
           "minLength": 1,
-          "description": "Name of the entry that was active when the last session ended. keyrouter writes and updates this field so rotation resumes across sessions; leave it out when creating a pool."
+          "description": "**Both pool kinds.** Name of the entry that was active when the last session ended. keyrouter writes and updates this field so rotation resumes across sessions; leave it out when creating a pool."
         },
         "identityPath": {
           "type": "string",
           "minLength": 1,
           "pattern": "^(?!\\s*:)(?![^:]*:\\s*$).+$",
-          "description": "Where this provider's account identity lives inside an OAuth credential. The format is level1 or level1:level2; level1 names a credential field (or dotted path), and level2 is a path into that value after automatic JWT, JSON, or base64 decoding. Examples: refresh, access:email, access:user.email, accountId:sub. Only applies to accounts pools."
+          "description": "**OAuth pools only.** Where this provider's account identity lives inside an OAuth credential. The format is level1 or level1:level2; level1 names a credential field (or dotted path), and level2 is a path into that value after automatic JWT, JSON, or base64 decoding. Examples: refresh, access:email, access:user.email, accountId:sub."
         },
         "sweepRefresh": {
           "type": "boolean",
           "default": false,
-          "description": "Refresh this pool's idle OAuth accounts at session start so their tokens do not remain expired until a request needs one. Opt in per pool. Only applies to accounts pools."
+          "description": "**OAuth pools only.** Refresh this pool's idle OAuth accounts at session start so their tokens do not remain expired until a request needs one. Opt in per pool."
         },
         "leases": {
           "type": "boolean",
           "default": true,
-          "description": "Coordinate this pool with other pi processes through lease files. On by default. Set false to make this provider ignore leases entirely: it neither claims an entry nor skips one claimed by another process, and an OAuth sweep does not take the provider-wide sweep claim. Applies to both pool kinds."
+          "description": "**Both pool kinds.** Coordinate this pool with other pi processes through lease files. On by default. Set false to make this provider ignore leases entirely: it neither claims an entry nor skips one claimed by another process, and an OAuth sweep does not take the provider-wide sweep claim."
         }
       },
       "oneOf": [
         {
+          "description": "An API-key pool: several keys, one installed at a time. The OAuth-only fields are refused here, so a pool cannot be half API keys and half logins.",
           "required": [
             "keys"
           ],
@@ -219,6 +220,7 @@
           }
         },
         {
+          "description": "An OAuth account pool: several stored credentials, one installed at a time. The API-key-only fields are refused here, so a pool cannot be half logins and half API keys.",
           "required": [
             "accounts"
           ],
@@ -331,13 +333,13 @@
         "Advance to the next entry at every turn boundary, spreading usage across the pool.",
         "Choose the available account whose token expires soonest. Accounts pools only; a keys pool degrades to round-robin with a warning.",
         "Choose a uniformly random available entry at each turn boundary.",
-        "Choose the entry whose quota window resets soonest, so the allowance that is about to be discarded is spent first. Needs this pool's quota block and endpoint scope all; without a reading it behaves as round-robin."
+        "Choose the entry whose quota window resets soonest, so the allowance that is about to be discarded is spent first. Needs this pool's quota block, and works on both pool kinds: every entry is read once so the ordering has numbers to compare, after which only the entry in effect is re-read. Without a reading it behaves as round-robin."
       ],
-      "description": "How the next healthy entry is selected at a turn boundary. Failure rotation still happens on top of this setting."
+      "description": "**Both pool kinds.** How the next healthy entry is selected at a turn boundary. Failure rotation still happens on top of this setting. One value is not neutral between the kinds: \"stalest-first\" orders accounts by OAuth token expiry, so a keys pool cannot honour it and falls back to round-robin with a warning."
     },
     "quotaConfig": {
       "type": "object",
-      "description": "Where this pool's quota numbers live and how to read them. Advisory only: a reading never fails a request, it only informs ordering, exhaustion checks and the footer. A pool without this block behaves exactly as before and learns about limits only from errors.",
+      "description": "**Both pool kinds.** Where this pool's quota numbers live and how to read them. Advisory only: a reading never fails a request, it only informs ordering, exhaustion checks and the footer. A pool without this block behaves exactly as before and learns about limits only from errors.",
       "properties": {
         "from": {
           "oneOf": [
@@ -378,7 +380,7 @@
           "type": "string",
           "description": "Footer template. Tokens are {{primary.<field>}}, {{<bucketId>.<field>}} and {{count}}, where field is one of usedPct, bar, remaining, limit, used, resetIn, resetAt, id, unit, kind, exhausted or unlimited. There are no expressions and no conditionals; an unknown token renders as an empty string.",
           "examples": [
-            "{{primary.bar}} {{primary.usedPct}}% · {{primary.resetIn}}"
+            "{{primary.bar}} {{primary.usedPct}}% \u00b7 {{primary.resetIn}}"
           ]
         },
         "footer": {
@@ -435,12 +437,12 @@
             "none"
           ],
           "enumDescriptions": [
-            "Send the pool entry's API key. The default for a keys pool.",
-            "Send the pool entry's OAuth access token. The default for an accounts pool.",
-            "Send the value of the environment variable named by authEnv.",
-            "Send no credential at all, for an endpoint that is public or is authorized by headers alone."
+            "Send the pool entry's API key. API-key pools only, and the default there; it cannot resolve on an accounts pool, where an entry has no key to send.",
+            "Send the pool entry's OAuth access token. OAuth pools only, and the default there; it cannot resolve on an API-key pool, where an entry has no stored credential.",
+            "Send the value of the environment variable named by authEnv. Works on both pool kinds.",
+            "Send no credential at all, for an endpoint that is public or is authorized by headers alone. Works on both pool kinds."
           ],
-          "description": "Which credential the probe sends. Default: key for a keys pool, oauth for an accounts pool — sending the wrong one is a guaranteed 401."
+          "description": "Which credential the probe sends. Default: key for a keys pool, oauth for an accounts pool. The two are exclusive by construction: \"key\" only resolves where entries hold API keys, \"oauth\" only where entries hold a stored credential, and asking for the one this pool cannot supply refuses the probe instead of sending it anonymously."
         },
         "authEnv": {
           "type": "string",
@@ -478,20 +480,7 @@
           "type": "integer",
           "minimum": 0,
           "default": 60000,
-          "description": "How long a reading stays fresh, in milliseconds. One request per entry per TTL, so raising this is the cheapest way to cut cost. 0 always refreshes."
-        },
-        "scope": {
-          "type": "string",
-          "enum": [
-            "active",
-            "all"
-          ],
-          "enumDescriptions": [
-            "Probe only the entry currently in effect: one request, and the cheap mode. quota-first cannot compare entries it has never probed.",
-            "Probe every entry of the pool, which is what quota-first needs but costs one request per entry per TTL."
-          ],
-          "default": "active",
-          "description": "How much of the pool a refresh covers."
+          "description": "How long a reading stays fresh, in milliseconds. 0 always refreshes. Only the entry in effect is refreshed on this TTL, so the pool costs one request per TTL, not one per entry, which makes raising this the cheapest way to cut cost. A \"quota-first\" pool additionally reads each entry ONCE while it still has no reading, because the ordering needs a number to rank; a pool on any other strategy never reads anything but the entry in effect. How much of the pool a pass reads is therefore not configurable. /keyrouter quota --all reads the whole pool on demand."
         }
       },
       "required": [
@@ -501,7 +490,7 @@
     },
     "quotaBucketConfig": {
       "type": "object",
-      "description": "One independent allowance inside a provider: a 5-hour window, a weekly window, a money balance, a daily counter. Each bucket produces its own reading; a bucket whose fields are absent from the document produces none.",
+      "description": "One quota bucket: a single independent allowance inside one provider. Any key that is not one of the properties above is a CUSTOM FIELD: a path to a provider value the status line should be able to print. \"requests\": \"req_used\" beside \"usedPct\" makes {{bucketId.requests}} renderable, so a value no metric uses never needs a new built-in token. The ten names the status line answers as metrics (usedPct, used, limit, remaining, resetAt, id, unit, kind, exhausted, unlimited) keep meaning those metrics - a custom field cannot take one over - and the three that exist only as tokens (bar, resetIn, count) are refused with a warning, so a token always means exactly one thing. A field name that no token could address (anything outside letters, digits, \"-\" and \"_\"), or that collides with a built-in JavaScript object member, is refused with a warning too.",
       "properties": {
         "id": {
           "type": "string",
@@ -624,7 +613,9 @@
       "required": [
         "id"
       ],
-      "additionalProperties": false
+      "additionalProperties": {
+        "$ref": "#/$defs/quotaPath"
+      }
     },
     "quotaPath": {
       "oneOf": [

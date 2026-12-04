@@ -181,6 +181,20 @@ const POOL = (...keys) => ({
 	overloadedCooldownMs: 30_000,
 });
 
+/**
+ * An endpoint-only quota block whose usage URL is `path`.
+ *
+ * The path is a parameter because the fake server answers anything under the usage
+ * route: giving each POOL its own route is what turns "this provider was not
+ * probed" into a count of zero on that route, instead of an inference from a mixed
+ * list of requests.
+ */
+const ENDPOINT_QUOTA = (path) => ({
+	from: ["endpoint"],
+	endpoint: { url: `${BASE}${path}`, ttlMs: 60_000, authFrom: "key" },
+	quotas: [{ id: "requests", primary: true, usedPct: "used_pct", resetAt: "reset_at", resetFormat: "duration" }],
+});
+
 /** An OAuth account pool for `kroauth`, the OAuth-only fixture provider. */
 const ACCOUNTS = (accounts, extra = {}) => ({
 	providers: [{ name: "kroauth", accounts, ...extra }],
@@ -188,6 +202,65 @@ const ACCOUNTS = (accounts, extra = {}) => ({
 	cooldownMs: 60_000,
 	overloadedCooldownMs: 30_000,
 });
+
+/**
+ * A two-entry pool whose two entries are meant to report DIFFERENT readings.
+ *
+ * The probe is per entry while the URL is not, so the readings are scripted by the
+ * plan (`usage.byKey`, see QUOTA_SORT_PLAN) — nothing else can give two rows of one
+ * provider two numbers. `later` is declared FIRST on purpose: pool order and
+ * strategy order then point in opposite directions, which is what makes the sort
+ * (and its absence under another strategy) assertable.
+ */
+const QUOTA_SORT_POOL = (strategy, extra = {}) => ({
+	...POOL(["later", "sk-later"], ["sooner", "sk-sooner"]),
+	providers: [
+		{
+			name: "krtest",
+			strategy,
+			...extra,
+			keys: [
+				{ name: "later", value: "sk-later" },
+				{ name: "sooner", value: "sk-sooner" },
+			],
+			quota: {
+				from: ["endpoint"],
+				// No `scope`: the field no longer exists. How much of a pool is read is the
+				// probe rule now — a `quota-first` pool initialises every entry once, and a
+				// turn otherwise reads only the entry in effect (which is why a case that
+				// needs TWO readings from a `failover` pool asks with `--all`).
+				endpoint: { url: `${BASE}/__quota/usage`, ttlMs: 60_000, authFrom: "key" },
+				quotas: [
+					{
+						id: "requests",
+						primary: true,
+						usedPct: "used_pct",
+						resetAt: "reset_at",
+						resetFormat: "duration",
+					},
+				],
+			},
+		},
+	],
+});
+
+/**
+ * The readings for QUOTA_SORT_POOL: `sooner` resets in an hour and is 90% spent,
+ * `later` resets in two and is 10% spent.
+ *
+ * Both are WINDOWS with a reset instant and neither is spent, so the only thing
+ * that separates them is the reset — which is what `/keyrouter quota` lists by,
+ * whatever the strategy. `later` therefore leads the pool order and trails the
+ * ranked order, which is what makes "sorted" and "pool order" distinguishable.
+ */
+const QUOTA_SORT_PLAN = {
+	default: "ok",
+	text: "PONG",
+	usage: {
+		body: { used_pct: 10, reset_at: "2h0m0s" },
+		byKey: { "sk-sooner": { body: { used_pct: 90, reset_at: "1h0m0s" } } },
+	},
+};
 
 const CONFIGS = {
 	abc: POOL(["A", "sk-a"], ["B", "sk-b"], ["C", "sk-c"]),
@@ -260,6 +333,90 @@ const CONFIGS = {
 	},
 
 	// --- quota wiring (driven over RPC, see runPiRpc) ------------------------
+	// `/keyrouter quota` ranks its rows by reset time (best-first) whenever it has
+	// TWO or more readings an ordering can rank (`isRankableBucket`), and keeps the
+	// pool's own order below that — whatever the STRATEGY. Three configs of the same
+	// pair of entries pin the rule: both readings under `quota-first`, both readings
+	// under `failover` (via `--all`), and a single reading (nothing to compare).
+	"quota-sort-quota-first": QUOTA_SORT_POOL("quota-first"),
+	// `active: "sooner"` puts the entry in effect on the SECOND row, so a table that
+	// kept pool order (later, sooner) is distinguishable from a ranked one
+	// (sooner, later) even when only that entry has a reading.
+	"quota-sort-failover": QUOTA_SORT_POOL("failover", { active: "sooner" }),
+	// ONE rankable reading: `later` is the entry in effect and its probe is scripted
+	// to fail, so it reports nothing and the table has no pair to rank.
+	"quota-one-reading": QUOTA_SORT_POOL("quota-first", { active: "sooner" }),
+	// The REMOVED `quota.endpoint.scope`, deliberately left in this fixture: it is the
+	// DETECTOR for "probing is limited to the entry in effect". Before the removal the
+	// value `"all"` made one pass read BOTH entries; the field is now ignored, so the
+	// pool is read one entry at a time and the case also asserts the migration warning.
+	"quota-scope-leftover": {
+		...POOL(["A", "sk-a"], ["B", "sk-b"]),
+		providers: [
+			{
+				name: "krtest",
+				keys: [
+					{ name: "A", value: "sk-a" },
+					{ name: "B", value: "sk-b" },
+				],
+				quota: {
+					from: ["endpoint"],
+					endpoint: { url: `${BASE}/__quota/usage`, scope: "all", ttlMs: 60_000, authFrom: "key" },
+					quotas: [{ id: "requests", primary: true, usedPct: "used_pct", resetAt: "reset_at", resetFormat: "duration" }],
+				},
+			},
+		],
+	},
+	// Two pools with endpoint quota, each on its OWN usage route. pi runs against
+	// `krtest`, so only its pool may be probed — which the case asserts as a count of
+	// zero on the other route rather than as an absence among mixed requests.
+	"quota-two-pools": {
+		providers: [
+			{
+				name: "krtest",
+				keys: [
+					{ name: "A", value: "sk-a" },
+					{ name: "B", value: "sk-b" },
+				],
+				quota: ENDPOINT_QUOTA("/__quota/usage"),
+			},
+			{
+				name: "kralt",
+				keys: [
+					{ name: "X", value: "sk-alt-x" },
+					{ name: "Y", value: "sk-alt-y" },
+				],
+				quota: ENDPOINT_QUOTA("/__quota/usage/alt"),
+			},
+		],
+		maxRetries: 3,
+		cooldownMs: 60_000,
+		overloadedCooldownMs: 30_000,
+	},
+	// The PROMOTION refresh. `round-robin` walks off A at the first turn boundary and
+	// the entry it lands on (B) is never the entry in effect at a probe PASS — the 429
+	// this case scripts walks the pool on to C before the turn ends — so a reading of B
+	// can only come from the promotion itself. `ttlMs: 0` is "always read": a TTL-gated
+	// pass would otherwise swallow the very read the case is about.
+	"quota-promote-refresh": {
+		...POOL(["A", "sk-a"], ["B", "sk-b"], ["C", "sk-c"]),
+		providers: [
+			{
+				name: "krtest",
+				strategy: "round-robin",
+				keys: [
+					{ name: "A", value: "sk-a" },
+					{ name: "B", value: "sk-b" },
+					{ name: "C", value: "sk-c" },
+				],
+				quota: {
+					from: ["endpoint"],
+					endpoint: { url: `${BASE}/__quota/usage`, ttlMs: 0, authFrom: "key" },
+					quotas: [{ id: "requests", primary: true, usedPct: "used_pct", resetAt: "reset_at", resetFormat: "duration" }],
+				},
+			},
+		],
+	},
 	// A headers-only quota: the reading comes from the response that just
 	// happened, so this pool must make NO separate usage request. The footer is
 	// left at its DEFAULT on purpose: a remaining-only bucket is the shape whose
@@ -292,8 +449,10 @@ const CONFIGS = {
 			},
 		],
 	},
-	// An endpoint-only quota whose usage URL fails. `scope: "all"` makes every
-	// turn_end sweep the whole pool, so a throttle that is not working is loud.
+	// An endpoint-only quota whose usage URL fails. A failing probe stores no
+	// snapshot, so a throttle that is not working turns into one request per turn —
+	// which is what the case measures (at most one attempt per entry, whatever the
+	// number of turns).
 	"quota-endpoint-down": {
 		...POOL(["A", "sk-a"], ["B", "sk-b"], ["C", "sk-c"]),
 		providers: [
@@ -306,7 +465,7 @@ const CONFIGS = {
 				],
 				quota: {
 					from: ["endpoint"],
-					endpoint: { url: `${BASE}/__quota/usage`, scope: "all", ttlMs: 60_000, authFrom: "key" },
+					endpoint: { url: `${BASE}/__quota/usage`, ttlMs: 60_000, authFrom: "key" },
 					quotas: [{ id: "requests", primary: true, usedPct: "used_pct", resetAt: "reset_at" }],
 				},
 			},
@@ -323,7 +482,7 @@ const CONFIGS = {
 				quota: {
 					from: ["headers", "endpoint"],
 					headers: { headerUsed: "x-ratelimit-used-percent" },
-					endpoint: { url: `${BASE}/__quota/usage`, scope: "active", ttlMs: 60_000, authFrom: "key" },
+					endpoint: { url: `${BASE}/__quota/usage`, ttlMs: 60_000, authFrom: "key" },
 					quotas: [
 						{ id: "hdr", primary: true, usedPct: "headerUsed" },
 						{ id: "endpoint_only", usedPct: "ep_used", resetAt: "ep_reset" },
@@ -641,7 +800,21 @@ const joined = (pi) => `${pi.stdout}\n${pi.stderr}`;
 
 /** The quota-probe route the fake server implements (see fake-openai-server.mjs). */
 const QUOTA_USAGE_PATH = "/__quota/usage";
-const usageHits = (log) => log.filter((entry) => entry.path === QUOTA_USAGE_PATH);
+/**
+ * Every usage request the server saw, on ANY path under the route.
+ *
+ * The fake server answers `/__quota/usage/<label>` as well, which is how a case
+ * gives each POOL its own counter — "only the provider in effect is probed" is
+ * otherwise not assertable from one shared path.
+ */
+const usageHits = (log) => log.filter((entry) => entry.path.startsWith(QUOTA_USAGE_PATH));
+/** The usage requests that went to ONE pool's route. */
+const usageHitsFor = (log, path) => log.filter((entry) => entry.path === path);
+/** The inference requests, i.e. the log without the quota-probe route. */
+const chatHits = (log) => log.filter((entry) => !entry.path.startsWith(QUOTA_USAGE_PATH));
+/** The usage requests one pool ENTRY (bearer) produced. */
+const usageHitsForEntry = (log, key) =>
+	log.filter((entry) => entry.path.startsWith(QUOTA_USAGE_PATH) && entry.key === key);
 /** The last NON-EMPTY `ui.setStatus` text for a key, or "" when none was emitted. */
 const lastStatus = (events, statusKey) => {
 	// Shutdown clears the key with `undefined`; that is correct behaviour, not a
@@ -667,6 +840,17 @@ const lastNotify = (events, needle) => {
 	);
 	return hits.length ? hits[hits.length - 1].message : "";
 };
+/**
+ * The entry names of a `/keyrouter quota` table, in the order the table lists them.
+ *
+ * `formatQuotaTable` pads each name into a row, so a name's FIRST occurrence in
+ * the message is its row: ordering the names by that offset is what turns the
+ * table into an assertion about order. The names have to be distinct substrings
+ * of the table, and a case asserts their presence separately — a name that is
+ * missing has no offset and would otherwise sort as if it led the table.
+ */
+const tableRowOrder = (table, names) =>
+	[...names].sort((a, b) => table.indexOf(a) - table.indexOf(b));
 
 // Stored OAuth credential for the fixture provider. Expiry is far in the future
 // so pi never attempts a refresh (and no network is needed).
@@ -1069,35 +1253,41 @@ const cases = [
 	{
 		// WIRING: a FAILING usage endpoint must be retried on the TTL, not once per
 		// turn. With the OLD gate (`shouldProbe` asked "is my snapshot fresh", and a
-		// FAILED probe stores no snapshot) this case sees one sweep per turn —
-		// 3 entries x (1 boot + N turns) hits. The attempt-time gate makes it 3, one
-		// per entry for the whole session. Three 401s drive three turns so the test
-		// has turns to grow with.
+		// FAILED probe stores no snapshot) this case sees one attempt per turn — and
+		// since the probe rule now reads only the entry in effect, an entry that stays
+		// in effect across turns is asked again and again. The attempt-time gate makes
+		// it AT MOST ONCE PER ENTRY for the whole session, however many turns run.
 		name: "quota-endpoint-failure-is-throttled-not-per-turn",
 		config: "quota-endpoint-down",
 		rpc: true,
-		// Wait for the forced session_start sweep (3 entries) before prompting.
-		bootUsageHits: 3,
+		// Wait for the forced session_start pass (the entry in effect) before prompting.
+		bootUsageHits: 1,
 		prompts: ["Reply with exactly: PONG"],
 		plan: { default: { status: 401 }, text: "PONG", usage: { status: 500 } },
 		expect: ({ events, log, trace }) => {
 			const usage = usageHits(log);
 			const turns = events.filter((event) => event.type === "turn_end").length;
 			const failures = trace.filter((line) => line.startsWith("quota ") && line.includes("HTTP 500")).length;
+			const perEntry = new Map();
+			for (const entry of usage) perEntry.set(entry.key, (perEntry.get(entry.key) ?? 0) + 1);
 			return [
 				["the pool walked to another key on the 401s", trace.some((line) => line.startsWith("continue "))],
 				["several turns ran in ONE process", turns >= 3, `turns=${turns}`],
 				[
-					"exactly one usage hit per entry, for the whole session",
-					usage.length === 3,
-					`usage=${usage.length} turns=${turns}`,
+					"at most ONE attempt per pool entry, for the whole session",
+					usage.length <= 3,
+					`usage=${usage.length} turns=${turns} perEntry=${JSON.stringify([...perEntry])}`,
 				],
 				[
 					"...NOT one sweep per turn (the old gate made this grow with turns)",
-					usage.length < 3 * (turns + 1),
+					usage.length < turns + 1,
 					`usage=${usage.length} turns=${turns}`,
 				],
-				["each attempt's failure is reported once", failures === 3, `reported=${failures}`],
+				[
+					"each attempt's failure is reported exactly once",
+					failures === usage.length,
+					`reported=${failures} usage=${usage.length}`,
+				],
 			];
 		},
 	},
@@ -1125,6 +1315,243 @@ const cases = [
 				["the endpoint-only bucket SURVIVED the header capture", /endpoint_only 40%/.test(table), table],
 				["the header bucket carries the FRESH header number", /55%/.test(table), table],
 				["one endpoint probe at boot, none per response", usage.length === 1, `usage=${usage.length}`],
+			];
+		},
+	},
+	{
+		// WIRING: `/keyrouter quota` ranks its rows by reset time — best-first —
+		// whenever at least TWO rows carry a reading an ordering can rank. Section 12 of
+		// the unit suite covers the comparator and `isRankableBucket`; nothing covered
+		// the call site, so the whole sort could have been missing (or, as it used to be,
+		// gated on `strategy === "quota-first"` and therefore absent under every other
+		// strategy) with the suite green.
+		//
+		// This is also the `quota-first` INITIALISATION: every entry has no reading at
+		// session start, so the forced first pass reads BOTH entries (2 requests, the
+		// ordering's raw material). After that a non-active entry is never refreshed —
+		// the per-entry counts asserted below stay at one each through the turn.
+		name: "quota-first-table-lists-rows-best-first",
+		config: "quota-sort-quota-first",
+		rpc: true,
+		// Wait for the forced session_start pass, which initialises both entries.
+		bootUsageHits: 2,
+		prompts: ["Reply with exactly: PONG", "/keyrouter quota"],
+		plan: QUOTA_SORT_PLAN,
+		expect: ({ events, log }) => {
+			const table = lastNotify(events, "keyrouter: quota");
+			const usage = usageHits(log);
+			const order = tableRowOrder(table, ["later", "sooner"]);
+			return [
+				["the first pass read BOTH entries (the quota-first initialisation)", usage.length === 2, `usage=${usage.length}`],
+				[
+					"...once each, and a LATER turn refreshed no non-active entry",
+					usageHitsForEntry(log, "sk-later").length === 1 && usageHitsForEntry(log, "sk-sooner").length === 1,
+					JSON.stringify(usage.map((entry) => entry.key)),
+				],
+				["both rows carry a reading (nothing is missing)", !/no reading yet/.test(table), table],
+				["both entries are listed", order.every((name) => table.includes(name)), table],
+				[
+					"quota-first lists best-first: the soonest-resetting entry leads",
+					order.join() === "sooner,later",
+					order.join(),
+				],
+			];
+		},
+	},
+	{
+		// `/keyrouter quota` sorts whatever the STRATEGY — but only when it has TWO rows
+		// an ordering can rank. A `failover` pool reads just the entry in effect, so its
+		// first reading is the only one it will ever take on its own; the second comes
+		// from `--all`, which is the user explicitly asking for fresh numbers for every
+		// entry (it passes `all: true`, not just `force`). With both readings in hand the
+		// table ranks them even though `failover` has no quota order of its own.
+		name: "quota-all-refreshes-every-entry-and-then-sorts",
+		config: "quota-sort-failover",
+		rpc: true,
+		// The forced session_start pass reads the entry in effect (`sooner`), only.
+		bootUsageHits: 1,
+		prompts: ["/keyrouter quota --all"],
+		plan: QUOTA_SORT_PLAN,
+		expect: ({ events, log }) => {
+			const table = lastNotify(events, "keyrouter: quota");
+			const order = tableRowOrder(table, ["later", "sooner"]);
+			return [
+				[
+					"--all read the entry that is NOT in effect (`later`) exactly once",
+					usageHitsForEntry(log, "sk-later").length === 1,
+					JSON.stringify(usageHits(log).map((entry) => entry.key)),
+				],
+				["both rows carry a reading", !/no reading yet/.test(table), table],
+				[
+					"failover does not keep pool order when two rows are rankable: best-first",
+					order.join() === "sooner,later",
+					order.join(),
+				],
+			];
+		},
+	},
+	{
+		// The BOUNDARY of that rule: with FEWER than two rankable readings the pool's
+		// order stands. Ranking one row past rows there is nothing to compare it against
+		// would read as a preference the pool never expressed. `sooner` is the entry in
+		// effect and the only row with a reading, so a table that sorted anyway would
+		// float it to the top — exactly what must not happen.
+		name: "one-rankable-reading-keeps-pool-order",
+		config: "quota-one-reading",
+		rpc: true,
+		// The `quota-first` initialisation reads both entries once, even though one of
+		// them fails: the initialisation is a pass, not a success.
+		bootUsageHits: 2,
+		prompts: ["Reply with exactly: PONG", "/keyrouter quota"],
+		plan: {
+			default: "ok",
+			text: "PONG",
+			usage: { body: { used_pct: 10, reset_at: "2h0m0s" }, byKey: { "sk-later": 500 } },
+		},
+		expect: ({ events }) => {
+			const table = lastNotify(events, "keyrouter: quota");
+			const order = tableRowOrder(table, ["later", "sooner"]);
+			return [
+				["the failing entry reports no reading", /later\s+ERR: HTTP 500/.test(table), table],
+				["the other row has the only reading there is", /sooner\s+█|sooner\s+░/.test(table), table],
+				[
+					"pool order stands — a lone reading is not floated above an unreadable row",
+					order.join() === "later,sooner",
+					order.join(),
+				],
+			];
+		},
+	},
+	{
+		// CONTROL for the case above, on the shape the new probe rule actually
+		// produces: a `failover` pool reads ONE entry (the one in effect), so after a
+		// session and a turn there is a single reading and the table must keep the
+		// POOL's order. Without the "two rankable readings" threshold the sort would
+		// float that one reading above the entry it cannot be compared to — the reading
+		// here belongs to `sooner`, the SECOND row, so the two orders differ.
+		name: "failover-pool-reads-one-entry-and-keeps-pool-order",
+		config: "quota-sort-failover",
+		rpc: true,
+		bootUsageHits: 1,
+		prompts: ["Reply with exactly: PONG", "/keyrouter quota"],
+		plan: QUOTA_SORT_PLAN,
+		expect: ({ events, log }) => {
+			const table = lastNotify(events, "keyrouter: quota");
+			const usage = usageHits(log);
+			const order = tableRowOrder(table, ["later", "sooner"]);
+			return [
+				[
+					"the entry in effect was read, and only it",
+					usage.length === 1 && usage[0].key === "sk-sooner",
+					JSON.stringify(usage.map((entry) => entry.key)),
+				],
+				["the other entry has no reading", /later\s+no reading yet/.test(table), table],
+				["both entries are listed", order.every((name) => table.includes(name)), table],
+				[
+					"pool order stands (one reading is not an order)",
+					order.join() === "later,sooner",
+					order.join(),
+				],
+			];
+		},
+	},
+	{
+		// PROBE TARGETS (failover): one turn probes the entry in effect and nothing
+		// else, so the rest of the pool has no reading. The fixture still carries the
+		// REMOVED `quota.endpoint.scope: "all"` on purpose — under the old field that
+		// value made one pass read every entry, which is precisely the behaviour this
+		// case measures the absence of. The migration warning is asserted here too: ONE
+		// line, once per session.
+		name: "probe-targets-limited-to-the-entry-in-effect",
+		config: "quota-scope-leftover",
+		rpc: true,
+		bootUsageHits: 1,
+		prompts: ["Reply with exactly: PONG", "/keyrouter quota"],
+		plan: QUOTA_SORT_PLAN,
+		expect: ({ events, log, trace }) => {
+			const table = lastNotify(events, "keyrouter: quota");
+			const usage = usageHits(log);
+			const migration = trace.filter((line) => line.includes("quota.endpoint.scope"));
+			return [
+				[
+					"exactly ONE usage request for the whole session (the entry in effect)",
+					usage.length === 1 && usage[0].key === "sk-a",
+					JSON.stringify(usage.map((entry) => entry.key)),
+				],
+				["the other entry has no reading", /B\s+no reading yet/.test(table), table],
+				[
+					"the removed field is reported exactly once, by name",
+					migration.length === 1 && migration[0].includes("removed"),
+					trace.filter((line) => line.startsWith("config warning")).join(" | "),
+				],
+			];
+		},
+	},
+	{
+		// A pool whose provider is NOT in effect is not probed at all: its reading could
+		// only ever be spent on ordering a pool nothing is using. Two pools, two usage
+		// routes, pi running against `krtest` — so "not probed" is a count of ZERO on
+		// the other pool's route.
+		name: "non-active-provider-is-not-probed",
+		config: "quota-two-pools",
+		rpc: true,
+		bootUsageHits: 1,
+		prompts: ["Reply with exactly: PONG", "/keyrouter quota"],
+		plan: QUOTA_SORT_PLAN,
+		expect: ({ log, trace }) => {
+			const own = usageHitsFor(log, QUOTA_USAGE_PATH);
+			const other = usageHitsFor(log, `${QUOTA_USAGE_PATH}/alt`);
+			return [
+				[
+					"the provider in effect was probed (its entry, once)",
+					own.length === 1,
+					JSON.stringify(own.map((entry) => entry.key)),
+				],
+				["the OTHER pool made no usage request at all", other.length === 0, JSON.stringify(other)],
+				[
+					"...and no probe of it was even attempted",
+					!trace.some((line) => line.startsWith("quota kralt")),
+					trace.filter((line) => line.startsWith("quota ")).join(" | "),
+				],
+			];
+		},
+	},
+	{
+		// PROMOTE-THEN-REFRESH: the entry a strategy was just promoted onto is read (not
+		// awaited) so the ordering stops deciding with a number from before the
+		// promotion. `round-robin` makes that observable: it walks A -> B at the first
+		// turn boundary, and B is never the entry in effect at a probe PASS (the scripted
+		// 429 walks the pool on to C before the turn ends), so a usage request carrying
+		// B's key can only be the promotion's.
+		name: "promoted-entry-is-refreshed",
+		config: "quota-promote-refresh",
+		rpc: true,
+		prompts: ["Reply with exactly: PONG"],
+		plan: {
+			byKey: { "sk-b": 429 },
+			default: "ok",
+			text: "PONG",
+			usage: { status: 200, body: { used_pct: 10, reset_at: "1h0m0s" } },
+		},
+		expect: ({ log, trace }) => {
+			const promoted = usageHitsForEntry(log, "sk-b");
+			const chats = chatHits(log);
+			return [
+				[
+					"the pool advanced A -> B at the turn boundary",
+					traceHas(trace, "advance krtest A -> B"),
+					trace.filter((line) => line.startsWith("advance")).join(" | "),
+				],
+				[
+					"B served the request (the promotion took effect)",
+					chats[0]?.key === "sk-b",
+					JSON.stringify(chats.map((entry) => entry.key)),
+				],
+				[
+					"the promoted entry got a quota read of its own (once)",
+					promoted.length === 1 && promoted[0].status === 200,
+					JSON.stringify(usageHits(log).map((entry) => `${entry.key}:${entry.status}`)),
+				],
 			];
 		},
 	},
@@ -1194,6 +1621,27 @@ async function prepareFixture() {
 					{
 						id: "fake-gpt",
 						name: "Fake GPT",
+						reasoning: false,
+						input: ["text"],
+						cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+						contextWindow: 128000,
+						maxTokens: 1024,
+					},
+				],
+			},
+			// A SECOND registered provider, so a config can hold a pool for a provider
+			// that is not the one in effect — which is what makes "the pool of a provider
+			// that is not current is not probed" assertable at all (an unregistered name
+			// is dropped by keyrouter before any probing could be considered).
+			kralt: {
+				name: "KR Alt (fake-openai-server)",
+				baseUrl: `${BASE}/v1`,
+				api: "openai-completions",
+				apiKey: BASELINE_KEY,
+				models: [
+					{
+						id: "fake-gpt",
+						name: "Fake GPT (alt)",
 						reasoning: false,
 						input: ["text"],
 						cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },

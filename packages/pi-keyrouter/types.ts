@@ -329,6 +329,13 @@ export type QuotaResetFormat =
  */
 export type QuotaPath = string | readonly string[];
 
+/**
+ * A value carried through from the provider's own document by a bucket's
+ * `fields` map, for display only. Deliberately not a metric: nothing orders,
+ * benches or merges by it, so it may be any shape a status line can print.
+ */
+export type QuotaFieldValue = string | number | boolean | ReadonlyArray<string | number>;
+
 /** One quota bucket: a single independent allowance inside one provider. */
 export interface QuotaBucketConfig {
 	/** Stable id, referenced by `status` templates and `primary`. */
@@ -367,6 +374,22 @@ export interface QuotaBucketConfig {
 	 * `currency`, Gemini's `buckets` keyed by `modelId`.
 	 */
 	pick?: Record<string, string | number>;
+	/**
+	 * Extra provider values to carry through to the status line, collected by the
+	 * loader from every bucket key it does not read itself. Not written by hand:
+	 * a bucket declares `"requests": "req_used"` beside `"usedPct"`, and it
+	 * arrives here as `fields.requests`.
+	 *
+	 * This is the escape hatch that keeps the config surface closed: a value the
+	 * template needs that no metric uses is declared in place instead of forcing a
+	 * new built-in token per provider. There is no list of allowed names — nothing
+	 * between the declaration and `{{bucket.name}}` is provider-aware.
+	 *
+	 * The one exception is a name the renderer already answers (see
+	 * `QuotaBucket.fields`); declaring one of those is refused with a warning,
+	 * because a template token has to mean exactly one thing.
+	 */
+	fields?: Record<string, QuotaPath>;
 }
 
 /** Credential interpolation context available in URLs, headers and bodies. */
@@ -404,12 +427,6 @@ export interface QuotaEndpointConfig {
 	timeoutMs?: number;
 	/** Default 60_000. How long a snapshot stays fresh. */
 	ttlMs?: number;
-	/**
-	 * "active" (default) probes only the entry currently in effect — one request.
-	 * "all" sweeps the whole pool, which is what `quota-first` ordering needs but
-	 * costs one request per entry (see the README's cost note).
-	 */
-	scope?: "active" | "all";
 }
 
 /** A complete quota description for one pool. */
@@ -453,6 +470,16 @@ export interface QuotaBucket {
 	resetAt?: number;
 	unlimited?: boolean;
 	exhausted?: boolean;
+	/**
+	 * Values declared with `fields`, already reduced to printable scalars.
+	 *
+	 * A name is ABSENT when the document had nothing usable at it — never
+	 * present-but-empty — so a template can tell "the provider did not report
+	 * this" from "the provider reported zero". Reserved names the renderer answers
+	 * itself (`usedPct`, `bar`, `used`, `limit`, `remaining`, `resetIn`, `resetAt`,
+	 * `id`, `unit`, `kind`, `exhausted`, `unlimited`, `count`) never appear here.
+	 */
+	fields?: Record<string, QuotaFieldValue>;
 }
 
 /** A normalized reading of every bucket this pool knows about. */

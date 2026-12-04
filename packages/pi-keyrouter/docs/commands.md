@@ -139,17 +139,25 @@ per entry, in the shape `status` uses, with the active entry marked `▶`:
 /keyrouter quota                  → 🔑 keyrouter: quota
                                     anthropic (oauth)
                                     ▶ personal █████████░░░░░  62%  seven_day 41%  resets in 3h12m  [headers]
-                                      work     ██░░░░░░░░░░░░  14%  seven_day 9%  resets in 6d4h  (stale)  [endpoint]
+                                      work     ██░░░░░░░░░░░░  14%  seven_day 9%  resets in 6d4h  [endpoint]
                                       spare    ERR: HTTP 401
                                     cached readings only — /keyrouter quota --all fetches fresh ones.
 ```
 
 It is read-only: nothing is rotated, installed or probed, and a pool with a failed probe names the
-reason on its own line. A reading older than the pool's TTL is still shown — it is the last thing the
-provider said — but it is marked `(stale)`, so an hours-old percentage cannot read as a live one; only
-an endpoint reading can go stale, because a header reading describes the response that just happened.
-`[headers]` or `[endpoint]` says which source produced the row's headline reading, which for a pool
-reading both sources is the most recent one. `--all` is the one form that spends requests: it probes
+reason on its own line. A cached row is shown exactly as the provider last reported it, with no age
+marker — but only the entry in effect is kept fresh, so a non-active row can be hours old. That is the
+number the ordering ranks on: a promoted entry can turn out emptier than its row said, which surfaces
+as a 429 and rotates the pool, like any other limit. `[headers]` or `[endpoint]` says which source
+produced the row's headline reading, which for a pool
+reading both sources is the most recent one. Rows are listed best-first by reset time whenever at
+least two of them carry a reading that can be ranked — soonest-resetting entry first, then by
+fullness, then balances by size — and below that the table keeps the pool's own order, the one
+`failover` rotates in. It is a ranking and not a prediction: the table cannot see cooldowns, overloads
+or leases, and a tie keeps pool order. Because a row's place is a preference order and no longer a
+position, it does not line up with the numbered `/keyrouter account <index>` operands, which still
+count entries in config order; `▶` marks the entry in effect.
+`--all` is the one form that spends requests: it probes
 every entry of every pool that has an `endpoint` source — not only the pool you named, since the name
 filters the output — and **waits** for the result, which is what to do before trusting an ordering
 decision rather than a cached number. Naming a pool filters the output; a pool without a `quota` block,

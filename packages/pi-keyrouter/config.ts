@@ -16,7 +16,7 @@
 // Existing configuration files do not need it and are never migrated.
 // Schema — API-key pool:
 // {
-//   "$schema": "https://raw.githubusercontent.com/jeryjs/pi-keyrouter/refs/heads/main/schema.json",
+//   "$schema": "https://raw.githubusercontent.com/jeryjs/pi-monorepo/refs/heads/main/packages/pi-keyrouter/schema.json",
 //   "providers": [
 //     {
 //       "name": "google",
@@ -987,28 +987,6 @@ export const STRATEGIES: ReadonlySet<string> = new Set([
 ]);
 
 /**
- * True when a `quota` block can only ever read ONE entry: the endpoint is its
- * sole source and that endpoint keeps the default `scope: "active"`.
- *
- * `pickQuotaFirst` ranks an entry with no reading last (an unknown allowance is
- * not urgent), so in this shape the entry that was probed — the one in effect —
- * keeps winning and the pool never spreads. A `headers` source reads the
- * response of whatever request is already being made, so a block with one is
- * never blind, and `scope: "all"` sweeps the pool by definition.
- */
-function quotaFirstSeesOneEntry(quota: QuotaConfig | undefined): boolean {
-	if (quota === undefined) return false;
-	// `from` is normalized to a list, but the type allows the single-value form.
-	const sources = typeof quota.from === "string" ? [quota.from] : quota.from;
-	if (sources.length !== 1 || sources[0] !== "endpoint") return false;
-	// `normalizeQuota` drops the source when the endpoint cannot produce a request,
-	// so this only fires for a hand-built block — where nothing is probed at all and
-	// "scope is active" would be the wrong thing to say.
-	if (quota.endpoint === undefined) return false;
-	return quota.endpoint.scope !== "all";
-}
-
-/**
  * Resolve a pool's `strategy`. The default is "failover" — the historical
  * behavior — so an absent or mistyped value never changes rotation for a pool
  * whose owner did not ask for it. `stalest-first` orders accounts by token
@@ -1020,19 +998,13 @@ function quotaFirstSeesOneEntry(quota: QuotaConfig | undefined): boolean {
  * objection never applies to it. What it needs instead is a `quota` block, so
  * `opts.hasQuota` is what gates it; a pool without one degrades to
  * "round-robin" for the same reason as above: the requested ordering cannot be
- * computed, so spread the load instead.
+ * computed, so spread the load instead. A block is also SUFFICIENT: the probe
+ * rule reads every entry once before it settles into refreshing only the entry
+ * in effect (see `refreshQuota`), so the ordering is never left comparing one
+ * number against nothing.
  *
- * A block is necessary but not sufficient: the ordering compares entries, so it
- * needs a reading for EVERY entry. When the block reads the endpoint only and
- * that endpoint keeps the default `scope: "active"`, just the entry in effect is
- * ever probed — the rest rank last for want of a reading, which pins the pool to
- * that one entry. That configuration is NOT degraded here: it is legal, and
- * widening the scope costs one request per entry, so a pool may well sit on it
- * while its owner decides. It warns instead, because the strategy quietly doing
- * the opposite of its purpose is not something a user can be left to discover.
- *
- * `opts.quota` is the block itself, carried so the warning above can read its
- * sources; `opts.hasQuota` stays for callers that only know presence.
+ * `opts.quota` is the block itself, for callers that hold it: its presence
+ * answers the same question as `opts.hasQuota`, and an explicit `false` wins.
  */
 export function normalizeStrategy(
 	raw: unknown,
@@ -1057,11 +1029,6 @@ export function normalizeStrategy(
 				`"${poolName}": "quota-first" orders entries by a quota reading, but this pool declares no "quota" block — using "round-robin".`,
 			);
 			return "round-robin";
-		}
-		if (raw === "quota-first" && quotaFirstSeesOneEntry(opts?.quota)) {
-			warnings.push(
-				`"${poolName}": "quota-first" orders entries by a quota reading, but "quota.endpoint.scope" is "active", so only the entry in effect is ever probed and every other entry ranks last without a reading — set "quota.endpoint.scope" to "all", or read the "headers" source, to order the whole pool.`,
-			);
 		}
 		return raw as RotationStrategy;
 	}
@@ -1152,7 +1119,6 @@ const QUOTA_RESET_FORMATS: ReadonlySet<string> = new Set([
 const QUOTA_SCALES: ReadonlySet<string> = new Set(["ratio", "percent"]);
 const QUOTA_METHODS: ReadonlySet<string> = new Set(["GET", "POST"]);
 const QUOTA_AUTH_FROM: ReadonlySet<string> = new Set(["key", "oauth", "env", "none"]);
-const QUOTA_SCOPES: ReadonlySet<string> = new Set(["active", "all"]);
 
 /** The bucket fields that hold a path into a document or a header map. */
 const QUOTA_PATH_FIELDS = [
@@ -1166,6 +1132,62 @@ const QUOTA_PATH_FIELDS = [
 ] as const;
 
 /**
+ * Template tokens the renderer answers itself, so a custom `fields` name may not
+ * take one over. A token has to mean exactly one thing: if `fields.usedPct` were
+ * allowed, `{{primary.usedPct}}` would sometimes be a metric and sometimes a
+ * provider number, and neither the user nor the ordering code could tell which.
+ * Kept beside `quota.ts`'s reader rather than derived from it, because this is the
+ * list a CONFIG is judged against and it must be readable without following a
+ * switch statement.
+ */
+const RESERVED_QUOTA_FIELDS: ReadonlySet<string> = new Set([
+	"usedPct",
+	"bar",
+	"used",
+	"limit",
+	"remaining",
+	"resetIn",
+	"resetAt",
+	"id",
+	"unit",
+	"kind",
+	"exhausted",
+	"unlimited",
+	"count",
+]);
+
+/**
+ * The bucket keys this loader reads itself. Everything else is a custom field.
+ *
+ * Kept as one set so the rule is invisible where it matters: a bucket key the
+ * loader does not recognise is a value to carry to the status line, not a
+ * mistake. That is what lets `"requests": "req_used"` sit beside `"usedPct"`
+ * and be rendered as `{{free.requests}}` without the loader knowing the word
+ * `requests` at all.
+ */
+/**
+ * The names a status token can address.
+ *
+ * A token is matched by the renderer's `[A-Za-z0-9_.-]+` and split on its FIRST
+ * dot, so a name outside this alphabet is unreachable, and one containing a dot is
+ * read as `bucket id` + `field` — the same spelling a dotted bucket id uses.
+ * Refusing both at load is the difference between a warning now and a token that
+ * silently never renders.
+ */
+const QUOTA_FIELD_NAME = /^[A-Za-z0-9_-]+$/;
+
+const KNOWN_QUOTA_BUCKET_KEYS: ReadonlySet<string> = new Set([
+	...QUOTA_PATH_FIELDS,
+	"id",
+	"primary",
+	"kind",
+	"unit",
+	"resetFormat",
+	"scale",
+	"pick",
+]);
+
+/**
  * Longest probe a config may ask for. A probe that outlives the turn it was
  * started for is a leaked socket and nothing else, so the cap is enforced here
  * rather than trusted to the user's number.
@@ -1173,13 +1195,64 @@ const QUOTA_PATH_FIELDS = [
 const MAX_QUOTA_TIMEOUT_MS = 60_000;
 
 /**
+ * Collect a bucket's custom fields: every key the loader does not read itself.
+ *
+ * `"requests": "req_used"` and `"models": "models"` become custom fields without
+ * the loader knowing either word — the config declaration and the template token
+ * share one name, and nothing in between is provider-aware. Paths are validated
+ * exactly like a metric's (same grammar, same fallback list), because the same
+ * walker reads them.
+ *
+ * Two refusals, both with a warning, because each would make a token ambiguous:
+ * a name the renderer already answers (see `RESERVED_QUOTA_FIELDS`), and a value
+ * that is not a path. A name whose path merely resolves to nothing is NOT an
+ * error — the provider may simply not report it in this response.
+ */
+function normalizeQuotaFields(
+	entry: Record<string, unknown>,
+	where: string,
+	poolName: string,
+	warnings: string[],
+): Record<string, QuotaPath> | undefined {
+	const fields: Record<string, QuotaPath> = {};
+	for (const [name, raw] of Object.entries(entry)) {
+		if (KNOWN_QUOTA_BUCKET_KEYS.has(name)) continue;
+		if (name.trim() === "") {
+			warnings.push(`"${poolName}": "${where}" has a field with an empty name — ignored.`);
+			continue;
+		}
+		if (!QUOTA_FIELD_NAME.test(name)) {
+			warnings.push(
+				`"${poolName}": "${where}.${name}" can never be written as a status token (use letters, digits, "-" and "_"; a dot is read as the bucket separator) — ignored.`,
+			);
+			continue;
+		}
+		if (name in Object.prototype) {
+			warnings.push(
+				`"${poolName}": "${where}.${name}" collides with a built-in JavaScript object member, so it could never be read back — ignored.`,
+			);
+			continue;
+		}
+		if (RESERVED_QUOTA_FIELDS.has(name)) {
+			warnings.push(
+				`"${poolName}": "${where}.${name}" is a token the status line already answers — ignored, the built-in wins.`,
+			);
+			continue;
+		}
+		const path = normalizeQuotaPath(raw, `${where}.${name}`, poolName, warnings);
+		if (path !== undefined) fields[name] = path;
+	}
+	return Object.keys(fields).length > 0 ? fields : undefined;
+}
+
+/**
  * Validate one closed enum field of a quota block.
  *
  * An invalid value is OMITTED rather than fatal: every one of these fields has a
  * documented default that the reader applies for an absent value (`kind`
- * "window", `resetFormat` "auto", `method` "GET", `scope` "active", `unit` and
- * `authFrom` derived from the pool), so a typo costs the user one behavior
- * instead of the whole pool's usage numbers.
+ * "window", `resetFormat` "auto", `method` "GET", `unit` and `authFrom`
+ * derived from the pool), so a typo costs the user one behavior instead of the
+ * whole pool's usage numbers.
  */
 function quotaEnum<T extends string>(
 	value: unknown,
@@ -1344,14 +1417,16 @@ function normalizeQuotaEndpoint(
 		warnings,
 	);
 	if (authFrom !== undefined) endpoint.authFrom = authFrom;
-	const scope = quotaEnum<"active" | "all">(
-		input.scope,
-		"quota.endpoint.scope",
-		QUOTA_SCOPES,
-		poolName,
-		warnings,
-	);
-	if (scope !== undefined) endpoint.scope = scope;
+	// `scope` is gone: how much of a pool is read is no longer configuration, it is
+	// the probe rule itself — every entry once, then only the entry in effect (see
+	// `refreshQuota` in index.ts). Users wrote it, so a pool that still carries one
+	// is TOLD the field does nothing instead of being left with a knob that no
+	// longer turns; nothing else about the block changes.
+	if (input.scope !== undefined) {
+		warnings.push(
+			`"${poolName}": "quota.endpoint.scope" was removed and is ignored — every entry of the pool is now read once, and only the entry in effect is refreshed after that.`,
+		);
+	}
 
 	if (input.authEnv !== undefined) {
 		if (typeof input.authEnv === "string" && input.authEnv.trim()) {
@@ -1574,6 +1649,9 @@ export function normalizeQuota(
 
 		const pick = normalizeQuotaPick(entry.pick, `${where}.pick`, poolName, warnings);
 		if (pick !== undefined) bucket.pick = pick;
+
+		const fields = normalizeQuotaFields(entry, where, poolName, warnings);
+		if (fields !== undefined) bucket.fields = fields;
 
 		if (
 			bucket.used === undefined &&

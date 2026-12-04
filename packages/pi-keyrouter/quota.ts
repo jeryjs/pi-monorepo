@@ -26,6 +26,7 @@ import type {
 	QuotaBucket,
 	QuotaBucketConfig,
 	QuotaConfig,
+	QuotaFieldValue,
 	QuotaPath,
 	QuotaResetFormat,
 	QuotaSnapshot,
@@ -60,15 +61,9 @@ export interface QuotaRow {
 	/** Whether this entry is the one currently in effect. */
 	active: boolean;
 	/** Latest reading, when one exists. */
-	 snapshot?: QuotaSnapshot | undefined;
+	snapshot?: QuotaSnapshot | undefined;
 	/** Why the last probe produced nothing, when it failed. */
 	error?: string | undefined;
-	/**
-	 * Whether the reading is older than the pool's TTL. A stale reading is still
-	 * shown — it is the last thing the provider told us — but it is marked, because
-	 * an unmarked number that is hours old reads as a live one.
-	 */
-	stale?: boolean | undefined;
 }
 
 /**
@@ -143,6 +138,12 @@ export function splitPath(path: string): string[] {
  */
 export function pickElement(value: unknown, pick: Record<string, string | number> | undefined): unknown {
 	if (!pick || !Array.isArray(value)) return value;
+	// `pick` narrows an array of OBJECTS by property equality. An array holding no
+	// object at all cannot be narrowed by it, so it is returned whole rather than
+	// lost: a metric path pointing at such an array is rejected downstream by
+	// `toNumber` anyway, while a custom `fields` path - a list of model ids, say -
+	// needs the array itself and would otherwise become a silent miss.
+	if (!value.some((element) => element !== null && typeof element === "object")) return value;
 	return value.find((element) =>
 		element !== null &&
 		typeof element === "object" &&
@@ -339,6 +340,12 @@ export function readBucket(
 		return undefined;
 	}
 
+	// Custom fields ride along with a reading; they never ARE one. A bucket whose
+	// metrics resolved nothing is dropped above even if `fields` would have
+	// printed something, so a bucket can never enter the snapshot carrying only
+	// decoration for a reading nobody took.
+	const fields = readFields(bucket.fields, root, pick);
+
 	return {
 		id: bucket.id,
 		kind,
@@ -350,7 +357,73 @@ export function readBucket(
 		...(resetAt !== undefined ? { resetAt } : {}),
 		...(unlimited ? { unlimited: true } : {}),
 		...(exhausted ? { exhausted: true } : {}),
+		...(fields !== undefined ? { fields } : {}),
 	};
+}
+
+/**
+ * Read a bucket's `fields` map.
+ *
+ * Returns `undefined` when nothing resolved, so the bucket carries no empty map:
+ * an absent field and a field that resolved to nothing are the same thing to a
+ * template, and `renderToken` already treats them identically.
+ */
+function readFields(
+	paths: Record<string, QuotaPath> | undefined,
+	root: unknown,
+	pick: Record<string, string | number> | undefined,
+): Record<string, QuotaFieldValue> | undefined {
+	if (!paths) return undefined;
+	const fields: Record<string, QuotaFieldValue> = {};
+	let any = false;
+	for (const [name, path] of Object.entries(paths)) {
+		const value = toFieldValue(resolveMetric(root, path, pick));
+		if (value === undefined) continue;
+		fields[name] = value;
+		any = true;
+	}
+	return any ? fields : undefined;
+}
+
+/**
+ * Coerce a document value into something a template can print.
+ *
+ * Only shapes with an obvious rendering survive: scalars, and arrays of scalars.
+ * An object, a `null` or a non-finite number is dropped rather than stringified,
+ * so no template can dump raw JSON into the footer. An array whose every element
+ * was unprintable is likewise a miss rather than an empty list — "we could not
+ * read this" and "the provider sent an empty list" are different answers, and
+ * only the second is worth printing as nothing.
+ */
+export function toFieldValue(value: unknown): QuotaFieldValue | undefined {
+	if (typeof value === "string") return value;
+	if (typeof value === "boolean") return value;
+	if (typeof value === "number") return Number.isFinite(value) ? value : undefined;
+	if (Array.isArray(value)) {
+		const items: (string | number)[] = [];
+		for (const item of value) {
+			if (typeof item === "string") items.push(item);
+			else if (typeof item === "number" && Number.isFinite(item)) items.push(item);
+		}
+		return items.length === 0 && value.length > 0 ? undefined : items;
+	}
+	return undefined;
+}
+
+/** Render a custom field for a status line. Arrays join with ", ". */
+export function formatFieldValue(value: QuotaFieldValue): string {
+	// Scalars are checked before the array branch on purpose: `Array.isArray` does
+	// not narrow a `readonly` array, so testing it first would leave the union
+	// unresolved here and force a cast.
+	if (typeof value === "boolean") return value ? "true" : "false";
+	if (typeof value === "string" || typeof value === "number") return formatScalar(value);
+	return value.map(formatScalar).join(", ");
+}
+
+/** One scalar of a custom field: integers verbatim, fractions rounded to 2 decimals. */
+function formatScalar(value: string | number): string {
+	if (typeof value === "string") return value;
+	return Number.isInteger(value) ? String(value) : String(Math.round(value * 100) / 100);
 }
 
 /** Apply `scale` (or the unit's default) to a raw percentage/ratio. */
@@ -380,6 +453,11 @@ export function derivedExhausted(
 	limit: number | undefined,
 	remaining: number | undefined,
 ): boolean {
+	// `limit` is deliberately not consulted: a limit of 0 usually means "no cap
+	// configured" rather than "nothing allowed", and treating it as spent benched
+	// healthy credentials. It stays in the signature because the reading's limit is
+	// what a caller naturally has to hand.
+	void limit;
 	if (usedPct !== undefined && usedPct >= 100) return true;
 	if (remaining !== undefined && remaining <= 0) return true;
 	return false;
@@ -511,6 +589,50 @@ function assembleSnapshot(
 		source,
 		fetchedAt: now,
 	};
+}
+
+/**
+ * Whether a reading says this allowance is spent.
+ *
+ * The ONE definition, because getting it wrong in any copy benches a healthy
+ * credential: `unlimited` outranks every numeric signal, since providers report
+ * the flag beside legacy fields that read as exhausted (Copilot's
+ * `premium_interactions` does exactly that). `exhausted` is authoritative when
+ * present; otherwise a percentage at 100 or nothing remaining will do.
+ *
+ * Not used by `exhaustionDeadline`, which deliberately demands an explicit
+ * `exhausted` AND a known reset instant before it removes an entry — a policy
+ * this predicate cannot express.
+ */
+export function isBucketSpent(bucket: QuotaBucket | undefined): boolean {
+	if (!bucket) return false;
+	if (bucket.unlimited === true) return false;
+	// The numeric rule is `derivedExhausted` - the same function that DECIDED the
+	// flag at read time - instead of a second copy of the comparisons, so the two
+	// cannot drift apart and disagree about a credential.
+	return bucket.exhausted === true || derivedExhausted(bucket.usedPct, bucket.limit, bucket.remaining);
+}
+
+/**
+ * Whether a reading is something an ordering can actually rank.
+ *
+ * The one definition, because two callers ask this question and a disagreement
+ * between them would show a table in an order the picker would never take: the
+ * quota table decides with it whether it has an order to show at all, and
+ * `compareQuotaUrgency` (rotation.ts) delegates its tiers to it.
+ *
+ *   - a spent allowance cannot be ranked: there is nothing left to spend;
+ *   - a `balance` is ranked by what is left, so it needs `remaining`;
+ *   - a window is ranked by when it refills, so it needs `resetAt`.
+ *
+ * False for an absent bucket as well: "no reading" is the least rankable state
+ * there is, and saying so here keeps every caller from spelling that case out.
+ */
+export function isRankableBucket(bucket: QuotaBucket | undefined): boolean {
+	if (!bucket) return false;
+	if (isBucketSpent(bucket)) return false;
+	if (bucket.kind === "balance") return bucket.remaining !== undefined;
+	return bucket.resetAt !== undefined;
 }
 
 /** The bucket used for ordering, footer and exhaustion checks. */
@@ -679,25 +801,43 @@ export function formatAmount(value: number | undefined, unit: string): string {
  */
 function defaultFooterTemplate(primary: QuotaBucket | undefined): string {
 	if (primary?.usedPct === undefined && primary?.remaining !== undefined) {
-		return "{{primary.bar}} {{primary.remaining}} left · {{primary.resetIn}}";
+		return "{{primary.bar}} {{primary.remaining}} left · {{primary.resetIn}} · {{primary.exhausted}}";
 	}
-	return "{{primary.bar}} {{primary.usedPct}}% · {{primary.resetIn}}";
+	// `requests` and `exhausted` are separate segments ON PURPOSE: a segment whose
+	// tokens all render nothing is dropped whole, so a pool that declares no
+	// `requests` field loses the number and keeps the line. Wrapping one in
+	// literals (`({{primary.requests}})`) would defeat that — the parentheses would
+	// survive as `()` — which is why the default does not use them even though the
+	// original tokenharbor footer did.
+	return "{{primary.bar}} {{primary.usedPct}}% · {{primary.requests}} · {{primary.resetIn}} · {{primary.exhausted}}";
 }
 
 /**
  * Render the footer template for a snapshot.
  *
- * Template grammar is a closed set of tokens — no expressions, no conditionals:
+ * Template grammar is a closed set of tokens — no expressions, no conditionals.
+ * Every token is `{{head.field}}`, where `head` is `primary` or a bucket id:
  *
- *   {{primary.usedPct}}   {{primary.bar}}    {{primary.remaining}}
- *   {{primary.limit}}     {{primary.resetIn}} {{primary.resetAt}}
- *   {{primary.id}}        {{primary.unit}}   {{primary.exhausted}}
- *   {{<bucketId>.<field>}}   any bucket, same fields
- *   {{count}}             number of buckets with a reading
+ *   usedPct   bar       used        limit      remaining
+ *   resetIn   resetAt   id          unit       kind
+ *   exhausted unlimited
  *
- * Unknown tokens render as an empty string rather than echoing `{{...}}` at the
- * user. Returns `undefined` when there is nothing to show, so the caller can
- * clear the status line instead of printing an empty one.
+ * plus any name the bucket declared in its `fields` map, which is how a pool
+ * shows a provider number no metric uses — `{{primary.requests}}`,
+ * `{{primary.models}}`. `{{count}}` (no head) is the number of buckets with a
+ * reading.
+ *
+ * A token that resolves to nothing renders as an empty string rather than echoing
+ * `{{...}}` at the user, and SEGMENTS ARE DROPPED WHOLE: the template is split on
+ * `·` and a segment left empty is removed with its separator, so an optional
+ * token can sit in the line without leaving a dangling `·`. That is why the
+ * default template puts `requests` and `exhausted` in segments of their own.
+ * A token wrapped in literals (`({{primary.requests}})`) does NOT vanish when it
+ * is missing — the parentheses remain — so the default avoids that form even
+ * though the original tokenharbor footer used it.
+ *
+ * Returns `undefined` when nothing renders, so the caller clears the status line
+ * instead of printing an empty one.
  */
 export function formatQuotaFooter(
 	snapshot: QuotaSnapshot | undefined,
@@ -757,8 +897,20 @@ export function renderToken(
 			return bucket.exhausted ? "exhausted" : undefined;
 		case "unlimited":
 			return bucket.unlimited ? "unlimited" : undefined;
-		default:
-			return undefined;
+		default: {
+			// Not a built-in: a value this pool declared with `fields`, so a template
+			// can show a provider number no metric uses (a request counter, a model
+			// list) without a new built-in token existing for it. Built-ins are
+			// matched first on purpose — config validation refuses to let a custom
+			// name shadow one, so a token always means exactly one thing.
+			// `Object.hasOwn` is not decoration: `fields` is a plain object, so a token
+			// naming an inherited member (`{{primary.constructor}}`) would otherwise
+			// hand `formatFieldValue` a function and throw inside the footer render -
+			// which the caller's blanket catch would then swallow, freezing the line.
+			const fields = bucket.fields;
+			const custom = fields !== undefined && Object.hasOwn(fields, field) ? fields[field] : undefined;
+			return custom === undefined ? undefined : formatFieldValue(custom);
+		}
 	}
 }
 
@@ -794,10 +946,6 @@ export function formatQuotaTable(rows: readonly QuotaRow[], now: number): string
 		lines.push(
 			`${mark} ${row.name.padEnd(width)} ${headline}${extras ? `  ${extras}` : ""}${reset}` +
 				`${primary?.exhausted ? "  EXHAUSTED" : ""}${primary?.unlimited ? "  unlimited" : ""}` +
-				// A reading is the last thing the provider told us, so it is shown even when
-				// it is old — but never unmarked, because an hours-old percentage reads as a
-				// live one and would be acted on as if it were.
-				`${row.stale ? "  (stale)" : ""}` +
 				`  [${row.snapshot.source}]`,
 		);
 	}

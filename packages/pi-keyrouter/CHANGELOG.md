@@ -3,8 +3,8 @@
 Notable changes to **pi-keyrouter**.
 
 Versions `0.1.0` – `0.4.0` were published by the original author
-([lowern1ght](https://github.com/lowern1ght)) as part of the
-[pi-soly](https://github.com/lowern1ght/pi-soly) monorepo under
+([prevmaintainer](https://github.com/prevmaintainer)) as part of the
+[pi-soly](https://github.com/prevmaintainer/pi-soly) monorepo under
 `packages/pi-keyrouter`. `1.0.0` onward is the fork maintained at
 [jeryjs/pi-keyrouter](https://github.com/jeryjs/pi-keyrouter).
 
@@ -17,6 +17,97 @@ from the repository history directly.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and the project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+
+## [Unreleased]
+
+### Added
+
+- **Custom bucket fields.** Any bucket key the loader does not read itself is now a display value taken
+  from the provider's own document and rendered by name: a bucket declares `"requests": "req_used"`
+  beside its `usedPct`, and the footer can show `{{free.requests}}` — no new built-in token, and no
+  per-provider table of allowed names. A custom path uses the same grammar as a metric's (one string,
+  or a list tried in order) and a miss leaves the token absent rather than printing a zero; values
+  render as a status line can print them — scalars verbatim, integers as-is, fractions rounded to two
+  decimals, arrays joined with `, ` — while an object, a `null` or a non-finite number is dropped
+  instead of being stringified. The ten names the status line already answers as *metrics*
+  (`usedPct`, `used`, `limit`, `remaining`, `resetAt`, `id`, `unit`, `kind`, `exhausted`, `unlimited`)
+  keep meaning those metrics — a custom field cannot take one over — and the three that exist only as
+  tokens (`bar`, `resetIn`, `count`) are refused with a warning. A name no token could ever address, or
+  one colliding with a built-in JavaScript object member, is refused with a warning too, rather than
+  being accepted as a field that could never render.
+  The default footer template now also shows the request count and the `exhausted` note when the bucket
+  reports them, each in a segment of its own so either can drop without leaving a dangling `·` (the
+  request count appears in the percentage shape; the `remaining`-only default has no request token).
+
+### Fixed
+
+- **A bucket that reported `unlimited` *and* a full percentage was treated as spent.** The GitHub
+  Copilot `premium_interactions` shape declares the unlimited flag beside a `usedPct` of 100, and while
+  the reading itself already suppressed `exhausted` for it, the ordering still ranked on the percentage
+  alone — so such a credential dropped to the back of a `quota-first` pool. `unlimited` now outranks
+  every numeric signal in one shared predicate, used by the reader and the ordering alike: such a bucket
+  is never spent, the percentage is still carried and shown, and `/keyrouter quota` keeps it in the pool
+  as `unlimited` rather than `EXHAUSTED`.
+- **A `pick` no longer swallowed a custom field that points at an array of strings.** `pick` narrows an
+  array of objects by property equality; applied to an array that holds no object at all it matched
+  nothing, so a field like `"models": "models"` became a silent miss on any bucket that also declared a
+  `pick`. Such an array is now left whole, which is also what a metric path pointing at it wants (it is
+  rejected downstream as a number).
+- **A token naming an inherited object member can no longer break the footer.** A field lookup used
+  plain property access, so `{{primary.constructor}}` handed the formatter a function and threw inside
+  the render — which the footer's blanket `catch` then swallowed, freezing the line at its last value.
+  Unknown tokens render as nothing, as documented.
+
+### Changed
+
+- **The JSON Schema moved with the package into its monorepo home.** `$id` and the `$schema` value your
+  editor follows are now
+  `https://raw.githubusercontent.com/jeryjs/pi-monorepo/refs/heads/main/packages/pi-keyrouter/schema.json`.
+  The old `jeryjs/pi-keyrouter` raw URL 404s, so a config still pointing at it should be updated; a
+  custom bucket field is expressed in the schema by the bucket's `additionalProperties` being a quota
+  path, so every unrecognised key is validated as one.
+- **Probing is limited to the provider in effect.** A `quota` endpoint used to be read for every entry
+  of every pool that declared one, which is what `scope` chose between. There is no field now: only the
+  pool of the provider in effect is probed at all, and inside it only the entry in effect is refreshed
+  on the TTL. A `quota-first` pool reads each entry once while it has no reading — an initialisation,
+  because an ordering cannot rank an entry it has never read — and after that a non-active entry is
+  never re-read. A strategy promotion refreshes the entry it just promoted, TTL-gated and not awaited,
+  on the same reasoning that already put a refresh on a manual pin. Non-active readings therefore age
+  on purpose: ordering is as of the last time each entry was read, an entry promoted on an old number
+  can turn out emptier than that number said, and the 429 path rotates it out as it always has.
+  `/keyrouter quota --all` remains the on-demand full read, and now passes `{ force: true, all: true }`.
+  The cost falls with it: an 11-key pool used to make up to 11 requests a minute, 660 an hour, while
+  the provider was in use; an 11-entry `quota-first` pool now reads 11 once per session and then one a
+  minute while it is in use (11 + 60 in the first hour), a pool on any other strategy one a minute from
+  the start, and an idle session nothing at all, since there are no timers. A config that still carries
+  `quota.endpoint.scope` loads, ignores it, and warns once.
+- **`/keyrouter quota` lists best-first by reset time for every strategy.** The order is no longer gated
+  on `quota-first`: whenever two or more rows carry a primary reading `isRankableBucket` can rank (a
+  new export, now also the tier `rotation.ts` sorts by), the table is sorted with the same comparison
+  the picker selects with — soonest-resetting window first, then windows by fullness, then balances by
+  size, then anything spent or unrankable, then entries with no reading. Below two rankable readings
+  the pool's own JSON order stands. It is a ranking rather than a prediction: the table cannot see
+  cooldowns, overloads or leases, and a tie keeps pool order where the picker advances. Because a
+  row's place is now a preference rather than a position, it no longer lines up with the 1-based
+  `/keyrouter account <index>` operand, which still counts entries in config order.
+- **The `(stale)` marker is gone.** A cached row is printed exactly as the provider reported it, with no
+  age marker, because only the entry in effect is kept fresh now — an old row is the normal case rather
+  than an exception. Only an endpoint reading could ever be late (a header reading describes the
+  response that just happened), and `--all` is how a row is made current.
+- **The schema spells out the pool kinds.** `keys`, `takeoverOAuth`, `accounts`, `rotateOnQuota`,
+  `identityPath` and `sweepRefresh` now say which kind of pool they belong to, `strategy` and
+  `authFrom` record the two kind-bound values (`stalest-first` is OAuth-only; `authFrom` cannot resolve
+  `"oauth"` on a `keys` pool or `"key"` on an `accounts` pool), and the removed
+  `quota.endpoint.scope` property is deleted. Descriptions only — no validation changed.
+
+### Removed
+
+- **BREAKING (config): `quota.endpoint.scope` is gone.** No `"active"`, no `"all"`, no field — how much
+  of a pool one pass reads is the probe rule now, not a setting. A config that still contains it loads
+  normally, gets exactly one warning naming the field, and behaves as if it were absent: every entry of
+  a `quota-first` pool is read once so the ordering has numbers to compare, only the entry in effect is
+  refreshed after that, and `/keyrouter quota --all` reads everything on demand. Nothing else about a
+  `quota` block changes.
 
 ## [1.11.0] — 2026-12-03
 
@@ -215,7 +306,7 @@ and the project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 - **`"notifications"` config setting — `"all"` (default), `"quiet"`, or `"silent"` — tones down the
   status lines without losing the events that matter.** `quiet` silences the routine ones —
-  rate-limited rotations (e.g. `🔑 keyrouter: nvidia jsjery123 → jery99961 (HTTP 429, rate-limited)`)
+  rate-limited rotations (e.g. `🔑 keyrouter: nvidia acct1 → acct-user1 (HTTP 429, rate-limited)`)
   and provider-overload notices — but keeps rotations that need you to act: an unauthorized key, an
   account out of quota, a dead refresh token. `silent` drops those too. Pool exhaustion is never
   silenced — it still notifies in every mode, because it is the one event where the request actually
@@ -369,7 +460,7 @@ and the project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ### Changed
 
 - **The npm package is now `@jeryjs/pi-keyrouter`.** The unscoped `pi-keyrouter`
-  name on npm belongs to the original author (`lowern1ght`, from the pi-soly
+  name on npm belongs to the original author (`prevmaintainer`, from the pi-soly
   monorepo) and has been frozen at `0.4.0`, so the `1.x` line could never be
   published under it. Install with `pi install npm:@jeryjs/pi-keyrouter`.
 

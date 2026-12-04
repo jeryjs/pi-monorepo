@@ -7,6 +7,16 @@ is in the [README](../README.md#configuration).
 
 ## Provider fields
 
+A pool is **one kind or the other**, and `keys` versus `accounts` is what decides it — the schema marks
+every field accordingly. `keys` and `takeoverOAuth` mean something only on an API-key pool; `accounts`,
+`rotateOnQuota`, `identityPath` and `sweepRefresh` only on an OAuth pool (`identityPath` and
+`sweepRefresh` say so with a warning when they land on a `keys` pool, and are ignored); `name`, `match`,
+`strategy`, `rotationTriggers`, `leases`, `active` and `quota` apply to both. Two *values* are kind-bound
+too: `strategy: "stalest-first"` orders accounts by OAuth token expiry, so a `keys` pool warns and behaves
+as `"round-robin"`; and `quota.endpoint.authFrom` defaults to `"key"` on a `keys` pool and `"oauth"` on
+an `accounts` pool, because `"oauth"` cannot resolve on a pool of API keys and `"key"` cannot resolve on
+a pool of logins — the wrong one refuses the probe rather than sending it with no credential.
+
 | Field | Default | Meaning |
 |---|---|---|
 | `name` | — | Provider id as pi knows it: a built-in (`google`), a `models.json` id, or another extension's id. Matched case-insensitively. |
@@ -99,7 +109,7 @@ also be changed live with `/keyrouter strategy` (see [commands.md](commands.md))
 | `"round-robin"` | Advance to the next entry at every turn boundary. Spreads load across the pool, and keeps every OAuth account exercised — and therefore refreshed through the normal capture machinery. |
 | `"stalest-first"` | Serve the turn with the available account whose token expires soonest: the account most in need of a refresh gets picked first. Under steady traffic it degenerates to round-robin. `accounts` pools only — on a `keys` pool it warns and behaves as `"round-robin"`. |
 | `"random"` | A uniformly random available entry other than the current one, for when a fixed rotation pattern is unwanted. |
-| `"quota-first"` | Serve the entry whose quota is most urgent to spend: the window that resets soonest, or the largest balance. Needs a `quota` block; see [quota.md](quota.md). Falls back to `"round-robin"` while it has no reading. An endpoint-only block on the default `scope: "active"` reads just one entry, which pins the pool instead of spreading it: keyrouter warns and leaves the strategy alone — the fix is `scope: "all"`, or a `headers` source. |
+| `"quota-first"` | Serve the entry whose quota is most urgent to spend: the window that resets soonest, or the largest balance. Needs a `quota` block — without one it warns and behaves as `"round-robin"`, as it does while it has no reading to order by. It reads each entry once while it has no reading, so the ordering has numbers to compare, and only the entry in effect after that, so a non-active entry's number ages until something promotes it. See [quota.md](quota.md). |
 
 Two rules that hold for every strategy:
 

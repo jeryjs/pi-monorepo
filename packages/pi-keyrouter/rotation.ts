@@ -21,8 +21,14 @@
 // spent largest-first. The ordering is advisory only: it never fails an entry,
 // and a pool with no readings degrades to round-robin.
 
-import { primaryBucket } from "./quota.ts";
-import type { KeyState, OAuthCredential, RotationReason, RotationStrategy } from "./types.ts";
+import { isBucketSpent, isRankableBucket, primaryBucket } from "./quota.ts";
+import type {
+	KeyState,
+	OAuthCredential,
+	QuotaBucket,
+	RotationReason,
+	RotationStrategy,
+} from "./types.ts";
 
 /** Build initial state from a list of key values (API-key pools). */
 export function initKeyStates(
@@ -362,6 +368,81 @@ function rotationRank(index: number, currentIndex: number, length: number): numb
 }
 
 /**
+ * Which of two READ buckets should be spent first — 0 or 1, lower wins.
+ *
+ * The tiers are the picker's own skips expressed as an order instead of a
+ * `continue`:
+ *
+ *   0  the picker would serve this bucket — `isRankableBucket`, so the table and
+ *      the picker cannot end up disagreeing about what is rankable
+ *   1  it cannot serve: spent (`exhausted`, or `usedPct` at 100), a balance with no
+ *      remaining, or a window with no reset instant
+ *
+ * (An entry with NO reading at all ranks below both; `compareQuotaUrgency`
+ * handles that absent case before ever getting here.)
+ *
+ * `unlimited` outranks `exhausted`, exactly as in `readBucket` and
+ * `exhaustionDeadline`: an unlimited allowance cannot be spent.
+ */
+function quotaBucketTier(bucket: QuotaBucket): number {
+	return isRankableBucket(bucket) ? 0 : 1;
+}
+
+/**
+ * Rank two bucket readings by how urgent it is to spend their allowance.
+ *
+ * This is the order `/keyrouter quota` lists whenever the table has an order to
+ * show (two or more rankable readings), and it is built from
+ * `compareWindowUrgency` — the same comparison `pickQuotaFirst` selects with —
+ * so the table cannot advertise an order the picker would not take. It adds only
+ * what a TABLE needs and a picker does not:
+ * the two states the picker handles by skipping are ranked last instead, so the
+ * first row is the entry the next turn would use.
+ *
+ * A tie is left to the caller. The picker breaks one by rotating past the current
+ * entry so it never pins; a table must be stable, so it keeps declaration order.
+ */
+export function compareQuotaUrgency(
+	a: QuotaBucket | undefined,
+	b: QuotaBucket | undefined,
+): number {
+	if (a === undefined || b === undefined) {
+		if (a === b) return 0;
+		return a === undefined ? 1 : -1;
+	}
+	const tier = quotaBucketTier(a) - quotaBucketTier(b);
+	if (tier !== 0) return tier;
+	// A window's remainder expires and a balance's does not, so any window worth
+	// spending comes before any balance.
+	if (a.kind !== b.kind) return a.kind === "balance" ? 1 : -1;
+	if (a.kind === "balance") {
+		// Larger balance first, matching the picker: spending the big one preserves
+		// optionality, and the balance nearest zero is the one that strands a request.
+		const left = a.remaining ?? Number.NEGATIVE_INFINITY;
+		const right = b.remaining ?? Number.NEGATIVE_INFINITY;
+		return right - left;
+	}
+	return compareWindowUrgency(
+		{
+			index: 0,
+			resetAt: a.resetAt ?? Number.POSITIVE_INFINITY,
+			usedPct: a.usedPct,
+			remaining: a.remaining,
+			used: a.used,
+			limit: a.limit,
+		},
+		{
+			index: 0,
+			resetAt: b.resetAt ?? Number.POSITIVE_INFINITY,
+			usedPct: b.usedPct,
+			remaining: b.remaining,
+			used: b.used,
+			limit: b.limit,
+		},
+	);
+}
+
+/**
  * `quota-first` — order the pool by how urgent each entry's own allowance is to
  * spend, using the PRIMARY bucket only (`primaryBucket`).
  *
@@ -443,12 +524,19 @@ function pickQuotaFirst(
 			}
 			// Every other kind is front-ranked only when the reading says when it
 			// refills AND that there is something left to spend.
+			// A window is front-ranked only when the reading says when it refills.
+			// That is a different question from "has it anything left" below: a reset
+			// instant is what the ranking is BY, and without one there is nothing to
+			// compare it with, whatever its numbers say.
 			const resetAt = bucket.resetAt;
-			if (resetAt === undefined || bucket.exhausted === true) continue;
+			if (resetAt === undefined) continue;
 			// A missing `usedPct` is not 0% used: it means "no percentage in this
 			// reading", which is why `compareWindowUrgency` falls through to the
 			// other currencies instead of scoring it as an empty window.
-			if ((bucket.usedPct ?? 0) >= 100) continue;
+			// "Spent" is one predicate (`isBucketSpent`), never an inline comparison: an
+			// `unlimited` bucket can legitimately report 100% beside its flag, and
+			// skipping it here would bench the exact credential the flag protects.
+			if (isBucketSpent(bucket)) continue;
 			const urgency: WindowUrgency = {
 				index: i,
 				resetAt,

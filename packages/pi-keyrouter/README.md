@@ -8,7 +8,7 @@ no custom providers, no fetch hacks.
 Built for **pi 1.0.0**. Auth, retries, OAuth, refresh, storage and headers stay entirely inside pi;
 this extension only chooses which credential pi resolves.
 
-> Originally created by [lowern1ght](https://github.com/lowern1ght). Forked, maintained, and substantially improved by [jeryjs](https://github.com/jeryjs).
+> Originally created by [prevmaintainer](https://github.com/prevmaintainer). Forked, maintained, and substantially improved by [jeryjs](https://github.com/jeryjs).
 >
 > Release notes for every version, including the original `0.1.0` – `0.4.0` line, are in
 > [CHANGELOG.md](./CHANGELOG.md).
@@ -68,7 +68,7 @@ location is moved here on the first start.
 
 ```json5
 {
-  "$schema": "https://raw.githubusercontent.com/jeryjs/pi-keyrouter/refs/heads/main/schema.json", // optional: editor completion + validation
+  "$schema": "https://raw.githubusercontent.com/jeryjs/pi-monorepo/refs/heads/main/packages/pi-keyrouter/schema.json", // optional: editor completion + validation
   "providers": [
     {
       "name": "tokenharbor",     // provider id pi knows: a built-in, a models.json id, or another extension's
@@ -97,6 +97,7 @@ location is moved here on the first start.
         "headers": { "fiveHourUsed": "anthropic-ratelimit-unified-5h-utilization", "fiveHourReset": "anthropic-ratelimit-unified-5h-reset" },
         // The header carries a 0-1 fraction, hence `unit: "ratio"`. The OAuth usage endpoint
         // reports the same window as `utilization` on a 0-100 scale, where `unit` is `percent`.
+        // Any other bucket key is a display value: "requests": "req_used" renders as {{five_hour.requests}}.
         "quotas": [{ "id": "five_hour", "primary": true, "unit": "ratio", "usedPct": "fiveHourUsed", "resetAt": "fiveHourReset" }]
       }
     }
@@ -127,7 +128,7 @@ Set `strategy` per provider. All act only at turn boundaries and never pick a co
 | `"round-robin"` | Spread the load, and keep every account exercised and refreshed. |
 | `"stalest-first"` | Serve the account whose token expires soonest (`accounts` pools only). |
 | `"random"` | No fixed pattern at all. |
-| `"quota-first"` | Spend the allowance that is about to expire first, keeping fresh quota. Needs a `quota` block, and warns when that block can only ever read one entry — the fix is `scope: "all"` or a `headers` source. |
+| `"quota-first"` | Spend the allowance that is about to expire first, keeping fresh quota. Needs a `quota` block, reads each entry once so the ordering has numbers to compare, and from then on refreshes only the entry in effect. |
 
 ## Commands
 
@@ -136,7 +137,7 @@ Set `strategy` per provider. All act only at turn boundaries and never pick a co
 | `/keyrouter status [provider]` | Live pool state: active entry, install state, usage, cooldowns, expiries. |
 | `/keyrouter account <provider> [name\|index]` | Pin one credential; with no operand, list the choices. |
 | `/keyrouter strategy <provider> [value]` | Show or set how the next entry is picked. |
-| `/keyrouter quota [provider] [--all]` | What each entry has left; an old reading is marked `(stale)`, and `--all` fetches fresh numbers. |
+| `/keyrouter quota [provider] [--all]` | What each entry has left, listed best-first by reset time when at least two rows can be ranked (pool order otherwise); `--all` fetches fresh numbers for every entry. |
 | `/keyrouter reload` | Re-read `~/.pi/agent/pi-keyrouter.json`. |
 
 `/keyrouter` alone prints every command's syntax. The rest — `add`, `remove`, `reset`,

@@ -46,7 +46,8 @@
 //   "default":  "ok",
 //   "text":     "pong",
 //   "repeatLast": true,
-//   "usage":    { "status": 500 }        // GET /__quota/usage response
+//   "usage":    { "status": 500,                 // GET /__quota/usage response
+//                 "byKey": { "sk-b": { "body": { "used_pct": 90 } } } }
 // }
 //   sequence   per-request steps, consumed in order by request number.
 //   byKey      matched on the bearer token; OVERRIDES sequence. Use it to test
@@ -68,6 +69,8 @@
 // real provider returns on a 200. `usage` scripts the quota-probe target
 // `GET /__quota/usage`; it is logged (with its path) like every other request,
 // so a case can count probe hits without trusting the extension's own traces.
+// `usage.byKey` overrides it per ENTRY, which is the only way two entries of one
+// pool can report different READINGS (a provider answers one URL for every key).
 //
 // Presets cover what pi-keyrouter classifies differently:
 //   429 rate_limit / 401 invalid_api_key / 403 bad auth / 402 insufficient_quota
@@ -175,6 +178,17 @@ function normalizeUsage(input) {
 	return out;
 }
 
+/**
+ * The `/__quota/usage` responder for ONE entry.
+ *
+ * `usage.byKey` is the per-entry override, for the same reason the chat steps
+ * have one: a quota probe is per CREDENTIAL while the URL is not, so a case that
+ * needs two entries with two different readings has no other way to say it.
+ */
+function usageFor(plan, bearer) {
+	return plan.usageByKey?.[bearer] ?? plan.usage;
+}
+
 function emptyPlan() {
 	return {
 		sequence: [],
@@ -183,6 +197,7 @@ function emptyPlan() {
 		text: "pong",
 		repeatLast: false,
 		usage: normalizeUsage(undefined),
+		usageByKey: {},
 	};
 }
 
@@ -197,6 +212,10 @@ function normalizePlan(input = {}) {
 	if (typeof input.text === "string") plan.text = input.text;
 	plan.repeatLast = Boolean(input.repeatLast);
 	plan.usage = normalizeUsage(input.usage);
+	plan.usageByKey = {};
+	for (const [key, responder] of Object.entries(input.usage?.byKey ?? {})) {
+		plan.usageByKey[key] = normalizeUsage(responder);
+	}
 	return plan;
 }
 
@@ -371,9 +390,14 @@ const server = createServer(async (req, res) => {
 	// A keyrouter `from: ["endpoint"]` block points its `endpoint.url` here. It is
 	// logged with its path so a case can count hits independently of the traces the
 	// extension writes. `usage.body` is the whole response document; the default is
-	// a valid one so a case only has to script what it cares about.
-	if (path === USAGE_PATH) {
-		const usage = state.plan.usage;
+	// a valid one so a case only has to script what it cares about, and
+	// `usage.byKey` replaces it for one entry.
+	//
+	// ANY path under the route answers, so a case can give each POOL its own counter
+	// (`/__quota/usage/alt`): "only the provider in effect is probed" is otherwise
+	// not assertable from one shared path. The log keeps the exact path per request.
+	if (path === USAGE_PATH || path.startsWith(`${USAGE_PATH}/`)) {
+		const usage = usageFor(state.plan, bearerOf(req));
 		const n = record({ path, key: bearerOf(req), method: req.method, status: usage.status, note: "quota-usage" });
 		if (!opt.quiet) console.log(`#${n} ${req.method} ${path} -> ${usage.status}`);
 		if (usage.delayMs) await sleep(usage.delayMs);
@@ -498,6 +522,15 @@ if (opt.selftest) {
 		console.log(`${pass ? "PASS" : "FAIL"}  plan=${JSON.stringify(t.plan)}  got=${got}  want=${t.want}`);
 	}
 	if (!failures) console.log("selftest: all plan cases pass");
+	// `usage.byKey`: the quota probe is per entry, so a case can give two pool entries
+	// two different READINGS — what `/keyrouter quota` has to sort by.
+	{
+		const plan = normalizePlan({ usage: { body: { used_pct: 10 }, byKey: { "sk-b": { body: { used_pct: 90 } } } } });
+		const got = ["sk-a", "sk-b"].map((key) => usageFor(plan, key).body?.used_pct);
+		const pass = JSON.stringify(got) === JSON.stringify([10, 90]);
+		if (!pass) failures += 1;
+		console.log(`${pass ? "PASS" : "FAIL"}  usage.byKey  got=${JSON.stringify(got)}  want=[10,90]`);
+	}
 	process.exit(failures ? 1 : 0);
 }
 
@@ -521,4 +554,4 @@ process.on("SIGINT", () => {
 	setTimeout(() => process.exit(0), 300).unref();
 });
 
-export { normalizePlan, normalizeUsage, PRESETS, USAGE_PATH, server };
+export { normalizePlan, normalizeUsage, usageFor, PRESETS, USAGE_PATH, server };

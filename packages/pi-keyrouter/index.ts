@@ -91,16 +91,16 @@ import {
 	pickNextKey,
 	pickStrategyNext,
 	recordUse,
+	compareQuotaUrgency,
 } from "./rotation.ts";
 import {
-	DEFAULT_TTL_MS,
 	EXHAUSTION_CAP_MS,
 	exhaustionDeadline,
 	formatAmount,
 	formatQuotaFooter,
 	formatQuotaTable,
 	formatRemaining,
-	isSnapshotFresh,
+	isRankableBucket,
 	mergeSnapshots,
 	primaryBucket,
 	quotaHasSource,
@@ -1235,6 +1235,7 @@ export default function keyRouterExtension(pi: ExtensionAPI): void {
 	async function advanceForStrategy(ctx: ExtensionContext): Promise<void> {
 		if (!config) return;
 		const now = Date.now();
+		let promoted = false;
 		for (const rt of runtimes.values()) {
 			if (rt.strategy === "failover") continue;
 			if (rt.currentIndex < 0 || rt.keys.length < 2) continue; // not bootstrapped / nothing to advance to
@@ -1253,8 +1254,17 @@ export default function keyRouterExtension(pi: ExtensionAPI): void {
 			const previousName = rt.keys[rt.currentIndex]?.name ?? "(none)";
 			const swapped = await swapToEntry(rt, idx, ctx);
 			if (!swapped) continue;
+			promoted = true;
 			trace(`advance ${rt.providerId} ${previousName} -> ${swapped.name} (${rt.strategy})`);
 		}
+		// Once, after the loop, and never awaited: ordering decides with the number
+		// each entry LAST reported, so the entry we were just promoted onto should
+		// stop being described by an old number as soon as we can afford one request.
+		// A pass reads only the provider in effect (see `refreshQuota`), so a pool
+		// that advanced while another provider is serving costs nothing beyond the
+		// TTL-gated probe this would have made anyway; a turn boundary must not wait
+		// on the network, which is why this is fire-and-forget.
+		if (promoted) refreshQuotaInBackground(ctx);
 	}
 
 	/**
@@ -1641,22 +1651,6 @@ export default function keyRouterExtension(pi: ExtensionAPI): void {
 	}
 
 	/**
-	 * The freshness window for this pool's endpoint readings, for the STALE
-	 * marker in `/keyrouter quota`.
-	 *
-	 * Deciding whether to PROBE is no longer this file's business —
-	 * `QuotaProbes.shouldProbe` throttles on the last attempt and asks its own
-	 * `endpointTtl`. This copy only labels a number the table already has, which
-	 * is why it is restated here instead of imported: loading the network module
-	 * to render a read-only table would defeat the laziness it exists for. The
-	 * rule and the default are that module's, verbatim.
-	 */
-	function endpointTtlMs(cfg: QuotaConfig): number {
-		const ttl = cfg.endpoint?.ttlMs;
-		return typeof ttl === "number" && ttl >= 0 ? ttl : DEFAULT_TTL_MS;
-	}
-
-	/**
 	 * Render — or clear — the quota status line for the provider in effect.
 	 *
 	 * The line follows the ACTIVE pool only: switching models hands the footer to
@@ -1725,28 +1719,47 @@ export default function keyRouterExtension(pi: ExtensionAPI): void {
 	 * single-flight live in `QuotaProbes` (`shouldProbe` and its in-flight map); a
 	 * second guard here would only duplicate what it already decides.
 	 *
-	 * Only the entry in effect is probed unless the pool asked for `scope: "all"`
-	 * or the caller is a sweep — one request per entry is a real cost at the
-	 * provider, and `quota-first` ordering is the only thing that needs them all.
-	 * Attempts run one after another on purpose: a sweep that fires N parallel
-	 * requests is exactly what a provider throttles.
+	 * WHICH entries are read is the rule below, and it follows from what a reading
+	 * is FOR. An entry that is not in effect cannot serve a request, so its number
+	 * only ever feeds ordering — paying a TTL to keep it fresh buys nothing. So:
+	 *
+	 *   - the provider in effect: the entry in effect, plus — for `quota-first`
+	 *     only — every entry with no reading YET. That second group is an
+	 *     initialisation, not a refresh: an ordering cannot rank an entry it has
+	 *     never read, so each entry of the pool is read exactly once, and an entry
+	 *     that already has a reading is never re-read unless it is the entry in
+	 *     effect;
+	 *   - every other provider: nothing. Its pool is not in use, and the reading
+	 *     would only ever be spent on ordering;
+	 *   - the user's `/keyrouter quota --all` (`opts.all`): every entry of the pool,
+	 *     because they asked for fresh numbers for all of them.
+	 *
+	 * Attempts run one after another on purpose: a pass over N entries that fires N
+	 * parallel requests is exactly what a provider throttles.
 	 */
 	async function refreshQuota(
 		ctx: ExtensionContext,
-		opts?: { force?: boolean; sweep?: boolean },
+		opts?: { force?: boolean; all?: boolean },
 	): Promise<void> {
 		if (!config) return;
 		const now = Date.now();
+		const activeId = activeProviderId(ctx);
 		let refreshed = false;
 		for (const rt of runtimes.values()) {
 			const cfg = rt.quota;
 			if (!cfg || !quotaHasSource(cfg, "endpoint")) continue;
-			const everyEntry = cfg.endpoint?.scope === "all" || opts?.sweep === true;
-			const targets: (KeyState | undefined)[] = everyEntry
-				? rt.keys
-				: rt.currentIndex >= 0
-					? [rt.keys[rt.currentIndex]]
-					: [];
+			const targets: KeyState[] = [];
+			if (opts?.all) {
+				targets.push(...rt.keys);
+			} else if (rt.providerId === activeId) {
+				const current = rt.currentIndex >= 0 ? rt.keys[rt.currentIndex] : undefined;
+				if (current) targets.push(current);
+				if (rt.strategy === "quota-first") {
+					for (const entry of rt.keys) {
+						if (entry.quota === undefined && entry !== current) targets.push(entry);
+					}
+				}
+			}
 			if (targets.length === 0) continue;
 			// Reached only when a probe is actually on the table — this is the one
 			// place the probe module is ever loaded.
@@ -1759,7 +1772,6 @@ export default function keyRouterExtension(pi: ExtensionAPI): void {
 			let firstError: string | undefined;
 			let attempted = 0;
 			for (const entry of targets) {
-				if (!entry) continue;
 				// The gate is about ATTEMPTS, not readings — which is why it lives in
 				// the probe engine: an endpoint that fails stores no snapshot, so asking
 				// "is my reading young" would retry it on EVERY turn_end, an unbounded
@@ -1812,7 +1824,7 @@ export default function keyRouterExtension(pi: ExtensionAPI): void {
 	 */
 	function refreshQuotaInBackground(
 		ctx: ExtensionContext,
-		opts?: { force?: boolean; sweep?: boolean },
+		opts?: { force?: boolean; all?: boolean },
 	): void {
 		if (!hasEndpointQuota()) return;
 		void refreshQuota(ctx, opts).catch((error) => {
@@ -1870,8 +1882,15 @@ export default function keyRouterExtension(pi: ExtensionAPI): void {
 	// A different model/provider is now in effect. Only the pool serving it owns
 	// the quota line, so it is re-rendered here — and cleared for a provider that
 	// has no quota footer (or no quota at all).
+	//
+	// A switch is also the one moment a reading is worth going to get: the user has
+	// just told us which pool they care about and is looking at the line. The probe
+	// is TTL-gated like every other one, so switching between providers costs
+	// nothing beyond the pools that are genuinely stale, and the render comes first
+	// because the number we already have beats a blank line while a probe runs.
 	pi.on("model_select", async (_event, ctx) => {
 		renderQuotaFooter(ctx);
+		refreshQuotaInBackground(ctx);
 	});
 
 	// Success clears a key's cooldown without touching rotation position, so a
@@ -2318,14 +2337,11 @@ export default function keyRouterExtension(pi: ExtensionAPI): void {
 				}
 				// Awaited on purpose: the table the user gets must be the one they waited
 				// for. Everywhere else the refresh is fire-and-forget.
-				if (flags.includes("--all")) await refreshQuota(ctx, { force: true, sweep: true });
+				if (flags.includes("--all")) await refreshQuota(ctx, { force: true, all: true });
 				const now = Date.now();
 				const lines: string[] = [];
 				let missing = false;
 				for (const rt of pools) {
-					// `pools` was filtered on this, so it is present; held in a local for the
-					// per-entry staleness check below.
-					const cfg = rt.quota;
 					// A per-pool probe failure is reported once, on the pool's own line: it is
 					// a property of the provider, not of any one entry.
 					lines.push(
@@ -2339,17 +2355,31 @@ export default function keyRouterExtension(pi: ExtensionAPI): void {
 						active: index === rt.currentIndex,
 						snapshot: key.quota,
 						error: probes?.lastResult(rt.providerId, key.name)?.error,
-						// A number that is hours old must not read as a live one, so a reading
-						// past the pool's TTL is marked. Only a pool with an ENDPOINT source has a
-						// TTL to be stale against: a header reading describes the response that
-						// just happened and is never "due for a fetch".
-						stale:
-							key.quota !== undefined &&
-							cfg !== undefined &&
-							quotaHasSource(cfg, "endpoint") &&
-							!isSnapshotFresh(key.quota, endpointTtlMs(cfg), now),
 					}));
 					if (rows.some((row) => row.snapshot === undefined)) missing = true;
+					// The table is ranked whenever it CAN be: at least two rows must carry a
+					// reading the comparator can rank (`isRankableBucket`), because ranking one
+					// row among unrankable ones is not an order — it would float that row past
+					// rows there is nothing to compare it against, which reads as a preference
+					// the pool never expressed. Below that the pool's own JSON order stands, and
+					// it is the same order `failover` rotates in.
+					//
+					// This ranks what the provider reported; it does not predict the next pick,
+					// because a row carries no cooldown, overload or lease state, and a tie
+					// keeps pool order here where the picker advances.
+					//
+					// NOTE: once ranked, a row's PLACE is a preference order and no longer a
+					// position — it does NOT line up with the 1-based `/keyrouter account
+					// <index>` operand, which still counts entries in config order. The ▶ marks
+					// the entry in effect.
+					const rankable = rows.filter((row) => isRankableBucket(primaryBucket(row.snapshot))).length;
+					if (rankable >= 2) {
+						// `sort` is stable, so entries the comparator cannot separate keep their
+						// pool order (see `compareQuotaUrgency`).
+						rows.sort((left, right) =>
+							compareQuotaUrgency(primaryBucket(left.snapshot), primaryBucket(right.snapshot)),
+						);
+					}
 					lines.push(...formatQuotaTable(rows, now));
 				}
 				if (missing) {
@@ -2496,6 +2526,13 @@ export default function keyRouterExtension(pi: ExtensionAPI): void {
 						`. Rotation continues from here.`,
 					"info",
 				);
+				// Pinning an entry is the other moment the reading in front of the user
+				// should describe THAT entry. Only the entry in effect is ever kept fresh,
+				// so a freshly pinned one usually has no reading yet and gets one here; an
+				// entry that was already read keeps its TTL and costs nothing.
+				// Fire-and-forget: the switch must not wait on a network call to report
+				// itself done.
+				refreshQuotaInBackground(ctx);
 				return;
 			}
 			if (sub === "strategy") {
@@ -2559,9 +2596,8 @@ export default function keyRouterExtension(pi: ExtensionAPI): void {
 				// vocabulary), not the possibly-canonicalized id.
 				const effective = normalizeStrategy(token, rt.kind, rt.configName, warnings, {
 					hasQuota: rt.quota !== undefined,
-					// The block itself, not just its presence: `quota-first` can only order
-					// the pool when the readings cover it, which depends on the declared
-					// sources and scope (see `normalizeStrategy`).
+					// The block itself, for the same gate — `quota-first` cannot order a pool
+					// that declares no block (see `normalizeStrategy`).
 					quota: rt.quota,
 				});
 				for (const w of warnings) ctx.ui.notify(`🔑 keyrouter: ${w}`, "warning");

@@ -68,9 +68,7 @@ The subscription usage endpoint reports the same 5-hour and weekly windows the p
           // "OAuth authentication is currently not supported".
           "anthropic-beta": "oauth-2025-04-20",
           "Accept": "application/json"
-        },
-        // quota-first needs every account's reading, not only the active one.
-        "scope": "all"
+        }
       },
       "quotas": [
         { "id": "five_hour", "primary": true, "unit": "percent",
@@ -94,10 +92,12 @@ The per-model weekly buckets (`seven_day_opus`, `seven_day_sonnet`) come back `n
 do not have them. A `null` bucket produces no reading, which is exactly why a config may declare a
 bucket that some plans never populate: the reading is simply absent until the plan grows one.
 
-One caution before setting `scope: "all"`. This is an endpoint Claude Code itself uses, and community
-clients cache it for minutes rather than seconds; `scope: "all"` multiplies the default 60-second TTL
-by the number of accounts. Raise `ttlMs` (300000 is a common choice) once a pool has more than a
-couple of logins.
+One caution about this endpoint. It is the endpoint Claude Code itself uses, and community clients cache
+it for minutes rather than seconds, so a pool of logins should not be asking it often. A `quota-first`
+pool reads every account once at session start — that one-time pass is what gives the ordering numbers
+to compare — and only the entry in effect after that, so the steady cost is one request a minute. The
+initialisation still spends one request per account, which is why `ttlMs` (300000 is a common choice)
+is worth raising once a pool has more than a couple of logins.
 
 ## Anthropic (OAuth) — the headers, for free
 

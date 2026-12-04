@@ -45,11 +45,15 @@ const {
 	bucketById,
 	derivedExhausted,
 	exhaustionDeadline,
+	formatFieldValue,
 	formatQuotaFooter,
 	formatQuotaTable,
+	isBucketSpent,
+	isRankableBucket,
 	isSnapshotFresh,
 	mergeSnapshots,
 	normalizeReset,
+	pickElement,
 	pickValue,
 	primaryBucket,
 	quotaSources,
@@ -67,7 +71,7 @@ const {
 	probeKey,
 	resolveCredential,
 } = await import("../quota-probe.ts");
-const { pickNextKey, pickStrategyNext, waitForNextKey } = await import("../rotation.ts");
+const { compareQuotaUrgency, pickNextKey, pickStrategyNext, waitForNextKey } = await import("../rotation.ts");
 // config.ts is the only module this file needs that pulls pi's SDK in, and this
 // is a plain `node` process. If THAT import fails for an environment reason — a
 // version-skewed install of @earendil-works/pi-coding-agent whose dist imports a
@@ -308,6 +312,38 @@ try {
 	threw = String(error);
 }
 check("a malformed path never throws — it reads as a miss", threw === false, threw || "");
+
+// `pickElement` is the other half of that walk: `pick` narrows an array by
+// property equality on the way through it. An array holding NO object can never be
+// narrowed that way, so `find` would miss every element and the array would be LOST
+// — and an array of strings is exactly what a custom field points at (a model list;
+// see the `pick` + `models` case in section 10). Returning it whole cannot invent a
+// reading either: `toNumber` rejects an array, so a metric pointing at one is a miss
+// either way. Only a custom field can use that array, and only if it survives.
+const pickedArray = [
+	{ modelId: "gpt-4", used_pct: 10 },
+	{ modelId: "other", used_pct: 90 },
+];
+check(
+	"pickElement narrows an array of objects to the matching one",
+	pickElement(pickedArray, { modelId: "other" }) === pickedArray[1],
+	JSON.stringify(pickElement(pickedArray, { modelId: "other" })),
+);
+check(
+	"pickElement: no match among objects is a MISS, never a fallback to the first",
+	pickElement(pickedArray, { modelId: "nope" }) === undefined,
+);
+check(
+	"pickElement: an array of scalars is returned WHOLE (nothing there could match)",
+	sameShape(pickElement(["m1", "m2"], { modelId: "m1" }), ["m1", "m2"]),
+);
+// The boundary of that rule: ONE object is enough to make the array narrowable, so
+// the guard above is "no object at all", not "scalars only".
+const mixedPickArray = [{ modelId: "a" }, "x"];
+check(
+	"pickElement: an array with any object in it is still narrowed",
+	pickElement(mixedPickArray, { modelId: "a" }) === mixedPickArray[0],
+);
 
 // ---------------------------------------------------------------------------
 // 3. readBucket — precedence, clamping, and no invented zeros
@@ -940,19 +976,22 @@ check(
 		NOW,
 	)[0].includes("unlimited"),
 );
+// `QuotaRow.stale` and its `(stale)` suffix are GONE: a reading is described by
+// what it reports, not by an age the row cannot act on. What is left to pin is the
+// absence, and the strongest form of it is that a caller still passing the removed
+// property cannot bring the marker back — a re-added rendering would otherwise be
+// silent here.
+const staleRow = {
+	name: "p",
+	active: false,
+	snapshot: snapOf({ id: "a", kind: "window", unit: "percent", usedPct: 42, resetAt: NOW + MINUTE }),
+};
+const rowWithLeftoverStaleFlag = formatQuotaTable([{ ...staleRow, stale: true }], NOW)[0];
+const rowWithout = formatQuotaTable([staleRow], NOW)[0];
 check(
-	"table: a stale row is marked, so an old reading never looks live",
-	formatQuotaTable(
-		[
-			{
-				name: "p",
-				active: false,
-				stale: true,
-				snapshot: snapOf({ id: "a", kind: "window", unit: "percent", usedPct: 42, resetAt: NOW + MINUTE }),
-			},
-		],
-		NOW,
-	)[0].includes("(stale)"),
+	"table: NO row ever shows a stale marker (the field is gone)",
+	rowWithLeftoverStaleFlag === rowWithout && !rowWithLeftoverStaleFlag.toLowerCase().includes("stale"),
+	JSON.stringify(rowWithLeftoverStaleFlag),
 );
 check(
 	"table: a snapshot with no buckets says so instead of printing an empty row",
@@ -1537,6 +1576,32 @@ const balanceSnap = (remaining) => ({
 		pickStrategyNext(unlimitedEarly, 0, "quota-first", NOW) === 0,
 	);
 
+	// THE REGRESSION `isBucketSpent` WAS EXTRACTED FOR, asserted through the REAL
+	// PICKER rather than through the comparator: a provider reports `unlimited: true`
+	// BESIDE a legacy figure that reads 100% used (GitHub Copilot's
+	// `premium_interactions` is exactly this shape). `pickQuotaFirst` used to ask
+	// `(bucket.usedPct ?? 0) >= 100` inline and skipped such an entry, benching the one
+	// credential the flag exists to protect. Reverting that call site to the inline
+	// comparison makes this case fail.
+	//
+	// The `unlimitedEarly` case above cannot catch that: its bucket has NO `usedPct`,
+	// so the old expression read `0 >= 100` and let it through for the wrong reason —
+	// which is precisely why the call site needs its own case.
+	const unlimitedFullEarly = [
+		slot("unlimited_full", { quota: windowSnap(MINUTE, 100, { unlimited: true }) }),
+		slot("metered", { quota: windowSnap(HOUR, 50) }),
+	];
+	check(
+		"quota-first: an unlimited entry reading usedPct 100 is still SERVED (sooner reset wins)",
+		pickStrategyNext(unlimitedFullEarly, 0, "quota-first", NOW) === 0,
+		String(pickStrategyNext(unlimitedFullEarly, 0, "quota-first", NOW)),
+	);
+	check(
+		"quota-first: ...and the metered entry is not preferred over it by a spent penalty",
+		pickStrategyNext(unlimitedFullEarly, 1, "quota-first", NOW) === 0,
+		String(pickStrategyNext(unlimitedFullEarly, 1, "quota-first", NOW)),
+	);
+
 	const benchedBest = [
 		slot("later", { quota: windowSnap(2 * HOUR, 10) }),
 		slot("best", { quota: windowSnap(MINUTE, 10), quotaExhaustedUntil: NOW + HOUR }),
@@ -1594,6 +1659,9 @@ if (configImportError !== undefined) {
 	}
 
 	// The Anthropic recipe: two windows over an OAuth usage endpoint.
+	//
+	// `scope` is deliberately ABSENT: the field was removed from the schema, so this
+	// block is the "never mentioned it" half of the migration case right below.
 	const anthropicRaw = {
 		from: "endpoint",
 		endpoint: {
@@ -1604,7 +1672,6 @@ if (configImportError !== undefined) {
 				"anthropic-beta": "oauth-2025-04-20",
 				Accept: "application/json",
 			},
-			scope: "all",
 		},
 		quotas: [
 			{ id: "five_hour", primary: true, unit: "percent", usedPct: "five_hour.utilization", resetAt: "five_hour.resets_at" },
@@ -1621,7 +1688,6 @@ if (configImportError !== undefined) {
 			cfg?.quotas[0]?.resetAt === "five_hour.resets_at" && cfg?.quotas[1]?.usedPct === "seven_day.utilization",
 		);
 		check("config: authFrom 'oauth' survives", cfg?.endpoint?.authFrom === "oauth");
-		check("config: scope 'all' survives (quota-first needs every account)", cfg?.endpoint?.scope === "all");
 		check(
 			"config: static endpoint headers survive",
 			cfg?.endpoint?.headers?.["anthropic-beta"] === "oauth-2025-04-20",
@@ -1630,6 +1696,48 @@ if (configImportError !== undefined) {
 		check(
 			"quotaSources: 'headers' is ordered before 'endpoint' whatever the user wrote",
 			sameShape(quotaSources({ ...cfg, from: ["endpoint", "headers"], headers: { a: "b" } }), ["headers", "endpoint"]),
+		);
+	}
+
+	// MIGRATION: `quota.endpoint.scope` was removed. A config that still carries it
+	// must LOAD, IGNORE the field, and say so exactly ONCE. Both halves of that are
+	// asserted separately on purpose: the warning is the only thing that tells a user
+	// their knob stopped turning, and "otherwise identical" is what proves the value
+	// was not quietly honoured (a config still steering the probe would be worse than
+	// one that failed to load).
+	{
+		const withScope = { ...anthropicRaw, endpoint: { ...anthropicRaw.endpoint, scope: "all" } };
+		const scoped = norm(withScope, "anthropic");
+		const clean = norm(anthropicRaw, "anthropic");
+		check(
+			"config: a removed 'scope' warns exactly once, naming the field",
+			scoped.warnings.length === 1 &&
+				scoped.warnings[0].includes("quota.endpoint.scope") &&
+				scoped.warnings[0].includes("removed"),
+			scoped.warnings.join(" | "),
+		);
+		check(
+			"config: ...while the same block without it warns not at all",
+			clean.warnings.length === 0,
+			clean.warnings.join(" | "),
+		);
+		check(
+			"config: ...and the normalised block is IDENTICAL either way (the value is not read)",
+			sameShape(scoped.cfg, clean.cfg),
+			`${canon(scoped.cfg)}\n  vs ${canon(clean.cfg)}`,
+		);
+		check(
+			"config: ...so the endpoint carries no 'scope' key at all",
+			scoped.cfg !== undefined && !Object.hasOwn(scoped.cfg.endpoint, "scope"),
+			canon(scoped.cfg?.endpoint),
+		);
+		// The value is not even validated: the field is gone, so ANY leftover value is
+		// the same migration warning rather than a second "bad value" one.
+		const junk = norm({ ...withScope, endpoint: { ...withScope.endpoint, scope: "nonsense" } }, "anthropic");
+		check(
+			"config: ...a leftover junk value is not a second 'bad enum' complaint",
+			junk.warnings.length === 1 && sameShape(junk.cfg, clean.cfg),
+			junk.warnings.join(" | "),
 		);
 	}
 
@@ -1650,13 +1758,12 @@ if (configImportError !== undefined) {
 	{
 		const { cfg, warnings } = norm({
 			from: "endpoint",
-			endpoint: { url: "https://x.example/usage", method: "PUT", authFrom: "robot", scope: "some" },
+			endpoint: { url: "https://x.example/usage", method: "PUT", authFrom: "robot" },
 			quotas: [{ id: "a", usedPct: "p" }],
 		});
 		check("config: a bad method is dropped", cfg?.endpoint?.method === undefined);
 		check("config: a bad authFrom is dropped", cfg?.endpoint?.authFrom === undefined);
-		check("config: a bad scope is dropped", cfg?.endpoint?.scope === undefined);
-		check("config: each bad endpoint enum warns", warnings.length === 3, String(warnings.length));
+		check("config: each bad endpoint enum warns", warnings.length === 2, warnings.join(" | "));
 	}
 	{
 		const { cfg, warnings } = norm({ from: "sideways", quotas: [{ id: "a", usedPct: "p" }] });
@@ -1794,46 +1901,33 @@ if (configImportError !== undefined) {
 			normalizeStrategy("quota-first", "oauth", "pool", [], { hasQuota: true }) === "quota-first",
 		);
 
-		// `quota-first` needs a reading for EVERY entry. An endpoint-only block on
-		// the default `scope: "active"` probes just the entry in effect, so the
-		// strategy would quietly pin the pool — warn, but do NOT degrade: widening
-		// the scope costs a request per entry and is the operator's call.
+		// `quota-first` used to warn when an endpoint-only block on the default
+		// `scope: "active"` would only ever read the entry in effect. Both the field and
+		// that warning are gone: the strategy needs a reading per entry, and the probe
+		// rule itself now takes care of it (each entry once, under `quota-first`). What
+		// is left to pin is that such a block neither degrades the strategy nor warns.
 		const oneEntryQuota = {
 			from: ["endpoint"],
-			endpoint: { url: "https://x.example/usage", scope: "active" },
+			endpoint: { url: "https://x.example/usage" },
 			quotas: [{ id: "a", usedPct: "p" }],
 		};
 		const narrowWarnings = [];
 		check(
-			"strategy: 'quota-first' + endpoint-only WITHOUT scope 'all' does not degrade",
+			"strategy: 'quota-first' + endpoint-only does not degrade and does not warn",
 			normalizeStrategy("quota-first", "keys", "pool", narrowWarnings, { quota: oneEntryQuota }) ===
-				"quota-first",
+				"quota-first" && narrowWarnings.length === 0,
 			narrowWarnings.join(" | "),
-		);
-		check(
-			"strategy: ...and warns that only the entry in effect would be probed",
-			narrowWarnings.some((w) => w.includes("scope") && w.includes("active")),
-			narrowWarnings.join(" | "),
-		);
-
-		const wideWarnings = [];
-		const wideQuota = { ...oneEntryQuota, endpoint: { ...oneEntryQuota.endpoint, scope: "all" } };
-		check(
-			"strategy: ...with scope 'all' it does not warn",
-			normalizeStrategy("quota-first", "keys", "pool", wideWarnings, { quota: wideQuota }) === "quota-first" &&
-				wideWarnings.length === 0,
-			wideWarnings.join(" | "),
 		);
 
 		const headerWarnings = [];
 		const headerQuota = {
 			from: ["headers", "endpoint"],
 			headers: { used: "x-used" },
-			endpoint: { url: "https://x.example/usage", scope: "active" },
+			endpoint: { url: "https://x.example/usage" },
 			quotas: [{ id: "a", usedPct: "used" }],
 		};
 		check(
-			"strategy: ...a headers source keeps it from warning too",
+			"strategy: ...same for a headers+endpoint block",
 			normalizeStrategy("quota-first", "keys", "pool", headerWarnings, { quota: headerQuota }) === "quota-first" &&
 				headerWarnings.length === 0,
 			headerWarnings.join(" | "),
@@ -1860,8 +1954,752 @@ if (configImportError !== undefined) {
 	}
 }
 
+// ---------------------------------------------------------------------------
+// 10. custom fields — a bucket key the loader does not know is a PATH into the
+//     provider document, carried into the reading as a DISPLAY value and
+//     rendered by name
+// ---------------------------------------------------------------------------
+//
+// Nothing here is provider-aware: `requests` and `models` are words this loader
+// never learns, so a pool declares them as flat bucket keys and a template reads
+// them back. What the cases below pin down is the SHAPE of that contract — a
+// name is present exactly when the document had a usable value at its path, and
+// the value is reduced to something a footer can print rather than stringified
+// blind.
+
+// Custom fields are read through a CONFIG, so this half is guarded like section
+// 9: without config.ts there is no `normalizeQuota` to build one with.
+if (configImportError !== undefined) {
+	console.log(
+		`SKIP  10. custom fields — config.ts could not be imported in this environment: ${configImportError}`,
+	);
+} else {
+	// The declaration is FLAT: `requests` sits beside `usedPct`, not inside a
+	// nested `fields` wrapper. The loader collects every key it does not read
+	// itself.
+	const customCfg = norm({
+		from: "endpoint",
+		endpoint: { url: "https://x.example/usage" },
+		quotas: [
+			{
+				id: "free",
+				primary: true,
+				usedPct: "used_pct",
+				requests: "req_used",
+				models: "models",
+			},
+		],
+	});
+	check(
+		"custom: a key the loader does not read lands in `fields` as a path",
+		sameShape(customCfg.cfg?.quotas[0]?.fields, { models: "models", requests: "req_used" }),
+		JSON.stringify(customCfg.cfg?.quotas[0]?.fields),
+	);
+	// The declaration becomes a `fields` ENTRY and nothing else, so the bucket holds
+	// exactly the keys the loader reads itself plus that one map. Asserting the WHOLE
+	// key set (rather than "`requests` is not a key") is what makes this case detect
+	// the bug it names: `quotas[0].requests === undefined` was also true with the whole
+	// collection reverted, where it proved nothing at all.
+	check(
+		"custom: the bucket holds exactly the loader's own keys plus `fields`",
+		sameShape(Object.keys(customCfg.cfg?.quotas[0] ?? {}).sort(), ["fields", "id", "primary", "usedPct"]),
+		JSON.stringify(Object.keys(customCfg.cfg?.quotas[0] ?? {}).sort()),
+	);
+	// ...and the declaration is CLEAN: no warning, both names present with their
+	// paths. The `fields` half is what makes "no warnings" worth asserting — a
+	// reverted collector warns about nothing either, and stays silent about a config
+	// it did not load.
+	check(
+		"custom: the declaration is clean — no warning, both names in the map",
+		customCfg.warnings.length === 0 &&
+			sameShape(customCfg.cfg?.quotas[0]?.fields, { models: "models", requests: "req_used" }),
+		`${customCfg.warnings.join(" | ")} fields=${JSON.stringify(customCfg.cfg?.quotas[0]?.fields)}`,
+	);
+
+	const customBody = { used_pct: 42, req_used: 128, models: ["a", "b"] };
+	const customSnap = readSnapshotFromBody(customCfg.cfg, customBody, NOW);
+	const customBucket = customSnap?.buckets[0];
+	check(
+		"custom: a numeric field reads as a number",
+		customBucket?.fields?.requests === 128,
+		JSON.stringify(customBucket?.fields),
+	);
+	check(
+		"custom: an array field reads as an array, order preserved",
+		sameShape(customBucket?.fields?.models, ["a", "b"]),
+		JSON.stringify(customBucket?.fields?.models),
+	);
+
+	const stringBucket = readSnapshotFromBody(customCfg.cfg, { ...customBody, req_used: "128" }, NOW)
+		?.buckets[0];
+	check(
+		'custom: a numeric STRING is kept as a string ("128"), not coerced to a number',
+		stringBucket?.fields?.requests === "128" && typeof stringBucket?.fields?.requests === "string",
+		JSON.stringify(stringBucket?.fields?.requests),
+	);
+
+	// A path that resolves nothing is the SAME thing as an undeclared field, so
+	// the name must be absent rather than bound to `undefined`/0/"". A present-
+	// but-empty name is the one answer a template could not tell from a real zero.
+	const missingBucket = readSnapshotFromBody(customCfg.cfg, { used_pct: 42, models: ["a"] }, NOW)
+		?.buckets[0];
+	check(
+		"custom: a path that resolves nothing leaves the NAME ABSENT",
+		missingBucket?.fields !== undefined && "requests" in missingBucket.fields === false,
+		JSON.stringify(missingBucket?.fields),
+	);
+	check(
+		"custom: the sibling field that DID resolve is still there",
+		sameShape(missingBucket?.fields?.models, ["a"]),
+	);
+
+	// A `pick` and a custom field on the SAME bucket, which is where the array rule
+	// earns its keep: `pick` narrows every array the walk crosses, and a field may
+	// point at an array of STRINGS (a model list) that property equality can never
+	// match. Narrowing it anyway turned the field into a silent miss — a declaration
+	// the user can see in their config and never in their footer — while the pick must
+	// still narrow the array the METRIC comes from.
+	const pickedCfg = norm({
+		from: "endpoint",
+		endpoint: { url: "https://x.example/usage" },
+		quotas: [
+			{
+				id: "free",
+				primary: true,
+				usedPct: "buckets.used_pct",
+				pick: { modelId: "gpt-4" },
+				models: "models",
+			},
+		],
+	}).cfg;
+	const pickedBucket = readSnapshotFromBody(
+		pickedCfg,
+		{
+			buckets: [
+				{ modelId: "gpt-4", used_pct: 10 },
+				{ modelId: "other", used_pct: 90 },
+			],
+			models: ["m1", "m2"],
+		},
+		NOW,
+	)?.buckets[0];
+	check(
+		"custom: `pick` still narrows the array the METRIC comes from",
+		pickedBucket?.usedPct === 10,
+		JSON.stringify(pickedBucket),
+	);
+	check(
+		"custom: ...and a string-array field on the same bucket SURVIVES the pick",
+		sameShape(pickedBucket?.fields?.models, ["m1", "m2"]),
+		JSON.stringify(pickedBucket?.fields),
+	);
+
+	// Every printable shape, and every shape that is NOT printable. The bucket
+	// keeps a metric of its own so it can never be dropped for another reason.
+	const shapeCfg = norm({
+		from: "endpoint",
+		endpoint: { url: "https://x.example/usage" },
+		quotas: [
+			{
+				id: "free",
+				primary: true,
+				usedPct: "used_pct",
+				obj: "obj_val",
+				nul: "null_val",
+				arr_obj: "arr_obj",
+				mixed: "mixed",
+				flag: "flag",
+				frac: "frac",
+				int: "int",
+				list: "list",
+			},
+		],
+	}).cfg;
+	const shapeBody = {
+		used_pct: 10,
+		obj_val: { a: 1 },
+		null_val: null,
+		arr_obj: [{ a: 1 }],
+		mixed: ["x", { a: 1 }, 7, null],
+		flag: true,
+		frac: 3.14159,
+		int: 7,
+		list: ["a", "b"],
+	};
+	const shapeFields = readSnapshotFromBody(shapeCfg, shapeBody, NOW)?.buckets[0]?.fields;
+	check("custom: an object is DROPPED (never '[object Object]')", shapeFields !== undefined && !("obj" in shapeFields));
+	check("custom: a null is DROPPED (a miss, never a zero)", !("nul" in shapeFields));
+	check(
+		"custom: an array of objects is a miss, not an empty list",
+		!("arr_obj" in shapeFields),
+		JSON.stringify(shapeFields?.arr_obj),
+	);
+	check(
+		"custom: an array mixing scalars and objects keeps ONLY the scalars",
+		sameShape(shapeFields?.mixed, ["x", 7]),
+		JSON.stringify(shapeFields?.mixed),
+	);
+	check("custom: a boolean renders 'true'", formatFieldValue(shapeFields.flag) === "true");
+	check(
+		"custom: a fractional number rounds to 2dp",
+		formatFieldValue(shapeFields.frac) === "3.14",
+		formatFieldValue(shapeFields.frac),
+	);
+	check("custom: an integer prints verbatim", formatFieldValue(shapeFields.int) === "7");
+	check("custom: an array joins with ', '", formatFieldValue(shapeFields.list) === "a, b");
+
+	// A token has to mean exactly ONE thing, so a name the renderer already
+	// answers is refused — the built-in keeps rendering, the declaration warns.
+	const reserved = norm({
+		from: "endpoint",
+		endpoint: { url: "https://x.example/usage" },
+		quotas: [
+			{
+				id: "free",
+				primary: true,
+				usedPct: "used_pct",
+				resetAt: "reset_at",
+				bar: "barish",
+				count: "countish",
+				resetIn: "resetish",
+			},
+		],
+	});
+	check(
+		"custom: a reserved token name warns for EACH of bar/count/resetIn",
+		["bar", "count", "resetIn"].every((name) =>
+			reserved.warnings.some((w) => w.includes(`.${name}"`) && w.includes("built-in wins")),
+		),
+		reserved.warnings.join(" | "),
+	);
+	check(
+		"custom: a bucket whose only extras were reserved keeps no fields map",
+		reserved.cfg?.quotas[0]?.fields === undefined,
+		JSON.stringify(reserved.cfg?.quotas[0]?.fields),
+	);
+	// The refusal above is a CONFIG decision, so on its own it says nothing about the
+	// RENDERER — and the renderer is where "the built-in wins" has to be true, because
+	// a bucket can carry any `fields` map at all (a snapshot built by hand, a map from
+	// an older config, or the loader's reserved-name rule being relaxed later). The
+	// snapshot below therefore carries a `fields` map that tries to take over all three
+	// names, and every case asks for the BUILT-IN value: with the switch consulting
+	// `fields` first, `bar` and `resetIn` each render "SHADOW" and fail (verified by
+	// reverting it). `count` is asserted for a smaller reason and is labelled as much:
+	// it is answered before the bucket is even looked up, so the only way a bucket
+	// field could take it over is that early return moving, and this case notices.
+	const shadowedSnap = snapOf({
+		id: "free",
+		kind: "window",
+		unit: "percent",
+		usedPct: 42,
+		resetAt: NOW + 45 * MINUTE,
+		fields: { bar: "SHADOW", count: "SHADOW", resetIn: "SHADOW" },
+	});
+	check(
+		"custom: a `fields` map can never take over the built-in bar",
+		formatQuotaFooter(shadowedSnap, "{{free.bar}}", NOW) === "██████░░░░░░░░",
+		formatQuotaFooter(shadowedSnap, "{{free.bar}}", NOW),
+	);
+	check(
+		"custom: ...nor the snapshot-level count, which is answered before any bucket field",
+		formatQuotaFooter(shadowedSnap, "{{count}}", NOW) === "1",
+		formatQuotaFooter(shadowedSnap, "{{count}}", NOW),
+	);
+	check(
+		"custom: ...nor resetIn",
+		formatQuotaFooter(shadowedSnap, "{{free.resetIn}}", NOW) === "45m",
+		formatQuotaFooter(shadowedSnap, "{{free.resetIn}}", NOW),
+	);
+
+	// `fields` is a plain object, so a lookup BY NAME also answers INHERITED members:
+	// `constructor`, `toString`, `valueOf`, `hasOwnProperty` and `__proto__`. Left
+	// alone, a token naming one of those hands `formatFieldValue` a FUNCTION, which
+	// throws on `.map(...)` while the status line is being rendered — and the caller's
+	// blanket catch swallows the throw, so the line simply freezes with no diagnostic
+	// anywhere. `Object.hasOwn` is the fix: the token renders NOTHING, and never
+	// throws.
+	//
+	// The bucket under test is the one read above from `customCfg`, whose `fields` map
+	// is POPULATED (requests/models). It has to be: with an empty map every one of
+	// these cases would pass for the wrong reason.
+	check(
+		"custom: the inherited-member cases run against a bucket that HAS fields",
+		customBucket?.fields !== undefined && Object.keys(customBucket.fields).length === 2,
+		JSON.stringify(customBucket?.fields),
+	);
+	let inheritedThrew = false;
+	const inheritedRendered = [];
+	try {
+		for (const name of ["constructor", "toString", "valueOf", "hasOwnProperty", "__proto__"]) {
+			inheritedRendered.push(formatQuotaFooter(customSnap, `{{free.${name}}}`, NOW));
+		}
+	} catch (error) {
+		inheritedThrew = String(error);
+	}
+	check(
+		"custom: a token naming an inherited member renders NOTHING (and never throws)",
+		inheritedThrew === false && inheritedRendered.every((text) => text === undefined),
+		inheritedThrew || JSON.stringify(inheritedRendered),
+	);
+
+	// The two remaining refusals: a name that is nothing, and a value that is not
+	// a path. Both cost the field and warn; the bucket survives on its metric.
+	const malformed = norm({
+		from: "endpoint",
+		endpoint: { url: "https://x.example/usage" },
+		quotas: [
+			{ id: "free", primary: true, usedPct: "used_pct", "": "empty_val", weird_num: 5, weird_obj: { a: 1 } },
+		],
+	});
+	check(
+		"custom: an empty-name key warns and is ignored",
+		malformed.warnings.some((w) => w.includes("empty name")),
+		malformed.warnings.join(" | "),
+	);
+	check(
+		"custom: a numeric value is not a path — warns and is ignored",
+		malformed.warnings.some((w) => w.includes("quota.quotas[0].weird_num") && w.includes("must be a string")),
+		malformed.warnings.join(" | "),
+	);
+	check(
+		"custom: an object value is not a path — warns and is ignored",
+		malformed.warnings.some((w) => w.includes("quota.quotas[0].weird_obj") && w.includes("must be a string")),
+		malformed.warnings.join(" | "),
+	);
+	check(
+		"custom: none of the malformed extras survives into the config",
+		malformed.cfg?.quotas[0]?.fields === undefined,
+		JSON.stringify(malformed.cfg?.quotas[0]?.fields),
+	);
+
+	// The other half of that rule: a name the RENDERER could not address back with ONE
+	// meaning is refused at load, one warning each. The dot is the sharp case — a token
+	// is split on its FIRST dot, so `{{free.a.b}}` reads as bucket `free` + field
+	// `a.b`, while a dotted BUCKET id (which the loader allows) needs that very same
+	// spelling for the `host.name` + `usedPct`. One spelling cannot carry both, so a
+	// dotted field name is refused rather than sitting in a config meaning one thing or
+	// the other depending on the ids beside it. The asymmetry with dotted PATHS is
+	// deliberate: the walker splits paths (every metric path is dotted), the renderer
+	// splits a token exactly once. `__proto__` and `constructor` are refused from the
+	// same side: a plain-object lookup answers them from the PROTOTYPE, so a bucket
+	// assigning one would store nothing the reader could ever look up again.
+	const unaddressable = norm({
+		from: "endpoint",
+		endpoint: { url: "https://x.example/usage" },
+		quotas: [
+			{
+				id: "free",
+				primary: true,
+				usedPct: "used_pct",
+				"req-used": "ok_val",
+				"a.b": "dotted_val",
+				"with space": "space_val",
+				"·": "middle_dot_val",
+				"": "empty_val",
+				["__proto__"]: "proto_val",
+				constructor: "ctor_val",
+			},
+		],
+	});
+	check(
+		"custom: each unusable name is refused with EXACTLY one warning",
+		unaddressable.warnings.length === 6,
+		unaddressable.warnings.join(" | "),
+	);
+	check(
+		"custom: ...a dotted name is refused (a dot is read as the bucket separator)",
+		unaddressable.warnings.filter((w) => w.includes('.a.b"') && w.includes("bucket separator")).length === 1,
+		unaddressable.warnings.join(" | "),
+	);
+	check(
+		"custom: ...a space, a middle dot and the empty name likewise",
+		["with space", "·"].every((name) =>
+			unaddressable.warnings.some((w) => w.includes(`.${name}"`) && w.includes("bucket separator")),
+		) && unaddressable.warnings.some((w) => w.includes("empty name")),
+		unaddressable.warnings.join(" | "),
+	);
+	check(
+		"custom: ...and a prototype member is refused as unreadable",
+		["__proto__", "constructor"].every((name) =>
+			unaddressable.warnings.some(
+				(w) => w.includes(`.${name}"`) && w.includes("built-in JavaScript object member"),
+			),
+		),
+		unaddressable.warnings.join(" | "),
+	);
+	// The grammar's ACCEPT side is asserted in the same case, so a refusal cannot pass
+	// by rejecting everything: `req-used` is addressable and is the only survivor.
+	check(
+		"custom: none of the refused names reaches `fields` — only the addressable one does",
+		sameShape(unaddressable.cfg?.quotas[0]?.fields, { "req-used": "ok_val" }),
+		JSON.stringify(unaddressable.cfg?.quotas[0]?.fields),
+	);
+	// A custom field is DECORATION for a reading, never a reading. A bucket whose
+	// metric did not resolve is dropped even though its fields would have printed
+	// — otherwise a bucket could enter the snapshot carrying nothing but garnish
+	// for a measurement nobody took.
+	const phantomCfg = norm({
+		from: "endpoint",
+		endpoint: { url: "https://x.example/usage" },
+		quotas: [
+			{ id: "phantom", primary: true, usedPct: "missing_metric", requests: "req_used", models: "models" },
+		],
+	}).cfg;
+	const phantomBody = { req_used: 128, models: ["a", "b"] };
+	check(
+		"custom: a bucket naming only a MISSING metric still keeps its declared fields",
+		phantomCfg?.quotas[0]?.usedPct === "missing_metric" &&
+			sameShape(phantomCfg?.quotas[0]?.fields, { models: "models", requests: "req_used" }),
+	);
+	const phantomRead =
+		phantomCfg === undefined ? "config-dropped" : readBucket(phantomCfg.quotas[0], phantomBody, NOW);
+	check(
+		"custom: ...but the bucket is DROPPED — custom fields never ARE a reading",
+		phantomRead === undefined,
+		JSON.stringify(phantomRead),
+	);
+	check(
+		"custom: ...so the snapshot carries no bucket at all",
+		phantomCfg === undefined || readSnapshotFromBody(phantomCfg, phantomBody, NOW) === undefined,
+	);
+}
+
+// ---------------------------------------------------------------------------
+// 11. the default footer and the segment rule
+// ---------------------------------------------------------------------------
+//
+// The default template is chosen by the primary bucket's shape, and its
+// optional tokens are placed so that a MISSING field takes its separator with
+// it. That is a property of `formatQuotaFooter`, not of the token renderer: the
+// template is split on `·` and an empty segment is removed whole.
+
+const requestsSnap = snapOf({
+	id: "free",
+	kind: "window",
+	unit: "percent",
+	usedPct: 42,
+	resetAt: NOW + 45 * MINUTE,
+	exhausted: true,
+	fields: { requests: 128 },
+});
+const requestsDefault = formatQuotaFooter(requestsSnap, undefined, NOW);
+check(
+	"default: a requests field and exhausted:true render in their own segments",
+	requestsDefault === "██████░░░░░░░░ 42% · 128 · 45m · exhausted",
+	requestsDefault,
+);
+check(
+	"default: ...including the request count and the word 'exhausted'",
+	typeof requestsDefault === "string" && requestsDefault.includes("128") && requestsDefault.includes("exhausted"),
+);
+
+// The same shape WITHOUT the field: the count's segment has to vanish, separator
+// and all. This is the case the `({{...}})` form would fail — the parentheses
+// would survive as `()`.
+const noRequestsSnap = snapOf({ id: "free", kind: "window", unit: "percent", usedPct: 42, resetAt: NOW + 45 * MINUTE });
+const noRequestsDefault = formatQuotaFooter(noRequestsSnap, undefined, NOW);
+check(
+	"default: with NO requests field the line is bar · percentage · countdown",
+	noRequestsDefault === "██████░░░░░░░░ 42% · 45m",
+	noRequestsDefault,
+);
+check(
+	"default: ...no double separator, no trailing separator, no empty segment",
+	typeof noRequestsDefault === "string" &&
+		!noRequestsDefault.includes("·  ·") &&
+		!noRequestsDefault.endsWith(" · ") &&
+		!noRequestsDefault.includes("()") &&
+		!/\s·\s*$/.test(noRequestsDefault),
+	noRequestsDefault,
+);
+
+// A remaining-only primary has no denominator, so the percentage default would
+// leave a dangling `%`; the adaptive default prints the amount and `left`.
+const remainingFooterSnap = snapOf({ id: "balance", kind: "balance", unit: "usd", remaining: 12.5 });
+const remainingFooterDefault = formatQuotaFooter(remainingFooterSnap, undefined, NOW);
+check(
+	"default: a remaining-only primary renders '<n> left'",
+	remainingFooterDefault === "░░░░░░░░░░░░░░ $12.50 left",
+	remainingFooterDefault,
+);
+check(
+	"default: ...and does not print a dangling '%'",
+	typeof remainingFooterDefault === "string" && !remainingFooterDefault.includes("%"),
+	remainingFooterDefault,
+);
+
+// An EXPLICIT template is honoured verbatim: the user's literal punctuation is
+// theirs, so an optional token wrapped in literals does NOT vanish. The honest
+// behaviour is asserted rather than the tidier one: `[]` stays when `models` is
+// missing, which is why the DEFAULT never wraps a token in literals.
+const explicitBoth = snapOf({
+	id: "free",
+	kind: "window",
+	unit: "percent",
+	usedPct: 42,
+	resetAt: NOW + 45 * MINUTE,
+	fields: { requests: 128, models: ["a", "b"] },
+});
+const explicitTemplate =
+	"{{free.bar}} {{free.usedPct}}% ({{free.requests}}) · {{free.resetIn}} [{{free.models}}]";
+const explicitRendered = formatQuotaFooter(explicitBoth, explicitTemplate, NOW);
+check(
+	"template: an explicit template renders its literals verbatim",
+	typeof explicitRendered === "string" && explicitRendered.includes("(128)") && explicitRendered.includes("[a, b]"),
+	explicitRendered,
+);
+const explicitMissing = snapOf({
+	id: "free",
+	kind: "window",
+	unit: "percent",
+	usedPct: 42,
+	resetAt: NOW + 45 * MINUTE,
+	fields: { requests: 128 },
+});
+const explicitMissingRendered = formatQuotaFooter(explicitMissing, explicitTemplate, NOW);
+check(
+	"template: literals AROUND an optional token do not vanish — '[]' is kept",
+	typeof explicitMissingRendered === "string" && explicitMissingRendered.includes("[]"),
+	explicitMissingRendered,
+);
+check(
+	"template: an unknown token still renders as nothing",
+	formatQuotaFooter(noRequestsSnap, "x{{bogus}}y", NOW) === "xy",
+	formatQuotaFooter(noRequestsSnap, "x{{bogus}}y", NOW),
+);
+check(
+	"template: a template of only unknown tokens returns undefined",
+	formatQuotaFooter(noRequestsSnap, "{{bogus}}", NOW) === undefined,
+	String(formatQuotaFooter(noRequestsSnap, "{{bogus}}", NOW)),
+);
+
+// ---------------------------------------------------------------------------
+// 12. quota urgency — compareQuotaUrgency and the ONE 'spent' predicate
+// ---------------------------------------------------------------------------
+//
+// `compareQuotaUrgency` is the order `/keyrouter quota` lists under
+// `quota-first`, built from the comparison the PICKER selects with. The last
+// case is the regression the fix wave closed: an `unlimited` bucket also reading
+// `usedPct: 100` (GitHub Copilot's `premium_interactions` shape) was treated as
+// spent downstream, benching the very credential the flag exists to protect.
+
+const quotaBucket = (extra) => ({ id: "a", kind: "window", unit: "percent", ...extra });
+const resetsOf = (buckets) => buckets.map((bucket) => bucket.resetAt);
+
+const byReset = [
+	quotaBucket({ resetAt: NOW + 3 * HOUR, usedPct: 10 }),
+	quotaBucket({ resetAt: NOW + HOUR, usedPct: 10 }),
+	quotaBucket({ resetAt: NOW + 5 * MINUTE, usedPct: 10 }),
+];
+check(
+	"urgency: windows sort by soonest reset (3h/1h/5m -> 5m, 1h, 3h)",
+	sameShape(resetsOf([...byReset].sort(compareQuotaUrgency)), [NOW + 5 * MINUTE, NOW + HOUR, NOW + 3 * HOUR]),
+	JSON.stringify(resetsOf([...byReset].sort(compareQuotaUrgency))),
+);
+
+const equalResets = [
+	quotaBucket({ resetAt: NOW + HOUR, usedPct: 30 }),
+	quotaBucket({ resetAt: NOW + HOUR, usedPct: 80 }),
+];
+check(
+	"urgency: equal resets put the higher usedPct first",
+	compareQuotaUrgency(equalResets[0], equalResets[1]) > 0 &&
+		compareQuotaUrgency(equalResets[1], equalResets[0]) < 0,
+);
+check(
+	"urgency: ...so the sort keeps the FULLER window in front",
+	sameShape([...equalResets].sort(compareQuotaUrgency).map((bucket) => bucket.usedPct), [80, 30]),
+);
+
+const equalRemaining = [
+	quotaBucket({ resetAt: NOW + HOUR, remaining: 50 }),
+	quotaBucket({ resetAt: NOW + HOUR, remaining: 5 }),
+];
+check(
+	"urgency: equal resets with NO usedPct put the smaller remaining first",
+	compareQuotaUrgency(equalRemaining[0], equalRemaining[1]) > 0 &&
+		sameShape([...equalRemaining].sort(compareQuotaUrgency).map((bucket) => bucket.remaining), [5, 50]),
+);
+
+const window = quotaBucket({ resetAt: NOW + HOUR, usedPct: 10 });
+const balanceBucket = quotaBucket({ kind: "balance", unit: "usd", remaining: 999 });
+check(
+	"urgency: any usable window sorts before any balance",
+	compareQuotaUrgency(window, balanceBucket) < 0 && compareQuotaUrgency(balanceBucket, window) > 0,
+);
+const smallBalance = quotaBucket({ kind: "balance", unit: "usd", remaining: 5 });
+const largeBalance = quotaBucket({ kind: "balance", unit: "usd", remaining: 50 });
+check(
+	"urgency: balances put the LARGER remaining first",
+	compareQuotaUrgency(smallBalance, largeBalance) > 0 &&
+		sameShape([smallBalance, largeBalance].sort(compareQuotaUrgency).map((bucket) => bucket.remaining), [50, 5]),
+);
+
+// Spent, however soon it resets: a soon reset is not a reason to serve an
+// allowance with nothing left in it.
+const spentByFlag = quotaBucket({ resetAt: NOW + MINUTE, usedPct: 100, exhausted: true });
+const spentByPercent = quotaBucket({ resetAt: NOW + MINUTE, usedPct: 100 });
+const roomy = quotaBucket({ resetAt: NOW + 2 * HOUR, usedPct: 10 });
+check(
+	"urgency: a spent bucket sorts AFTER a usable one whose reset is later",
+	compareQuotaUrgency(spentByFlag, roomy) > 0 && compareQuotaUrgency(spentByPercent, roomy) > 0,
+);
+check(
+	"urgency: ...so the usable window leads the sort",
+	[spentByFlag, roomy].sort(compareQuotaUrgency)[0] === roomy,
+);
+
+// The regression: unlimited outranks the 100% reading, so the bucket races.
+const unlimitedFull = quotaBucket({ resetAt: NOW + MINUTE, usedPct: 100, unlimited: true });
+const meteredLate = quotaBucket({ resetAt: NOW + HOUR, usedPct: 50 });
+check(
+	"urgency: unlimited:true with usedPct:100 is NOT spent — it sorts among the usable by reset",
+	compareQuotaUrgency(unlimitedFull, meteredLate) < 0 && compareQuotaUrgency(meteredLate, unlimitedFull) > 0,
+);
+check(
+	"urgency: ...and still outranks a metered bucket at the same reset (no spent penalty)",
+	compareQuotaUrgency(
+		quotaBucket({ resetAt: NOW + MINUTE, usedPct: 100, unlimited: true }),
+		quotaBucket({ resetAt: NOW + MINUTE, usedPct: 50 }),
+	) < 0,
+);
+
+check(
+	"urgency: undefined (no reading) sorts last",
+	compareQuotaUrgency(undefined, roomy) > 0 && compareQuotaUrgency(roomy, undefined) < 0,
+);
+check("urgency: two absent readings compare equal", compareQuotaUrgency(undefined, undefined) === 0);
+const noReset = quotaBucket({ usedPct: 10 });
+check(
+	"urgency: a window with no resetAt sorts with the unrankable, never first",
+	compareQuotaUrgency(noReset, roomy) > 0 &&
+		compareQuotaUrgency(roomy, noReset) < 0 &&
+		compareQuotaUrgency(noReset, undefined) < 0,
+);
+
+check(
+	"isBucketSpent: unlimited outranks an exhausted flag",
+	isBucketSpent(quotaBucket({ unlimited: true, exhausted: true })) === false,
+);
+check(
+	"isBucketSpent: unlimited outranks usedPct 100",
+	isBucketSpent(quotaBucket({ unlimited: true, usedPct: 100 })) === false,
+);
+check("isBucketSpent: exhausted IS spent", isBucketSpent(quotaBucket({ exhausted: true })) === true);
+check("isBucketSpent: usedPct 100 IS spent", isBucketSpent(quotaBucket({ usedPct: 100 })) === true);
+check("isBucketSpent: remaining 0 IS spent", isBucketSpent(quotaBucket({ remaining: 0 })) === true);
+check("isBucketSpent: remaining 5 is NOT spent", isBucketSpent(quotaBucket({ remaining: 5 })) === false);
+	check("isBucketSpent: no reading is not spent", isBucketSpent(undefined) === false);
+
+	// ONE predicate, two callers: `derivedExhausted` decides the flag when a reading is
+	// BUILT, `isBucketSpent` is what the picker and the comparator ask later. A drift
+	// between them is exactly how a healthy credential gets benched, so the numeric
+	// table below asserts the expected verdict AND that both agree on it. `limit` is
+	// the field that separates "spent" from "full": a limit of 0 means "no cap
+	// configured", so on its own it is never a verdict — while it must not SUPPRESS a
+	// verdict the percentage or the remainder already gave.
+	const spentCases = [
+		{ usedPct: 100, limit: undefined, remaining: undefined, spent: true },
+		{ usedPct: 99.9, limit: undefined, remaining: undefined, spent: false },
+		{ usedPct: undefined, limit: 0, remaining: 500, spent: false },
+		{ usedPct: undefined, limit: 0, remaining: undefined, spent: false },
+		{ usedPct: 100, limit: 0, remaining: 500, spent: true },
+		{ usedPct: undefined, limit: 100, remaining: 0, spent: true },
+		{ usedPct: undefined, limit: 100, remaining: -1, spent: true },
+		{ usedPct: 0, limit: 0, remaining: 0, spent: true },
+		{ usedPct: undefined, limit: undefined, remaining: undefined, spent: false },
+	];
+	const spentMismatch = spentCases.filter(
+		(c) =>
+			derivedExhausted(c.usedPct, c.limit, c.remaining) !== c.spent ||
+			isBucketSpent(quotaBucket({ usedPct: c.usedPct, limit: c.limit, remaining: c.remaining })) !== c.spent,
+	);
+	check(
+		"isBucketSpent agrees with derivedExhausted on every numeric shape (a limit of 0 is never a verdict)",
+		spentMismatch.length === 0,
+		JSON.stringify(spentMismatch),
+	);
+
+	// `isRankableBucket` is the ONE answer to "can an ordering rank this reading".
+	// Two callers ask it — the `/keyrouter quota` table (which shows an order only
+	// with TWO or more rankable readings) and `compareQuotaUrgency`'s tier — so a
+	// disagreement between them would be a table in an order the picker would never
+	// take. The last block pins the delegation itself against the tier rule the
+	// comparator applied before it started delegating.
+	const rankableWindow = quotaBucket({ resetAt: NOW + HOUR, usedPct: 10 });
+	const unrankableWindow = quotaBucket({ usedPct: 10 });
+	const rankableBalance = quotaBucket({ kind: "balance", unit: "usd", remaining: 5 });
+	const unrankableBalance = quotaBucket({ kind: "balance", unit: "usd" });
+	const spentWithReset = quotaBucket({ resetAt: NOW + MINUTE, usedPct: 100, exhausted: true });
+	const spentByPercentOnly = quotaBucket({ resetAt: NOW + MINUTE, usedPct: 100 });
+	check("isRankableBucket: a window with a resetAt is rankable", isRankableBucket(rankableWindow) === true);
+	check("isRankableBucket: a window with NO resetAt is not", isRankableBucket(unrankableWindow) === false);
+	check("isRankableBucket: a balance with a remaining is rankable", isRankableBucket(rankableBalance) === true);
+	check("isRankableBucket: a balance with no remaining is not", isRankableBucket(unrankableBalance) === false);
+	check(
+		"isRankableBucket: a spent bucket is not rankable, however soon it resets",
+		isRankableBucket(spentWithReset) === false && isRankableBucket(spentByPercentOnly) === false,
+	);
+	check("isRankableBucket: a bucket with neither signal is not", isRankableBucket(quotaBucket({})) === false);
+	check("isRankableBucket: 'no reading at all' is not rankable", isRankableBucket(undefined) === false);
+	check(
+		"isRankableBucket: unlimited outranks usedPct 100, so it IS rankable",
+		isRankableBucket(unlimitedFull) === true,
+	);
+
+	// The tier `compareQuotaUrgency` used BEFORE it delegated to `isRankableBucket`,
+	// spelled out from the rule the comparator documents: 1 for anything an ordering
+	// cannot rank (spent, a balance with no remaining, a window with no reset instant),
+	// 0 otherwise. A change to the delegation that is not a change to this rule would
+	// reorder the quota table without failing a single ordering case above, so the
+	// equivalence is asserted here rather than assumed.
+	const referenceTier = (bucket) => {
+		if (isBucketSpent(bucket)) return 1;
+		if (bucket.kind === "balance") return bucket.remaining === undefined ? 1 : 0;
+		return bucket.resetAt === undefined ? 1 : 0;
+	};
+	const tieredSet = [
+		rankableWindow,
+		unrankableWindow,
+		rankableBalance,
+		unrankableBalance,
+		spentWithReset,
+		spentByPercentOnly,
+		unlimitedFull,
+		meteredLate,
+		noReset,
+	];
+	check(
+		"isRankableBucket: agrees with the documented tier rule on every shape",
+		tieredSet.every((bucket) => isRankableBucket(bucket) === (referenceTier(bucket) === 0)),
+		JSON.stringify(tieredSet.map((bucket) => [bucket.kind, bucket.resetAt, bucket.remaining, isRankableBucket(bucket)])),
+	);
+	const tierMismatches = [];
+	for (const a of tieredSet) {
+		for (const b of tieredSet) {
+			const expected = Math.sign(referenceTier(a) - referenceTier(b));
+			// Only pairs the TIERS separate: within a tier the comparator ranks by reset,
+			// usedPct or remaining, which is what the cases above already pin.
+			if (expected === 0) continue;
+			if (Math.sign(compareQuotaUrgency(a, b)) !== expected) {
+				tierMismatches.push([a.kind, b.kind, expected, Math.sign(compareQuotaUrgency(a, b))]);
+			}
+		}
+	}
+	check(
+		"urgency: ...so every bucket the tier ranks first is exactly the one the comparator sorts first",
+		tierMismatches.length === 0,
+		JSON.stringify(tierMismatches),
+	);
+	const sortedTiers = [...tieredSet].sort(compareQuotaUrgency).map(referenceTier);
+	check(
+		"urgency: ...and a full sort never lets a rankable bucket follow an unrankable one",
+		sortedTiers.every((tier, index) => index === 0 || sortedTiers[index - 1] <= tier),
+		JSON.stringify(sortedTiers),
+	);
+
 console.log(
 	`\n${checks - failures}/${checks} quota checks pass` +
-		(configImportError === undefined ? "" : " (section 9, config.ts, was SKIPPED — see above)"),
+		(configImportError === undefined ? "" : " (sections 9 and 10, config.ts, were SKIPPED — see above)"),
 );
 if (failures > 0) process.exit(1);
