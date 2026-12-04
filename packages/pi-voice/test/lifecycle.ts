@@ -30,6 +30,7 @@ import type { VoiceAnswerResult } from "../question.ts";
 import { DEFAULT_VOICE_CONFIG, patchVoiceConfig } from "../config.ts";
 import type { VoiceConfig } from "../config.ts";
 import { clearTakeoverRequest, readLock } from "../lock.ts";
+import voiceExtension from "../extension.ts";
 import { agentDir } from "../keychain.ts";
 
 // ---------------------------------------------------------------------------
@@ -1901,6 +1902,88 @@ await reloadCtl.stop();
 assert.equal(repointed.at(-1)?.id, "r-2", "the re-pointed relay is used after a reload");
 assert.equal(repointed.at(-1)?.reason, "voice-stopped");
 ok("setAnswerRelay re-points the controller at the reloaded runtime");
+
+// ---------------------------------------------------------------------------
+// 8. the extension entry: enabled/disabled and restart (LIFE-001, LIFE-003)
+// ---------------------------------------------------------------------------
+
+/**
+ * The extension needs a wider stub than makePi: it registers a flag, a command and
+ * a tool, and listens on the shared event bus. Audio is the silent sink, injected
+ * through the entry's test seam, so no microphone or ffmpeg is involved.
+ */
+function makeExtensionPi() {
+    const base = makePi();
+    const commands = new Map<string, (args: string, ctx: ExtensionContext) => Promise<void>>();
+    const tools = new Map<string, unknown>();
+    const bus = new Map<string, Set<(payload: unknown) => void>>();
+
+    const api = base.api as unknown as Record<string, unknown>;
+
+    api.registerFlag = () => {};
+    api.getFlag = () => false;
+    api.registerCommand = (name: string, def: { handler: (args: string, ctx: ExtensionContext) => Promise<void> }) => {
+        commands.set(name, def.handler);
+    };
+    api.registerTool = (def: unknown) => {
+        tools.set((def as { name: string }).name, def);
+    };
+    api.events = {
+        on: (channel: string, handler: (payload: unknown) => void) => {
+            const bucket = bus.get(channel) ?? new Set<(payload: unknown) => void>();
+
+            bus.set(channel, bucket);
+            bucket.add(handler);
+
+            return () => bucket.delete(handler);
+        },
+        emit: (channel: string, payload: unknown) => {
+            for (const handler of [...(bus.get(channel) ?? [])]) {
+                handler(payload);
+            }
+        },
+    };
+
+    return { pi: base, api: api as unknown as ExtensionAPI, commands, tools };
+}
+
+const ext = makeExtensionPi();
+const extSinks: SilentAudio[] = [];
+
+voiceExtension(ext.api, {
+    createAudio: (options) => {
+        const sink = new SilentAudio(options);
+
+        extSinks.push(sink);
+
+        return sink;
+    },
+});
+
+const voiceCommand = ext.commands.get("voice")!;
+const extCtx = makeCtx();
+const extIndex = live.connections.length;
+
+// session_start is what gives the extension its context; without it start() refuses.
+ext.pi.emit("session_start", { reason: "startup" }, extCtx);
+await until(() => ext.pi.activeHandlers() > 0, "extension: session_start wired");
+
+await voiceCommand("on", extCtx);
+await until(() => live.connections.length > extIndex && Boolean(live.connections[extIndex]?.setup), "extension: voice on");
+assert.ok(extSinks.length >= 1, "the injected audio sink was built");
+assert.equal(extSinks[0]!.started, 1, "the audio endpoint started");
+
+await voiceCommand('set {"enabled":false}', extCtx);
+await until(() => live.connections[extIndex]?.closed === true, "extension: enabled false closed the socket");
+await until(() => extSinks[0]!.stopped >= 1, "extension: enabled false stopped the audio");
+assert.equal(readLock(cwd), undefined, "enabled false released the workspace lock");
+ok("enabled:false tears the session down immediately");
+
+// Re-enabling with autoStart off must not open a socket behind the user's back.
+await voiceCommand('set {"enabled":true,"autoStart":false}', extCtx);
+await new Promise((resolve) => setTimeout(resolve, 500));
+assert.equal(live.connections.length, extIndex + 1, "re-enabling without autoStart stays quiet");
+ok("re-enabling without autoStart does not dial");
 
 await live.close();
 rmSync(sandbox, { recursive: true, force: true });

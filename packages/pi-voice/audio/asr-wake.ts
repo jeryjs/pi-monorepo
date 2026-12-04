@@ -73,6 +73,22 @@ export class NativeAsrWakeSpotter {
         this.#onError = onError;
     }
 
+    /**
+     * Test seam: build from an already-constructed recognizer.
+     *
+     * `create()` needs a real ASR model directory and the sherpa addon, so the reset
+     * behaviour could not be exercised without one. Production code never calls this.
+     */
+    static fromRecognizer(
+        recognizer: OnlineRecognizer,
+        stream: RecognizerStream,
+        phrases: readonly string[],
+        provider: string,
+        onError?: (message: string) => void,
+    ): NativeAsrWakeSpotter {
+        return new NativeAsrWakeSpotter(recognizer, stream, phrases, provider, onError);
+    }
+
     /** False once the recognizer has thrown repeatedly: the caller falls back to VAD. */
     get failed(): boolean {
         return this.#failed;

@@ -26,6 +26,7 @@ import {
     questionsFromArgs,
 } from "./question.ts";
 import { NativeTransport } from "./audio/native.ts";
+import type { AudioSink, NativeTransportOptions } from "./audio/native.ts";
 import { installCrashLog, lastCrash } from "./crashlog.ts";
 import { debugFromEnv, log, redactSecrets, setDebug, warn } from "./util.ts";
 
@@ -94,7 +95,19 @@ function riskOf(toolName: string, input: unknown): string | undefined {
     return undefined;
 }
 
-export default function voiceExtension(pi: ExtensionAPI): void {
+export default function voiceExtension(
+    pi: ExtensionAPI,
+    options: {
+        /**
+         * Test seam: the audio endpoint factory.
+         *
+         * The real transport opens a microphone and spawns ffmpeg, so the extension
+         * lifecycle could not be tested at all. Pi calls the entry with one argument,
+         * so production behaviour is unchanged.
+         */
+        createAudio?: (options: NativeTransportOptions) => AudioSink;
+    } = {},
+): void {
     let config = loadVoiceConfig();
 
     // Record why the process died, if it dies: exit code 129 is Pi's
@@ -194,6 +207,8 @@ export default function voiceExtension(pi: ExtensionAPI): void {
                 onQuestionAnswer: (result) => {
                     relayAnswer(result);
                 },
+                // Omitted in production, so the controller builds the real transport.
+                ...(options.createAudio ? { createAudio: options.createAudio } : {}),
             });
             // `pi_stop` must really abort the running turn; the context is replaced on
             // reload, so read it through the closure instead of capturing a value.

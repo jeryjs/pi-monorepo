@@ -15,6 +15,8 @@ import { DEFAULT_VOICE_CONFIG, normalizeVoiceConfig, patchReport, patchVoiceConf
 import { keySourceLabel, readKeyFromAuthJson, resolveGeminiKey } from "../keychain.ts";
 import { AcousticEchoCanceller, PlaybackReference, floatToInt16, resample24kTo16k } from "../audio/aec.ts";
 import { micVerdict, gainToFloat, playbackArgs } from "../audio/native.ts";
+import { NativeKeywordSpotter } from "../audio/kws.ts";
+import { NativeAsrWakeSpotter } from "../audio/asr-wake.ts";
 import { friendlyCloseError, isDormantClose, isFatalClose, isStaleHandleClose } from "../live/session.ts";
 import { editDistance, matchWakePhrase } from "../audio/wake-match.ts";
 import { clearWarnings, debugFromEnv, debugState, log, recentWarnings, redactSecrets, setDebug, warn } from "../util.ts";
@@ -890,6 +892,77 @@ test("AEC leaves the mic untouched when the reference is silent", () => {
             `silent reference altered the mic at ${i}: ${cleaned[i]}`,
         );
     }
+});
+
+test("the keyword spotter resets its stream so the wake word works twice", () => {
+    // The bug: nothing reset the stream after a keyword, so the matched audio stayed
+    // in the recognizer and the wake word fired exactly once per process.
+    let resets = 0;
+    let ready = false;
+    const stream = { acceptWaveform: () => {} };
+    const spotter = {
+        createStream: () => stream,
+        isReady: () => {
+            const was = ready;
+            ready = false;
+
+            return was;
+        },
+        decode: () => {},
+        getResult: () => ({ keyword: "HEY PI" }),
+        reset: () => {
+            resets++;
+        },
+    };
+    const fired: string[] = [];
+    const kws = NativeKeywordSpotter.fromSpotter(spotter, stream, "cpu", (keyword) => fired.push(keyword));
+
+    ready = true;
+    kws.feed(new Float32Array(320));
+    assert.deepEqual(fired, ["HEY PI"], "the first phrase fires");
+    assert.equal(resets, 1, "the stream was reset after firing");
+
+    // A second phrase must be heard too.
+    ready = true;
+    kws.feed(new Float32Array(320));
+    assert.deepEqual(fired, ["HEY PI", "HEY PI"], "the second phrase fires as well");
+    assert.equal(resets, 2, "and resets again");
+});
+
+test("the ASR spotter resets its segment so the wake word works twice", async () => {
+    let resets = 0;
+    let ready = false;
+    const stream = { acceptWaveform: () => {} };
+    const recognizer = {
+        createStream: () => stream,
+        isReady: () => {
+            const was = ready;
+            ready = false;
+
+            return was;
+        },
+        decode: () => {},
+        getResult: () => ({ text: "HEY PI" }),
+        isEndpoint: () => false,
+        reset: () => {
+            resets++;
+        },
+    };
+    const fired: string[] = [];
+    const asr = NativeAsrWakeSpotter.fromRecognizer(recognizer, stream, ["hey pi"], "cpu");
+
+    ready = true;
+    asr.feed(new Float32Array(320), (keyword) => fired.push(keyword));
+    assert.deepEqual(fired, ["HEY PI"], "the first phrase fires");
+    assert.equal(resets, 1, "the recognizer was reset after firing");
+
+    // Without the reset the segment stays open and #firedInSegment swallows this.
+    // The engine also has a 1200 ms cooldown, so let that lapse first.
+    await new Promise((resolve) => setTimeout(resolve, 1250));
+    ready = true;
+    asr.feed(new Float32Array(320), (keyword) => fired.push(keyword));
+    assert.deepEqual(fired, ["HEY PI", "HEY PI"], "the second phrase fires as well");
+    assert.equal(asr.failed, false, "the engine is still healthy");
 });
 
 test("the AEC reference is released on the playback clock, not on queue time", () => {

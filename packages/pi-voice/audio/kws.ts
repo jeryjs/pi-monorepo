@@ -187,6 +187,22 @@ export class NativeKeywordSpotter {
     }
 
     /**
+     * Test seam: build from an already-constructed spotter.
+     *
+     * `create()` needs a real model directory and the sherpa addon, so the reset
+     * behaviour could not be exercised without one. Production code never calls this.
+     */
+    static fromSpotter(
+        spotter: InstanceType<NonNullable<SherpaModule["KeywordSpotter"]>>,
+        stream: KwsStream,
+        provider: string,
+        onWake: (keyword: string) => void,
+        onError?: (message: string) => void,
+    ): NativeKeywordSpotter {
+        return new NativeKeywordSpotter(spotter, stream, provider, onWake, onError);
+    }
+
+    /**
      * Feed 16 kHz mono float audio. Fires the callback given to `create()` unless one
      * is passed here — the create() option used to be required and then ignored, so a
      * caller following the documented contract hit an undefined call that the empty
