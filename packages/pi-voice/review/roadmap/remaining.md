@@ -98,9 +98,23 @@ LIVE-009/010, LIFE-009/011/012) are now covered too.
 - **R1 — DONE**: pure-logic fixes, plus the seven omissions.
 - **R2 — PARTIAL**: staging path, input cache (keying and TTL), the ffplay
   ladder (AUDIO-009), the barge-in gate (AUDIO-010) and STATE-001 covered.
-  AUDIO-006, AUDIO-012 (concurrency), AUDIO-013 and AUDIO-016 still need a
-  fake ffmpeg/ffplay binary or a network stub on the test path; AUDIO-013's
-  tree kill is covered indirectly by the AUDIO-004 process-group test.
+  `test/fakebin.ts` adds a compiled fake ffmpeg/ffplay (`test/fixtures/fake-ff.c`,
+  gcc required, skips cleanly without one):
+  - AUDIO-009 **mutation-proven**: reverting the ladder to the old
+    "lived for a second" guard yields 2 player spawns instead of 6.
+  - AUDIO-014 **mutation-proven**: relaxing the TTL to 365 days returns the
+    stale device.
+  - AUDIO-016 **not proven**: the fake-binary check asserts the child is
+    reaped before `probeMic` resolves, but reverting the `await close` still
+    passes, because the kill completes during the caller's `await`. Kept as a
+    smoke-level assertion.
+  - AUDIO-006 **not covered**: reaching the guard needs the ASR branch, and
+    `NativeAsrWakeSpotter.create` does not settle without the real sherpa
+    addon, so the window cannot be opened hermetically.
+  - AUDIO-012 is covered by `stagingPath` uniqueness in `test/smoke.ts`;
+    AUDIO-013's tree kill is covered indirectly by the AUDIO-004
+    process-group test (its 15-minute timeout is a hard-coded constant, not
+    injectable).
 - **R3 — DONE**: direct checks for all five feature modules (including
   `features/session.ts`) in `test/features.ts`.
 - **R4 — DONE**: remote fixed, `pack:check` added, register banner added.

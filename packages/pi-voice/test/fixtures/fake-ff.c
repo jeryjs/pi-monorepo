@@ -49,7 +49,7 @@ static int has_arg(int argc, char **argv, const char *want) {
     return 0;
 }
 
-static void log_spawn(const char *program) {
+static void log_spawn(const char *program, int argc, char **argv) {
     const char *path = getenv("FAKE_LOG");
 
     if (!path || !*path) {
@@ -62,7 +62,11 @@ static void log_spawn(const char *program) {
         return;
     }
 
-    fprintf(out, "%s\n", program);
+    // The role separates capture from the -list_devices probe, and the pid lets
+    // a test prove the child is really gone (AUDIO-016).
+    const char *role = strstr(program, "ffplay") ? "player" : (has_arg(argc, argv, "-list_devices") ? "probe" : "capture");
+
+    fprintf(out, "%s role=%s pid=%lu\n", program, role, (unsigned long)GetCurrentProcessId());
     fclose(out);
 }
 
@@ -80,7 +84,7 @@ int main(int argc, char **argv) {
 
     // Logged only for real runs: the -version/-list_devices probes above must
     // not be counted, or a respawn test would pass without any respawn.
-    log_spawn(program);
+    log_spawn(program, argc, argv);
 
     // A real binary answers -version/-list_devices instantly; the probe relies
     // that, so FAKE_SLEEP_MS must not delay them.

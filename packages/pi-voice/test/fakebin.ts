@@ -84,12 +84,31 @@ function config(overrides: Partial<VoiceConfig> = {}): VoiceConfig {
  * capture restarts are counted separately from the player, so this measures
  * the respawn ladder rather than the capture loop.
  */
-function spawnCount(logPath: string, program: string): number {
+function spawnLog(logPath: string): string[] {
     try {
-        return readFileSync(logPath, "utf8").split(/\r?\n/).filter((line) => line === program).length;
+        return readFileSync(logPath, "utf8").split(/\r?\n/).filter(Boolean);
     } catch {
-        return 0;
+        return [];
     }
+}
+
+function spawnCount(logPath: string, program: string, role?: string): number {
+    return spawnLog(logPath).filter((line) => {
+        const [name, roleField] = line.split(" ");
+
+        return name === program && (role === undefined || roleField === `role=${role}`);
+    }).length;
+}
+
+/** The pid the fake reported for its first run of `program`. */
+function spawnPid(logPath: string, program: string, role?: string): number | undefined {
+    const line = spawnLog(logPath).find((entry) => {
+        const [name, roleField] = entry.split(" ");
+
+        return name === program && (role === undefined || roleField === `role=${role}`);
+    });
+
+    return line ? Number(line.match(/pid=(\d+)/)?.[1]) : undefined;
 }
 
 // ---------------------------------------------------------------------------
@@ -213,6 +232,48 @@ await test("the Windows input cache is keyed and expires hermetically", async ()
     } finally {
         rmSync(path, { force: true });
     }
+});
+
+// ---------------------------------------------------------------------------
+
+// AUDIO-006 (a stop() landing during start()'s wake-engine await) is NOT covered
+// here: reaching that await needs the ASR branch, and NativeAsrWakeSpotter.create
+// does not settle without the real sherpa addon, so the window cannot be opened
+// hermetically. The guard is three lines and is verified by inspection only.
+
+await test("the mic probe does not resolve until ffmpeg has exited", async () => {
+    if (!haveFakes) {
+        console.log("  skip  (no C compiler for the fake binaries)");
+
+        return;
+    }
+
+    const logPath = join(binDir, "probe.log");
+
+    process.env.FAKE_LOG = logPath;
+    // Emit far more audio than a 1 s probe consumes, so the probe is the side
+    // that stops ffmpeg rather than ffmpeg exiting on its own.
+    process.env.FAKE_FRAMES = "100000";
+    process.env.FAKE_FRAME_MS = "10";
+    process.env.FAKE_SLEEP_MS = "0";
+    delete process.env.FAKE_EXIT;
+
+    const { probeMic } = await import("../audio/native.ts");
+    const probe = await probeMic(config(), 1);
+
+    const pid = spawnPid(logPath, "ffmpeg.exe", "capture");
+
+    assert.ok(pid, "the fake reported its pid");
+
+    // killTree only signals; if probeMic resolved before the child was reaped,
+    // the pid would still exist here (AUDIO-016).
+    assert.throws(
+        () => process.kill(pid!, 0),
+        (error: NodeJS.ErrnoException) => error.code === "ESRCH",
+        "ffmpeg is gone before probeMic resolves",
+    );
+
+    assert.ok(probe.samples > 0, `the probe measured audio (${probe.samples} samples)`);
 });
 
 rmSync(binDir, { recursive: true, force: true });

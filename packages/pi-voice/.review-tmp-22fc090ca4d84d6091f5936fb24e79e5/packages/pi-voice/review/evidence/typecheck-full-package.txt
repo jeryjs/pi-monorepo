@@ -1,0 +1,47 @@
+$ tsc --noEmit -p tsconfig.json (full package, including tests; TS 6.0.3)
+audio/native.ts(285,25): error TS2322: Type '"ignore"' is not assignable to type 'StdioPipe'.
+audio/native.ts(774,29): error TS2322: Type '"ignore"' is not assignable to type 'StdioPipe'.
+audio/native.ts(873,21): error TS2322: Type '"ignore"' is not assignable to type 'StdioPipe'.
+bridge/tools.ts(284,35): error TS2339: Property 'freeText' does not exist on type '{ status: "answered" | "cancelled" | "partial"; count: number; unknown: string[]; }'.
+config.ts(228,5): error TS2322: Type '(value: unknown) => string | number | boolean | string[]' is not assignable to type '(value: unknown) => WakeEngine'.
+  Type 'string | number | boolean | string[]' is not assignable to type 'WakeEngine'.
+    Type 'string' is not assignable to type 'WakeEngine'.
+config.ts(243,5): error TS2322: Type '(value: unknown) => string | number | boolean | string[]' is not assignable to type '(value: unknown) => ThinkingLevelOption'.
+  Type 'string | number | boolean | string[]' is not assignable to type 'ThinkingLevelOption'.
+    Type 'string' is not assignable to type 'ThinkingLevelOption'.
+config.ts(255,5): error TS2322: Type '(value: unknown) => string | number | boolean | string[]' is not assignable to type '(value: unknown) => "nlms" | "half-duplex" | "off"'.
+  Type 'string | number | boolean | string[]' is not assignable to type '"nlms" | "half-duplex" | "off"'.
+    Type 'string' is not assignable to type '"nlms" | "half-duplex" | "off"'.
+config.ts(256,5): error TS2322: Type '(value: unknown) => string | number | boolean | string[]' is not assignable to type '(value: unknown) => Autonomy'.
+  Type 'string | number | boolean | string[]' is not assignable to type 'Autonomy'.
+    Type 'string' is not assignable to type 'Autonomy'.
+extension.ts(283,9): error TS2322: Type '() => Promise<StartResult>' is not assignable to type '() => Promise<void>'.
+  Type 'Promise<StartResult>' is not assignable to type 'Promise<void>'.
+    Type 'StartResult' is not assignable to type 'void'.
+extension.ts(409,33): error TS2339: Property 'setAlwaysOn' does not exist on type 'never'.
+extension.ts(597,15): error TS2322: Type '(_toolCallId: string, params: { enabled?: boolean | undefined; text?: string | undefined; action: "status" | "listen" | "sleep" | "always_on" | "speak"; }) => Promise<{ content: { type: "text"; text: string; }[]; }>' is not assignable to type '(toolCallId: string, params: { enabled?: boolean | undefined; text?: string | undefined; action: "status" | "listen" | "sleep" | "always_on" | "speak"; }, signal: AbortSignal | undefined, onUpdate: AgentToolUpdateCallback<...> | undefined, ctx: ExtensionToolContext) => Promise<...>'.
+  Type 'Promise<{ content: { type: "text"; text: string; }[]; }>' is not assignable to type 'Promise<AgentToolResult<unknown>>'.
+    Property 'details' is missing in type '{ content: { type: "text"; text: string; }[]; }' but required in type 'AgentToolResult<unknown>'.
+live/session.ts(775,41): error TS2345: Argument of type 'string | undefined' is not assignable to parameter of type 'string'.
+  Type 'undefined' is not assignable to type 'string'.
+test/process.ts(35,77): error TS2322: Type '"ignore"' is not assignable to type 'StdioPipe'.
+test/process.ts(35,95): error TS2322: Type '"ignore"' is not assignable to type 'StdioPipe'.
+test/process.ts(70,89): error TS2322: Type '"ignore"' is not assignable to type 'StdioPipeNamed | StdioPipe[] | undefined'.
+test/process.ts(112,91): error TS2322: Type '"ignore"' is not assignable to type 'StdioPipeNamed | StdioPipe[] | undefined'.
+test/process.ts(113,92): error TS2322: Type '"ignore"' is not assignable to type 'StdioPipeNamed | StdioPipe[] | undefined'.
+test/process.ts(124,65): error TS2322: Type '"ignore"' is not assignable to type 'StdioPipeNamed | StdioPipe[] | undefined'.
+test/process.ts(145,111): error TS2322: Type '"ignore"' is not assignable to type 'StdioPipe'.
+test/process.ts(145,121): error TS2322: Type '"ignore"' is not assignable to type 'StdioPipe'.
+test/sherpa.ts(91,96): error TS2339: Property 'tokens' does not exist on type '{ ok: true; tokens: string; } | { ok: false; reason: string; }'.
+  Property 'tokens' does not exist on type '{ ok: false; reason: string; }'.
+test/sherpa.ts(97,90): error TS2339: Property 'tokens' does not exist on type '{ ok: true; tokens: string; } | { ok: false; reason: string; }'.
+  Property 'tokens' does not exist on type '{ ok: false; reason: string; }'.
+test/smoke.ts(113,9): error TS2322: Type '{ thinkingLevel: string; enabled: boolean; autoStart: boolean; apiKey: string; model: string; voice: string; language: string; persona: string; temperature: number; alwaysOn: boolean; ... 32 more ...; debug: boolean; }' is not assignable to type 'VoiceConfig'.
+  Types of property 'thinkingLevel' are incompatible.
+    Type 'string' is not assignable to type 'ThinkingLevelOption'.
+test/smoke.ts(884,9): error TS2322: Type 'Float32Array<ArrayBufferLike>' is not assignable to type 'Float32Array<ArrayBuffer>'.
+  Type 'ArrayBufferLike' is not assignable to type 'ArrayBuffer'.
+    Type 'SharedArrayBuffer' is not assignable to type 'ArrayBuffer'.
+      Types of property '[Symbol.toStringTag]' are incompatible.
+        Type '"SharedArrayBuffer"' is not assignable to type '"ArrayBuffer"'.
+exit=2

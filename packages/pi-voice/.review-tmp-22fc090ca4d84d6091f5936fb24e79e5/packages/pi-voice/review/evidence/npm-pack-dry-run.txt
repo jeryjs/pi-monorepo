@@ -1,0 +1,193 @@
+$ npm pack --dry-run --json
+[
+  {
+    "id": "@jeryjs/pi-voice@0.8.4",
+    "name": "@jeryjs/pi-voice",
+    "version": "0.8.4",
+    "size": 133950,
+    "unpackedSize": 464520,
+    "shasum": "4c994c02320e65b7d76d33972410c9c574bc34f8",
+    "integrity": "sha512-vtLOdAY9hDJ7dXrBa++kEOQ3nnREjULKZF7p7pmSUxkTxs/kYHJZ06UVwqiTwj14z2eO5mzwufzBsepSVE3Zhw==",
+    "filename": "jeryjs-pi-voice-0.8.4.tgz",
+    "files": [
+      {
+        "path": "README.md",
+        "size": 35233,
+        "mode": 420
+      },
+      {
+        "path": "audio/aec.ts",
+        "size": 5232,
+        "mode": 420
+      },
+      {
+        "path": "audio/asr-wake.ts",
+        "size": 8628,
+        "mode": 420
+      },
+      {
+        "path": "audio/kws.ts",
+        "size": 8059,
+        "mode": 420
+      },
+      {
+        "path": "audio/native.ts",
+        "size": 41868,
+        "mode": 420
+      },
+      {
+        "path": "audio/process.ts",
+        "size": 5898,
+        "mode": 420
+      },
+      {
+        "path": "audio/wake-match.ts",
+        "size": 5862,
+        "mode": 420
+      },
+      {
+        "path": "bridge/agent.ts",
+        "size": 15031,
+        "mode": 420
+      },
+      {
+        "path": "bridge/prompt.ts",
+        "size": 9615,
+        "mode": 420
+      },
+      {
+        "path": "bridge/tools.ts",
+        "size": 13011,
+        "mode": 420
+      },
+      {
+        "path": "capabilities.ts",
+        "size": 3587,
+        "mode": 420
+      },
+      {
+        "path": "commands.ts",
+        "size": 23522,
+        "mode": 420
+      },
+      {
+        "path": "completions.ts",
+        "size": 10861,
+        "mode": 420
+      },
+      {
+        "path": "config.ts",
+        "size": 12485,
+        "mode": 420
+      },
+      {
+        "path": "controller.ts",
+        "size": 69604,
+        "mode": 420
+      },
+      {
+        "path": "crashlog.ts",
+        "size": 8338,
+        "mode": 420
+      },
+      {
+        "path": "extension.ts",
+        "size": 26047,
+        "mode": 420
+      },
+      {
+        "path": "index.ts",
+        "size": 526,
+        "mode": 420
+      },
+      {
+        "path": "keychain.ts",
+        "size": 4663,
+        "mode": 420
+      },
+      {
+        "path": "live/protocol.ts",
+        "size": 4781,
+        "mode": 420
+      },
+      {
+        "path": "live/session.ts",
+        "size": 32019,
+        "mode": 420
+      },
+      {
+        "path": "live/setup.ts",
+        "size": 5897,
+        "mode": 420
+      },
+      {
+        "path": "lock.ts",
+        "size": 12167,
+        "mode": 420
+      },
+      {
+        "path": "package.json",
+        "size": 814,
+        "mode": 420
+      },
+      {
+        "path": "persist.ts",
+        "size": 4523,
+        "mode": 420
+      },
+      {
+        "path": "probe.ts",
+        "size": 4218,
+        "mode": 420
+      },
+      {
+        "path": "question.ts",
+        "size": 26709,
+        "mode": 420
+      },
+      {
+        "path": "registry.ts",
+        "size": 1201,
+        "mode": 420
+      },
+      {
+        "path": "runtime.ts",
+        "size": 508,
+        "mode": 420
+      },
+      {
+        "path": "sherpa.ts",
+        "size": 26835,
+        "mode": 420
+      },
+      {
+        "path": "state.ts",
+        "size": 2373,
+        "mode": 420
+      },
+      {
+        "path": "tui.ts",
+        "size": 23439,
+        "mode": 420
+      },
+      {
+        "path": "ui.ts",
+        "size": 1627,
+        "mode": 420
+      },
+      {
+        "path": "util.ts",
+        "size": 8755,
+        "mode": 420
+      },
+      {
+        "path": "voices.ts",
+        "size": 584,
+        "mode": 420
+      }
+    ],
+    "entryCount": 35,
+    "bundled": []
+  }
+]
+exit=0
