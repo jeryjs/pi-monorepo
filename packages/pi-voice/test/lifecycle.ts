@@ -1227,8 +1227,8 @@ const failedBody = (live.toolResponses(connection)[1]!.toolResponse as {
 }).functionResponses[0]?.response;
 
 assert.ok(
-    typeof failedBody?.error === "string" && /could not deliver/i.test(String(failedBody.error)),
-    "pi_ask reports delivery failure",
+    typeof failedBody?.error === "string" && /could not hand/i.test(String(failedBody.error)),
+    "pi_ask reports that it could not hand the message to Pi",
 );
 ok("pi_ask reports a real failure instead of claiming the message was sent");
 
