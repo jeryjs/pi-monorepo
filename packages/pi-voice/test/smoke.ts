@@ -66,7 +66,6 @@ test("normalizes models/ prefix and knows async tools", () => {
     const caps = capabilitiesFor("models/gemini-3.8-live");
     assert.equal(caps.id, "gemini-3.8-live");
     assert.equal(caps.asyncTools, true);
-    assert.equal(caps.toolScheduling, true);
 });
 
 test("flash preview is sync-only", () => {

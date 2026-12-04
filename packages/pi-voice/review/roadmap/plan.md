@@ -85,8 +85,17 @@ that hide AUDIO-004).
 
 ---
 
-> **Status: implemented.** Phases 0–6 landed; see `git log --oneline` for the
-> per-phase commits and the review commits that answered each blind review.
+> **Status: COMPLETE.** Phases 0–6 plus the structural split landed, and every
+> blind-review BLOCK was answered. See `git log --oneline` for the per-phase and
+> per-review commits. Final state: `typecheck` 0 errors, 204 checks pass
+> (111 smoke + 70 lifecycle + 6 process + 4 crashlog + 13 sherpa).
+>
+> Resolved by decision: AEC = full playback clock; LIVE-006 = JSON-only with a
+> loud failure; AUDIO-017 = keep the documented wake-matching tradeoff;
+> controller split = done behind an unchanged facade, in `features/`.
+>
+> Deferred by decision: CI (PACK-001) stays out of scope; `typecheck` is a
+> manual check.
 > The "gate" wording below is corrected: `npm run typecheck` is a **manual
 > command**, not an enforced gate (CI is P2-deferred by decision).
 

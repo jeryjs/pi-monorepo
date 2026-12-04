@@ -18,16 +18,18 @@ export interface ModelCapabilities {
     syncTools: boolean;
     /** Asynchronous function calling (`behavior: NON_BLOCKING`). */
     asyncTools: boolean;
-    /** FunctionResponse `scheduling` (INTERRUPT | WHEN_IDLE | SILENT). */
-    toolScheduling: boolean;
     thinking: ThinkingMode;
     /** Model rejects setup unless a thinking level is supplied. */
     thinkingRequired?: boolean;
     /** Supports `generationConfig.enableAffectiveDialog` (default true). */
     affectiveDialog?: boolean;
     searchGrounding: boolean;
+    /**
+     * Descriptive metadata, not a switch: nothing in the wire protocol is filtered
+     * on these. Kept because `/voice status` and the capability dump read them.
+     */
     nativeAudio: boolean;
-    /** Approximate context window in tokens. */
+    /** Approximate context window in tokens (descriptive). */
     contextWindow: number;
 }
 
@@ -37,7 +39,6 @@ const TABLE: readonly ModelCapabilities[] = [
         label: "Gemini 3.8 Live",
         syncTools: true,
         asyncTools: true,
-        toolScheduling: true,
         thinking: "interleaved",
         affectiveDialog: false,
         searchGrounding: true,
@@ -49,7 +50,6 @@ const TABLE: readonly ModelCapabilities[] = [
         label: "Gemini 3.8 Live Extended Thinking",
         syncTools: false,
         asyncTools: true,
-        toolScheduling: false,
         thinking: "level",
         thinkingRequired: true,
         affectiveDialog: false,
@@ -62,7 +62,6 @@ const TABLE: readonly ModelCapabilities[] = [
         label: "Gemini 3.1 Flash Live (lowest latency)",
         syncTools: true,
         asyncTools: false,
-        toolScheduling: false,
         thinking: "level",
         affectiveDialog: false,
         searchGrounding: true,
@@ -74,7 +73,6 @@ const TABLE: readonly ModelCapabilities[] = [
         label: "Gemini 2.5 Flash Native Audio",
         syncTools: true,
         asyncTools: true,
-        toolScheduling: true,
         thinking: "budget",
         affectiveDialog: false,
         searchGrounding: true,
@@ -87,7 +85,6 @@ const TABLE: readonly ModelCapabilities[] = [
 const FALLBACK: Omit<ModelCapabilities, "id" | "label"> = {
     syncTools: true,
     asyncTools: false,
-    toolScheduling: false,
     thinking: "none",
     searchGrounding: true,
     nativeAudio: true,
