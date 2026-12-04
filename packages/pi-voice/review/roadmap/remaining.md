@@ -119,9 +119,15 @@ LIVE-009/010, LIFE-009/011/012) are now covered too.
   `features/session.ts`) in `test/features.ts`.
 - **R4 — DONE**: remote fixed, `pack:check` added, register banner added.
 
-Suite: **246** checks at HEAD (129 smoke + 71 lifecycle + 6 process + 4
-crashlog + 13 sherpa + 24 feature). The immutable tag `pi-voice@0.9.0`
-has 204. `typecheck` 0 errors.
+Suite: **253** checks at HEAD (131 smoke + 71 lifecycle + 6 process + 4
+crashlog + 13 sherpa + 24 feature + 4 fake-binary), green on **Windows and
+Debian 13** (`ssh jery@latitude`, bun 1.4.4, Node 26.13.1, gcc 12). The
+immutable tag `pi-voice@0.9.0` has 204. `typecheck` 0 errors on both.
+
+The Linux run is what proved the definition of done was not actually met:
+`lifecycle.ts` needed a real Google API key, `process.ts` spawned with
+`stdio: "ignore"` and kept its wrapper alive, and the input-cache check is
+Windows-only. All four were test bugs, not product bugs.
 
 ## Order and conflicts
 
