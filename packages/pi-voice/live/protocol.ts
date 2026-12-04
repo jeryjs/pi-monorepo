@@ -116,6 +116,28 @@ export interface ServerMessage {
     voiceActivity?: { type?: string };
 }
 
+/**
+ * Frames we are willing to speak.
+ *
+ * The Live API can select protobuf for a session; this transport only implements
+ * JSON. A binary frame therefore means the server chose a format we cannot read,
+ * and silently ignoring it left the session stuck in `connecting` until the setup
+ * timeout. Fail loudly instead.
+ */
+export const SUPPORTED_WIRE_FORMAT = "json";
+
+export function isUnsupportedBinaryFrame(data: unknown): boolean {
+    if (typeof data === "string") {
+        return false;
+    }
+
+    if (data instanceof ArrayBuffer) {
+        return data.byteLength > 0;
+    }
+
+    return ArrayBuffer.isView(data) && data.byteLength > 0;
+}
+
 /** Parse a server text frame; tolerates keep-alive noise without throwing. */
 export function parseServerMessage(raw: string): ServerMessage | undefined {
     if (!raw || raw[0] !== "{") {

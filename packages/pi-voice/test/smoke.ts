@@ -12,7 +12,7 @@ import { capabilitiesFor, liveModelIds } from "../capabilities.ts";
 import { completeVoiceArguments } from "../completions.ts";
 import { describeStart, parseBool } from "../commands.ts";
 import { DEFAULT_VOICE_CONFIG, normalizeVoiceConfig, patchReport, patchVoiceConfig, saveVoiceConfig, loadVoiceConfig } from "../config.ts";
-import { keySourceLabel, readKeyFromAuthJson, resolveGeminiKey } from "../keychain.ts";
+import { expandEnvRef, keySourceLabel, readKeyFromAuthJson, resolveGeminiKey } from "../keychain.ts";
 import { AcousticEchoCanceller, PlaybackReference, floatToInt16, resample24kTo16k } from "../audio/aec.ts";
 import { micVerdict, gainToFloat, playbackArgs } from "../audio/native.ts";
 import { NativeKeywordSpotter } from "../audio/kws.ts";
@@ -1495,6 +1495,24 @@ test("a corrupt config file is preserved instead of overwritten with defaults", 
         assert.equal(readdirSync(dir).filter((entry) => entry.endsWith(".bak")).length, 1);
     } finally {
         rmSync(dir, { recursive: true, force: true });
+    }
+});
+
+test("an env credential reference is expanded, not sent literally", () => {
+    process.env.PI_VOICE_TEST_KEY = "test-key-123";
+
+    try {
+        assert.equal(expandEnvRef("env:PI_VOICE_TEST_KEY"), "test-key-123");
+        assert.equal(expandEnvRef("$PI_VOICE_TEST_KEY"), "test-key-123");
+        assert.equal(expandEnvRef("${PI_VOICE_TEST_KEY}"), "test-key-123");
+        assert.equal(expandEnvRef("  env:PI_VOICE_TEST_KEY  "), "test-key-123");
+        // A literal key is untouched.
+        assert.equal(expandEnvRef("AIzaSyA1234567890abcdefghijklmnop"), "AIzaSyA1234567890abcdefghijklmnop");
+        // An unset reference resolves to nothing rather than the literal text.
+        assert.equal(expandEnvRef("env:PI_VOICE_MISSING_KEY"), undefined);
+        assert.equal(expandEnvRef(""), undefined);
+    } finally {
+        delete process.env.PI_VOICE_TEST_KEY;
     }
 });
 

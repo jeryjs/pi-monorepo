@@ -96,9 +96,36 @@ export interface ResolveOptions {
     authPath?: string;
 }
 
+/**
+ * Expand the credential reference forms Pi accepts in config values.
+ *
+ * The config key used to be sent verbatim, so `apiKey: "env:GEMINI_API_KEY"`
+ * was transmitted as the literal string and every start failed authentication.
+ * Command-valued references are deliberately NOT executed here.
+ */
+export function expandEnvRef(value: string | undefined): string | undefined {
+    const trimmed = value?.trim();
+
+    if (!trimmed) {
+        return undefined;
+    }
+
+    if (trimmed.startsWith("env:")) {
+        return process.env[trimmed.slice(4).trim()]?.trim() || undefined;
+    }
+
+    const match = /^\$\{([A-Za-z_][A-Za-z0-9_]*)\}$|^\$([A-Za-z_][A-Za-z0-9_]*)$/.exec(trimmed);
+
+    if (match) {
+        return process.env[match[1] ?? match[2] as string]?.trim() || undefined;
+    }
+
+    return trimmed;
+}
+
 /** Resolve in Pi's order; returns the source so status output can explain it. */
 export async function resolveGeminiKey(options: ResolveOptions = {}): Promise<ResolvedKey | undefined> {
-    const explicit = options.configKey?.trim();
+    const explicit = expandEnvRef(options.configKey);
 
     if (explicit) {
         return { key: explicit, source: "config" };

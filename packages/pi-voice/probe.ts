@@ -5,7 +5,7 @@
  */
 
 import { capabilitiesFor, type ModelCapabilities } from "./capabilities.ts";
-import { liveSocketUrl } from "./live/protocol.ts";
+import { liveSocketUrl, parseServerMessage } from "./live/protocol.ts";
 
 export interface ProbeResult {
     model: string;
@@ -111,10 +111,28 @@ export function probeLiveModel(apiKey: string, model: string, options: ProbeOpti
         socket.addEventListener("message", (event) => {
             const text = textOf(event.data);
 
-            if (text.includes("setupComplete")) {
+            // Use the same parser as the live transport: substring matching
+            // accepted a frame that merely contained the word "error" and missed
+            // a real error frame whose shape differed.
+            const message = parseServerMessage(text);
+
+            if (message?.setupComplete) {
                 finish(true, "setupComplete");
-            } else if (text.includes("\"error\"")) {
-                finish(false, text);
+
+                return;
+            }
+
+            const error = (message as { error?: { message?: string } } | undefined)?.error;
+
+            if (error) {
+                finish(false, error.message ?? text);
+
+                return;
+            }
+
+            // A non-JSON frame is a protocol mismatch, not a silent success.
+            if (text && !message) {
+                finish(false, `unexpected frame: ${text.slice(0, 120)}`);
             }
         });
 

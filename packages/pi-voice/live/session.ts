@@ -22,6 +22,7 @@ import {
     type FunctionResponse,
     type ServerMessage,
 } from "./protocol.ts";
+import { isUnsupportedBinaryFrame, SUPPORTED_WIRE_FORMAT } from "./protocol.ts";
 
 export type LiveState = "idle" | "connecting" | "live" | "sleeping" | "reconnecting" | "closed" | "error";
 
@@ -253,7 +254,8 @@ export class LiveSession extends Emitter<LiveSessionEvents> {
     #closePromise: Promise<void> | undefined;
     #streaming: boolean;
     #setupComplete = false;
-    #outbox: string[] = [];
+    /** Held payloads, each tagged so overflow can drop the disposable ones. */
+    #outbox: { payload: string; critical: boolean }[] = [];
 
     /** Cap on held text so a long outage cannot grow unbounded. */
     static readonly OUTBOX_LIMIT = 64;
@@ -593,10 +595,32 @@ export class LiveSession extends Emitter<LiveSessionEvents> {
         // (approval prompts, notices, tool results) is held instead: losing it was
         // how a spoken approval question never reached the model.
         if (!socket || socket.readyState !== OPEN || !this.#setupComplete) {
-            if (queueable && this.#outbox.length < LiveSession.OUTBOX_LIMIT) {
-                this.#outbox.push(payload);
+            if (queueable) {
+                // Tool results and approvals are critical: losing one leaves the
+                // model (or the user) waiting forever. When the queue is full, drop
+                // the oldest disposable notice rather than the new critical item.
+                const critical = LiveSession.#isCritical(payload);
 
-                return true;
+                if (this.#outbox.length >= LiveSession.OUTBOX_LIMIT) {
+                    const drop = this.#outbox.findIndex((entry) => !entry.critical);
+
+                    if (drop >= 0) {
+                        this.#outbox.splice(drop, 1);
+                        log("live", "outbox full; dropped the oldest notice");
+                    }
+                }
+
+                if (this.#outbox.length < LiveSession.OUTBOX_LIMIT) {
+                    this.#outbox.push({ payload, critical });
+
+                    return true;
+                }
+
+                if (critical) {
+                    warn("live", "outbox full of critical messages; a message was lost");
+                }
+
+                return false;
             }
 
             return false;
@@ -611,6 +635,16 @@ export class LiveSession extends Emitter<LiveSessionEvents> {
 
             return false;
         }
+    }
+
+    /**
+     * A payload the model or the user is blocked on.
+     *
+     * Tool results and approval prompts must never be silently dropped; a notice
+     * that is lost is a gap in the conversation, not a wedged session.
+     */
+    static #isCritical(payload: string): boolean {
+        return payload.includes("toolResponse") || payload.includes("voice_approve");
     }
 
     #setState(state: LiveState): void {
@@ -639,13 +673,13 @@ export class LiveSession extends Emitter<LiveSessionEvents> {
 
         const pending = this.#outbox.splice(0, this.#outbox.length);
         log("live", `flushing ${pending.length} queued message(s)`);
-        const failed: string[] = [];
+        const failed: { payload: string; critical: boolean }[] = [];
 
-        for (const payload of pending) {
+        for (const entry of pending) {
             // Re-queue on failure: a tool result or approval prompt that vanished was
             // the difference between the model answering and the user talking to nobody.
-            if (!this.#send(payload) && this.#outbox.length + failed.length < LiveSession.OUTBOX_LIMIT) {
-                failed.push(payload);
+            if (!this.#send(entry.payload) && this.#outbox.length + failed.length < LiveSession.OUTBOX_LIMIT) {
+                failed.push(entry);
             }
         }
 
@@ -806,6 +840,14 @@ export class LiveSession extends Emitter<LiveSessionEvents> {
     }
 
     #handleData(data: unknown, generation: number): void {
+        // The server picked a wire format this transport cannot read. Ignoring the
+        // frame left the session in `connecting` until the setup timeout; say so.
+        if (isUnsupportedBinaryFrame(data)) {
+            this.#fail(new Error(`server sent a binary frame; this transport speaks ${SUPPORTED_WIRE_FORMAT.toUpperCase()} only`));
+
+            return;
+        }
+
         const deliver = (text: string | undefined): void => {
             if (!text || generation !== this.#generation) {
                 return;
