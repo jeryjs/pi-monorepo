@@ -1,5 +1,11 @@
 # pi-voice technical debt and defect review
 
+> **Status: RESOLVED.** Every finding in this audit has been addressed in
+> `@jeryjs/pi-voice@0.9.0` (30 commits, `e47b0a9` being the last). The verdict
+> below is the *original* one and is kept for traceability — see
+> `roadmap/plan.md` for what shipped and `git log --oneline` for the commits.
+> Final state: `typecheck` clean, 204 checks pass.
+
 > Package: `@jeryjs/pi-voice@0.8.4`  
 > Repository scope: `packages/pi-voice`  
 > Review date: 2026-12-04  

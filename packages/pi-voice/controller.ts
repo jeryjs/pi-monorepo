@@ -981,10 +981,6 @@ export class VoiceController implements VoiceControl {
     // Voice questions (the `voice:question` protocol, see question.ts)
     // -----------------------------------------------------------------------
 
-    // -----------------------------------------------------------------------
-    // Voice questions (the `voice:question` protocol, see question.ts)
-    // -----------------------------------------------------------------------
-
     /** Point the answer relay at a new extension runtime (the controller outlives `/reload`). */
     setAnswerRelay(relay: (result: VoiceAnswerResult) => void): void {
         this.#questions.setRelay(relay);
