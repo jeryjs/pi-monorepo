@@ -213,10 +213,10 @@ that one is currently on cooldown.
 {
   "providers": [{
     "name": "tokenharbor",
-    "active": "jsjery123",              // ← keyrouter writes this; you don't
+    "active": "acct1",              // ← keyrouter writes this; you don't
     "keys": [
-      { "name": "jery99961",  "value": "$TOKENHARBOR_API_KEY" },
-      { "name": "jsjery123",  "value": "$TOKENHARBOR_API_KEY2" }
+      { "name": "acct-user1",  "value": "$TOKENHARBOR_API_KEY" },
+      { "name": "acct1",  "value": "$TOKENHARBOR_API_KEY2" }
     ]
   }]
 }

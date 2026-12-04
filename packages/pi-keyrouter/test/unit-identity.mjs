@@ -62,8 +62,8 @@ const slot = (name, credential) => ({
 });
 
 // The two real accounts from the incident, so the regression reads concretely.
-const CLINE_CLAIMS_A = { sub: "user_jery99961", email: "jery99961@gmail.com", iss: "https://api.workos.com/user_management/client_x" };
-const CLINE_CLAIMS_B = { sub: "user_22btrca061", email: "22btrca061@jainuniversity.ac.in", iss: "https://api.workos.com/user_management/client_x" };
+const CLINE_CLAIMS_A = { sub: "user_acct1", email: "user@example.com", iss: "https://api.workos.com/user_management/client_x" };
+const CLINE_CLAIMS_B = { sub: "user_student", email: "student@example.edu", iss: "https://api.workos.com/user_management/client_x" };
 const credA = (refresh = "2fa78665-old", expires = 100) => cred({ access: jwt(CLINE_CLAIMS_A), refresh, expires });
 const credB = (refresh = "fa5cfd2c-old", expires = 100) => cred({ access: jwt(CLINE_CLAIMS_B), refresh, expires });
 
@@ -110,8 +110,8 @@ check(
 	resolveUserPath(jwtCred, "refresh")?.value === "REFRESH_TOKEN_VALUE",
 );
 check('"refresh" is reported as an exact refresh match', resolveUserPath(jwtCred, "refresh")?.source === "refresh-token");
-check('"access:email" reads a decoded claim', resolveUserPath(jwtCred, "access:email")?.value === "jery99961@gmail.com");
-check('"access:sub" reads a different claim', resolveUserPath(jwtCred, "access:sub")?.value === "user_jery99961");
+check('"access:email" reads a decoded claim', resolveUserPath(jwtCred, "access:email")?.value === "user@example.com");
+check('"access:sub" reads a different claim', resolveUserPath(jwtCred, "access:sub")?.value === "user_acct1");
 check("a decoded claim is reported as a token claim", resolveUserPath(jwtCred, "access:email")?.source === "token-claim");
 
 // Nested claims, the shape the user described as level2.
@@ -139,14 +139,14 @@ check("a structured value cannot be an identity directly", resolveUserPath(cred(
 // 4. detectIdentity — best effort when nothing is configured
 // ---------------------------------------------------------------------------
 
-check("an email claim is detected", detectIdentity(jwtCred)?.value === "jery99961@gmail.com");
+check("an email claim is detected", detectIdentity(jwtCred)?.value === "user@example.com");
 check("preferred_username is used when email is absent", detectIdentity(cred({ access: jwt({ preferred_username: "pref@x.y" }) }))?.value === "pref@x.y");
 check("sub is used when no name is present", detectIdentity(cred({ access: jwt({ sub: "subject-1" }) }))?.value === "subject-1");
 check("an opaque token falls back to accountId", detectIdentity(cred({ access: "opaque", accountId: "acct-9" }))?.value === "acct-9");
 check("projectId is used when accountId is absent", detectIdentity(cred({ access: "opaque", projectId: "proj-9" }))?.value === "proj-9");
 check("nothing detectable yields undefined", detectIdentity(cred({ access: "opaque" })) === undefined);
 check("identityLabel is undefined for a missing credential", identityLabel(undefined) === undefined);
-check("identityLabel names a credential", identityLabel(jwtCred) === "jery99961@gmail.com");
+check("identityLabel names a credential", identityLabel(jwtCred) === "user@example.com");
 
 // ---------------------------------------------------------------------------
 // The regression: attribution must follow the credential, not the caller
@@ -156,26 +156,26 @@ console.log("\n--- regression: the credential decides, not the active pointer --
 
 // Pool: slot A and slot B, active = B. pi holds A's credential — what a /login
 // for A produces while the saved active still says B.
-const pool = [slot("jery99961", credA()), slot("22btrca061", credB())];
+const pool = [slot("acct-user1", credA()), slot("acct-student", credB())];
 const liveIsA = credA("2fa78665-new"); // A, refreshed by pi
 
 const attributed = attributeCredential({
 	credential: liveIsA,
 	states: pool,
-	activeName: "22btrca061",
-	expectedName: "22btrca061", // the caller believes it is B — it is NOT
+	activeName: "acct-student",
+	expectedName: "acct-student", // the caller believes it is B — it is NOT
 	installedByUs: true,
 });
 
 check("attribution returns a match", attributed.kind === "match", `got ${attributed.kind}`);
 check(
-	"attribution picks slot jery99961 (the credential's real owner)",
-	attributed.kind === "match" && attributed.name === "jery99961",
+	"attribution picks slot acct-user1 (the credential's real owner)",
+	attributed.kind === "match" && attributed.name === "acct-user1",
 	`got ${attributed.kind === "match" ? attributed.name : attributed.kind}`,
 );
 check(
-	"attribution does NOT pick the active slot 22btrca061 — this is the bug",
-	!(attributed.kind === "match" && attributed.name === "22btrca061"),
+	"attribution does NOT pick the active slot acct-student — this is the bug",
+	!(attributed.kind === "match" && attributed.name === "acct-student"),
 );
 check("the match is explained by the email claim", attributed.kind === "match" && attributed.via === "access:email");
 check("the match is not merely an exact refresh-token hit", attributed.kind === "match" && attributed.exact === false);
@@ -185,38 +185,38 @@ check("the match is not merely an exact refresh-token hit", attributed.kind === 
 const noExpectation = attributeCredential({
 	credential: liveIsA,
 	states: pool,
-	activeName: "22btrca061",
+	activeName: "acct-student",
 	expectedName: undefined,
 	installedByUs: true,
 });
-check("attribution works with no expectation given", noExpectation.kind === "match" && noExpectation.name === "jery99961");
+check("attribution works with no expectation given", noExpectation.kind === "match" && noExpectation.name === "acct-user1");
 
 // And the reverse direction must be symmetric.
 const liveIsB = credB("fa5cfd2c-new");
 const reverse = attributeCredential({
 	credential: liveIsB,
 	states: pool,
-	activeName: "22btrca061",
-	expectedName: "jery99961",
+	activeName: "acct-student",
+	expectedName: "acct-user1",
 	installedByUs: true,
 });
-check("the reverse case routes to 22btrca061", reverse.kind === "match" && reverse.name === "22btrca061");
+check("the reverse case routes to acct-student", reverse.kind === "match" && reverse.name === "acct-student");
 
 console.log("\n--- regression: the tripwire refuses a cross-account write ---");
 
 // Even if attribution were somehow bypassed, the tripwire must stop the write:
 // the live credential is A's, the target slot holds B's.
-const trip = checkTripwire({ target: slot("22btrca061", credB()), credential: liveIsA });
+const trip = checkTripwire({ target: slot("acct-student", credB()), credential: liveIsA });
 check("a cross-account write is refused", trip.ok === false, trip.ok ? "allowed" : "");
-check("the refusal names both accounts", /jery99961@gmail\.com/.test(trip.reason ?? "") && /22btrca061@jainuniversity\.ac\.in/.test(trip.reason ?? ""), trip.reason);
+check("the refusal names both accounts", /user@example\.com/.test(trip.reason ?? "") && /student@example\.edu/.test(trip.reason ?? ""), trip.reason);
 check("the refusal explains the source of each value", /via/.test(trip.reason ?? ""));
 
 // Same account: the ordinary write-back must NOT be blocked.
-const sameAccount = checkTripwire({ target: slot("22btrca061", credB()), credential: credB("fa5cfd2c-rotated") });
+const sameAccount = checkTripwire({ target: slot("acct-student", credB()), credential: credB("fa5cfd2c-rotated") });
 check("a same-account write-back is allowed", sameAccount.ok === true, sameAccount.ok ? "" : sameAccount.reason);
 check(
 	"a rotated REFRESH token alone does not trip the wire",
-	checkTripwire({ target: slot("22btrca061", credB("old")), credential: credB("brand-new") }).ok === true,
+	checkTripwire({ target: slot("acct-student", credB("old")), credential: credB("brand-new") }).ok === true,
 );
 check(
 	"a rotated ACCESS token alone does not trip the wire",
@@ -229,7 +229,7 @@ check(
 );
 check(
 	"an identityPath does not weaken the tripwire",
-	checkTripwire({ target: slot("22btrca061", credB()), credential: liveIsA, identityPath: "access:email" }).ok === false,
+	checkTripwire({ target: slot("acct-student", credB()), credential: liveIsA, identityPath: "access:email" }).ok === false,
 );
 
 // ---------------------------------------------------------------------------
@@ -364,19 +364,19 @@ console.log("\n--- replay: the incident's own numbers ---");
 
 const replayDir = mkdtempSync(join(tmpdir(), "kr-identity-"));
 try {
-	// The pool as it was: four sound accounts, plus slot 22btrca061 last.
+	// The pool as it was: four sound accounts, plus slot acct-student last.
 	const poolConfig = {
 		providers: [
 			{
 				name: "cline",
 				accounts: [
-					{ name: "jery99961", credential: credA() },
-					{ name: "jsjery123", credential: cred({ access: jwt({ email: "jsjery123@gmail.com" }), refresh: "r-js", expires: 1 }) },
-					{ name: "jery2005may", credential: cred({ access: jwt({ email: "jery2005may@gmail.com" }), refresh: "r-j2", expires: 1 }) },
-					{ name: "jeryharryvm", credential: cred({ access: jwt({ email: "jeryharryvm@gmail.com" }), refresh: "r-jh", expires: 1 }) },
-					{ name: "22btrca061", credential: credB() },
+					{ name: "acct-user1", credential: credA() },
+					{ name: "acct1", credential: cred({ access: jwt({ email: "acct1@example.com" }), refresh: "r-js", expires: 1 }) },
+					{ name: "acct2", credential: cred({ access: jwt({ email: "acct2@example.com" }), refresh: "r-j2", expires: 1 }) },
+					{ name: "acct3", credential: cred({ access: jwt({ email: "acct3@example.com" }), refresh: "r-jh", expires: 1 }) },
+					{ name: "acct-student", credential: credB() },
 				],
-				active: "22btrca061",
+				active: "acct-student",
 			},
 		],
 	};
@@ -384,27 +384,27 @@ try {
 	writeFileSync(file, `${JSON.stringify(poolConfig, null, 2)}\n`, "utf-8");
 
 	const states = poolConfig.providers[0].accounts.map((a) => slot(a.name, a.credential));
-	const live = credA("2fa78665"); // pi holds jery99961's refreshed pair
+	const live = credA("2fa78665"); // pi holds acct-user1's refreshed pair
 
 	const where = attributeCredential({
 		credential: live,
 		states,
-		activeName: "22btrca061",
-		expectedName: "22btrca061",
+		activeName: "acct-student",
+		expectedName: "acct-student",
 		installedByUs: true,
 	});
-	check("replay: the refreshed credential routes to jery99961", where.kind === "match" && where.name === "jery99961", `got ${where.kind === "match" ? where.name : where.kind}`);
+	check("replay: the refreshed credential routes to acct-user1", where.kind === "match" && where.name === "acct-user1", `got ${where.kind === "match" ? where.name : where.kind}`);
 	check(
-		"replay: 22btrca061 is left holding its own account",
-		checkTripwire({ target: slot("22btrca061", credB()), credential: live }).ok === false,
+		"replay: acct-student is left holding its own account",
+		checkTripwire({ target: slot("acct-student", credB()), credential: live }).ok === false,
 	);
 
 	// And the outcome the bug produced, stated as what must NOT happen.
 	const wouldHaveBeen = { ...poolConfig.providers[0].accounts[4], credential: live };
 	const wouldHaveIdentity = detectIdentity(wouldHaveBeen.credential)?.value;
 	check(
-		"replay: stamping it onto 22btrca061 would have made the slot claim jery99961's login",
-		wouldHaveIdentity === "jery99961@gmail.com" && wouldHaveBeen.name === "22btrca061",
+		"replay: stamping it onto acct-student would have made the slot claim acct-user1's login",
+		wouldHaveIdentity === "user@example.com" && wouldHaveBeen.name === "acct-student",
 	);
 } finally {
 	rmSync(replayDir, { recursive: true, force: true });

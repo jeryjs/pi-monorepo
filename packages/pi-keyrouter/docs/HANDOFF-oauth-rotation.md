@@ -388,8 +388,8 @@ which `openai-codex` is the only OAuth-only one; the dual-auth set is `anthropic
     {
       "name": "cline",
       "accounts": [
-        { "name": "jery99961",  "credential": { "type": "oauth", "access": "…", "refresh": "…", "expires": 1791056623000 } },
-        { "name": "jsjery123",  "credential": "$CLINE_ACCOUNT_2" },   // env holds a JSON string
+        { "name": "acct-user1",  "credential": { "type": "oauth", "access": "…", "refresh": "…", "expires": 1791056623000 } },
+        { "name": "acct1",  "credential": "$CLINE_ACCOUNT_2" },   // env holds a JSON string
         { "name": "third",      "credential": "@~/.pi/accounts/cline3.json" }
       ],
       "rotateOnQuota": true
@@ -596,9 +596,9 @@ account is a separate subscription.
 Extend `/keyrouter status` per pool kind:
 
 ```
-cline (oauth, active: jsjery123, installed: yes, source: stored)
-  → jery99961   uses=4 fails=1 status=rate-limited (cooldown)
-    jsjery123   uses=2 fails=0 status=ok
+cline (oauth, active: acct1, installed: yes, source: stored)
+  → acct-user1   uses=4 fails=1 status=rate-limited (cooldown)
+    acct1   uses=2 fails=0 status=ok
 ```
 
 Show `credential.expires` as a relative time (`in 12m`, `expired`) but never the token.
@@ -951,9 +951,9 @@ A `cline` accounts pool failed with, in sequence:
 
 ```
 Error: OAuth refresh failed for cline: Cline token refresh failed. Run /login cline to re-authenticate.
-Warning: 🔑 keyrouter: cline jery99961 → jsjery123 (HTTP 401, refresh-failed)
+Warning: 🔑 keyrouter: cline acct-user1 → acct1 (HTTP 401, refresh-failed)
 Error: OAuth refresh failed for cline: ...
-Warning: 🔑 keyrouter: cline jsjery123 → jery2005may (HTTP 401, refresh-failed)
+Warning: 🔑 keyrouter: cline acct1 → acct2 (HTTP 401, refresh-failed)
 ```
 
 Every account appeared dead, one after another.
@@ -974,10 +974,10 @@ Every account appeared dead, one after another.
 
    | account | result |
    |---|---|
-   | `jery99961` | HTTP 400 `invalid_grant` — genuinely dead |
-   | `jsjery123` | HTTP 400 `invalid_grant` — genuinely dead |
-   | `jery2005may` | healthy (pi had refreshed it successfully) |
-   | `jeryharryvm` | **HTTP 200 success** — healthy |
+   | `acct-user1` | HTTP 400 `invalid_grant` — genuinely dead |
+   | `acct1` | HTTP 400 `invalid_grant` — genuinely dead |
+   | `acct2` | healthy (pi had refreshed it successfully) |
+   | `acct3` | **HTTP 200 success** — healthy |
    |
    | and critically: `refresh token UNCHANGED` — **Cline does not rotate refresh tokens at all.** |
 

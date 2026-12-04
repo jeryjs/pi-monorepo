@@ -73,7 +73,7 @@ const VALID = {
 };
 
 const CONFIG_SCHEMA_URL =
-	"https://raw.githubusercontent.com/jeryjs/pi-keyrouter/refs/heads/main/schema.json";
+	"https://raw.githubusercontent.com/jeryjs/pi-monorepo/refs/heads/main/packages/pi-keyrouter/schema.json";
 
 const CONFIG_SCHEMA = JSON.parse(readFileSync(new URL("../schema.json", import.meta.url), "utf8"));
 
@@ -663,7 +663,7 @@ check(
 
 const identityPool = [
 	{
-		name: "jsjery123",
+		name: "acct1",
 		credential: {
 			type: "oauth",
 			access: "old-access",
@@ -688,7 +688,7 @@ const namedIdentityPlan = planOAuthAddition({
 });
 check(
 	"a requested new name still prompts when the login matches an existing identity",
-	namedIdentityPlan.kind === "prompt" && namedIdentityPlan.target.name === "jsjery123",
+	namedIdentityPlan.kind === "prompt" && namedIdentityPlan.target.name === "acct1",
 );
 check(
 	"the add-as-new choice preserves the explicitly requested name",
@@ -697,7 +697,7 @@ check(
 check(
 	"the identity prompt keeps update first and add-as-new second",
 	namedIdentityPlan.kind === "prompt" &&
-		namedIdentityPlan.updateOption === 'Update existing account "jsjery123"' &&
+		namedIdentityPlan.updateOption === 'Update existing account "acct1"' &&
 		namedIdentityPlan.addOption === "Add current login as a new account",
 );
 check(
@@ -705,7 +705,7 @@ check(
 	planOAuthAddition({
 		credential: liveSameIdentity,
 		accounts: identityPool,
-		requestedName: "jsjery123",
+		requestedName: "acct1",
 		identityPath: "accountId",
 	}).kind === "update",
 );
@@ -732,7 +732,7 @@ check(
 	planOAuthAddition({
 		credential: liveSameIdentity,
 		accounts: identityPool,
-		requestedName: "JSJERY123",
+		requestedName: "ACCT1",
 		identityPath: "accountId",
 	}).kind === "update",
 );
