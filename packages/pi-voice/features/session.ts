@@ -113,7 +113,14 @@ export function wireSession(session: LiveSession, ctx: SessionWiringContext): vo
                     log("controller", "pi_ask delivered; waiting for Pi's reply to speak");
                 }
 
-                session.sendToolResult([response]);
+                // One retry: the outbox may have drained since the call finished. If
+                // it is still full the result is gone, and the model is waiting on a
+                // call that will never resolve - say so instead of dropping it silently.
+                if (!session.sendToolResult([response])) {
+                    if (!session.sendToolResult([response])) {
+                        warn("tool", `tool result for ${call.id} was dropped: the Live outbox is full`);
+                    }
+                }
             } catch (error) {
                 warn("tool", `dispatch failed: ${String(error)}`);
                 session.sendToolResult([{ id: call.id, name: call.name, response: { error: String(error) } }]);

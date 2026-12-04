@@ -1,5 +1,19 @@
 # Changelog
 
+## [0.9.3] - 2026-12-04
+
+### Fixed
+
+- A tool result that could not be queued is no longer lost in silence: the
+  send is retried once and then reported, because the model is otherwise left
+  waiting on a call that never resolves.
+- `package.json` declares an `exports` map. It keeps subpath imports working
+  (`./*` passthrough), so Pi's path-based loader and deep imports both resolve.
+
+### Corrected
+
+- The 0.9.0 entry claimed 204 checks; the suite is 253.
+
 ## [0.9.2] - 2026-12-04
 
 ### Fixed
@@ -106,7 +120,7 @@ kept piling up after every stop, restart and settings change.
 ### Added
 
 - `test/process.ts`: spawns a real parent → grandchild chain and asserts both are
-  gone after a kill, so this cannot regress silently. 204 checks total.
+  gone after a kill, so this cannot regress silently. 253 checks total.
 
 ## [0.8.3] - 2026-12-02
 

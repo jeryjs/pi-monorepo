@@ -1,8 +1,19 @@
 {
   "name": "@jeryjs/pi-voice",
-  "version": "0.9.2",
+  "version": "0.9.3",
   "description": "Always-on Gemini Live voice for Pi: a hands-free in-between assistant that talks with you and drives your Pi session",
   "type": "module",
+  "exports": {
+    ".": {
+      "types": "./index.ts",
+      "default": "./index.ts"
+    },
+    "./*": {
+      "types": "./*",
+      "default": "./*"
+    },
+    "./package.json": "./package.json"
+  },
   "pi": {
     "extensions": [
       "./index.ts"

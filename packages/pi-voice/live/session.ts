@@ -468,9 +468,16 @@ export class LiveSession extends Emitter<LiveSessionEvents> {
         this.#send(clientContentMessage(turns, turnComplete), true);
     }
 
-    /** Resolve a function call. */
-    sendToolResult(responses: FunctionResponse[]): void {
-        this.#send(toolResponseMessage(responses), true);
+    /**
+     * Resolve a function call.
+     *
+     * Returns whether the result was handed to the socket or the outbox. A `false`
+     * means it was lost - the outbox was full of critical messages - and the caller
+     * has to surface that, because the model is left waiting for a result that will
+     * never arrive.
+     */
+    sendToolResult(responses: FunctionResponse[]): boolean {
+        return this.#send(toolResponseMessage(responses), true);
     }
 
     /** Cut the model off locally. Server-side barge-in is driven by mic audio. */
