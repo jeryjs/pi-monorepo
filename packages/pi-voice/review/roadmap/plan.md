@@ -85,6 +85,11 @@ that hide AUDIO-004).
 
 ---
 
+> **Status: implemented.** Phases 0–6 landed; see `git log --oneline` for the
+> per-phase commits and the review commits that answered each blind review.
+> The "gate" wording below is corrected: `npm run typecheck` is a **manual
+> command**, not an enforced gate (CI is P2-deferred by decision).
+
 ## Phase 0 — make the truth visible
 
 **Goal:** a repeatable type-check gate. No behaviour change.
@@ -93,8 +98,8 @@ that hide AUDIO-004).
 - Add a `typecheck` script: `tsc --noEmit -p tsconfig.json`.
 
 **Touches:** `package.json`.
-**Gate:** `npm run typecheck` fails with exactly the 24 known errors (nothing new);
-179/179 tests still pass.
+**Check (manual, not enforced):** `npm run typecheck` fails with exactly the 24 known
+errors (nothing new); 179/179 tests still pass.
 **Decision:** none — settled (TS 6.0.3).
 
 ## Phase 1 — type-check to zero
