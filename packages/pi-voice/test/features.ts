@@ -16,7 +16,7 @@ import { QuestionRegistry } from "../features/questions.ts";
 import { NoticeQueue } from "../features/notices.ts";
 import { StatusBar } from "../features/status.ts";
 import { acquireOwnership, VoiceBusyError } from "../features/ownership.ts";
-import { acquireLock, releaseLock, takeoverPath } from "../lock.ts";
+import { releaseLock, takeoverPath } from "../lock.ts";
 import type { VoiceQuestionRequest } from "../question.ts";
 
 let passed = 0;
