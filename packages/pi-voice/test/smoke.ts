@@ -1952,6 +1952,19 @@ test("a barge-in holds the first frames and sends them with the cut", () => {
 // The Windows input-cache TTL is covered hermetically in test/fakebin.ts, which
 // uses a bogus ffmpeg path instead of the host's real binary and devices.
 
+test("the package resolves both extensionless and .ts deep imports", () => {
+    // The exports map must not break the extensionless form: Pi and several
+    // callers import "@jeryjs/pi-voice/controller", and a map with only "." or
+    // only "./*.ts" makes tsc answer TS2307.
+    const extensionless = import.meta.resolve("@jeryjs/pi-voice/controller");
+    const explicit = import.meta.resolve("@jeryjs/pi-voice/controller.ts");
+    const root = import.meta.resolve("@jeryjs/pi-voice");
+
+    assert.ok(extensionless.endsWith("controller.ts"), `extensionless resolved to ${extensionless}`);
+    assert.ok(explicit.endsWith("controller.ts"), `explicit resolved to ${explicit}`);
+    assert.ok(root.endsWith("index.ts"), `root resolved to ${root}`);
+});
+
 test("inputGain 0 mutes the microphone instead of meaning 'unset'", () => {
     const samples = new Int16Array([16_384, -16_384, 0, 4_096]);
 

@@ -1,5 +1,31 @@
 # Changelog
 
+## [0.9.4] - 2026-12-04
+
+### Fixed
+
+- The `exports` map keeps extensionless TypeScript deep imports working
+  (`@jeryjs/pi-voice/controller`), which the previous map broke with TS2307.
+- A takeover request now proves the pathname still resolves to the inode it
+  wrote, so a rival rename cannot make two processes both report success.
+- `#fail()` releases the dead socket. Leaving it set made `connect()` refuse to
+  dial, so an unsupported binary frame wedged the session in "reconnecting"
+  until a manual restart.
+- The setup timer is cleared when the socket closes, so a socket that closed
+  before `setupComplete` is not reported as a setup timeout later.
+- `#playerExhausted` is checked before spawning, not after: the old order
+  spawned an untracked ffplay that survived `/voice off`.
+- A dropped tool result is reported, and the retry waits a tick so it can
+  actually queue. The exception path reports a dropped error result too.
+- A notice for a dormant session is accepted while "connecting", so the prompt
+  that explains the wait is no longer cancelled between wake and setup.
+- The sherpa npm install goes through `spawnManaged`, so its timeout reaps the
+  whole tree.
+
+### Corrected
+
+- README version, check counts, and the API-key-at-rest claim.
+
 ## [0.9.3] - 2026-12-04
 
 ### Fixed
