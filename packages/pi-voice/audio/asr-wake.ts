@@ -19,6 +19,8 @@ import { matchWakePhrase } from "./wake-match.ts";
 
 export interface NativeAsrWakeOptions {
     modelDir: string;
+    /** Workspace, used to resolve a project-local sherpa-onnx-node. */
+    cwd?: string;
     /** Wake phrases in plain words ("hey pi"). Fuzzy-matched against the transcript. */
     phrases: readonly string[];
     provider?: string;
@@ -119,7 +121,7 @@ export class NativeAsrWakeSpotter {
             return undefined;
         }
 
-        const patched = loadSherpaModule() as SherpaModule | undefined;
+        const patched = loadSherpaModule(options.cwd) as SherpaModule | undefined;
 
         if (!patched?.OnlineRecognizer) {
             options.onLog?.("asr: sherpa-onnx-node is not installed (run /voice sherpa to install it)");

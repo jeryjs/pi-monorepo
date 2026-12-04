@@ -15,6 +15,7 @@
  */
 
 import { spawn, spawnSync } from "node:child_process";
+import { killTree } from "./audio/process.ts";
 import { createHash } from "node:crypto";
 import {
     closeSync,
@@ -150,17 +151,21 @@ function packageRoot(): string {
 }
 
 /** Where to look for `sherpa-onnx-node`: our managed dir first, then the usual places. */
-function resolutionRefs(): string[] {
+function resolutionRefs(cwd = process.cwd()): string[] {
     return [
         join(managedDepsDir(), "package.json"),
         join(packageRoot(), "package.json"),
+        // The workspace, not the shell's cwd: a project-local install is resolved
+        // against the session the extension is attached to.
+        join(cwd, "package.json"),
+        join(cwd, "node_modules", KWS_PACKAGE, "package.json"),
         join(process.cwd(), "package.json"),
     ];
 }
 
 /** Resolve without executing anything (safe for status checks). */
-export function resolveSherpaEntry(): { version: string } | undefined {
-    for (const ref of resolutionRefs()) {
+export function resolveSherpaEntry(cwd?: string): { version: string } | undefined {
+    for (const ref of resolutionRefs(cwd)) {
         try {
             const require = createRequire(ref);
             const path = require.resolve(`${KWS_PACKAGE}/package.json`);
@@ -176,8 +181,8 @@ export function resolveSherpaEntry(): { version: string } | undefined {
 }
 
 /** Load the runtime. Executes package code, so only call it when it is needed. */
-export function loadSherpaModule(): unknown | undefined {
-    for (const ref of resolutionRefs()) {
+export function loadSherpaModule(cwd?: string): unknown | undefined {
+    for (const ref of resolutionRefs(cwd)) {
         try {
             return createRequire(ref)(KWS_PACKAGE) as unknown;
         } catch (error) {
@@ -469,11 +474,10 @@ function run(
         };
 
         const timer = setTimeout(() => {
-            try {
-                child.kill();
-            } catch {
-                // ignore
-            }
+            // Kill the whole tree: npm is a shim that leaves the real install
+            // running, and reporting completion while it still writes into the
+            // managed directory corrupted the next step (AUDIO-013).
+            killTree(child);
 
             finish({ ok: false, detail: `timed out after ${Math.round(timeoutMs / 1000)}s` });
         }, timeoutMs);
@@ -686,7 +690,9 @@ async function fetchModel(options: {
         return { ok: true, detail: `model already installed in ${target}` };
     }
     // Stage next to the target so the final move is a rename on the same volume.
-    const staging = join(dirname(target), `.staging-${process.pid}`);
+    // Per target, not per process: two installers running at once used to share
+    // (and delete) the same staging directory (AUDIO-012).
+    const staging = join(dirname(target), `.staging-${process.pid}-${createHash("sha1").update(target).digest("hex").slice(0, 8)}`);
     const archive = "model.tar.bz2";
 
     const cleanup = (): void => {

@@ -13,7 +13,8 @@
 import { spawnSync } from "node:child_process";
 import type { ChildProcess, ChildProcessByStdio } from "node:child_process";
 import type { Readable, Writable } from "node:stream";
-import { existsSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, readFileSync, readdirSync, statSync, unlinkSync, writeFileSync } from "node:fs";
+import { createHash } from "node:crypto";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { VoiceConfig } from "../config.ts";
@@ -80,6 +81,26 @@ export function gainToFloat(samples: Int16Array, gain: number): Float32Array {
     return out;
 }
 
+/** Drop the cached Windows input device so the next start re-enumerates. */
+export function invalidateDefaultInput(): void {
+    if (process.platform !== "win32") {
+        return;
+    }
+
+    try {
+        for (const entry of readdirSync(tmpdir())) {
+            if (entry.startsWith("pi-voice-input-cache-") && entry.endsWith(".txt")) {
+                unlinkSync(join(tmpdir(), entry));
+            }
+        }
+    } catch {
+        // best effort
+    }
+}
+
+/** How long a detected Windows input device stays cached. */
+const INPUT_CACHE_TTL_MS = 24 * 60 * 60_000;
+
 function hasBinary(command: string): boolean {
     try {
         const result = spawnSync(command, ["-version"], { stdio: STDIO_IGNORE, timeout: 5000, windowsHide: true });
@@ -116,14 +137,22 @@ export function detectDefaultInput(ffmpegPath: string): string {
         return process.platform === "darwin" ? ":0" : "default";
     }
 
-    const cachePath = join(tmpdir(), "pi-voice-input-cache.txt");
+    // Keyed by ffmpeg and aged: a cache with no invalidation kept returning a
+    // device that had been unplugged or renamed until the user deleted it by hand
+    // (AUDIO-014).
+    const digest = createHash("sha1").update(ffmpegPath).digest("hex").slice(0, 8);
+    const cachePath = join(tmpdir(), `pi-voice-input-cache-${digest}.txt`);
 
     try {
         if (existsSync(cachePath)) {
-            const cached = readFileSync(cachePath, "utf8").trim();
+            const age = Date.now() - statSync(cachePath).mtimeMs;
 
-            if (cached) {
-                return cached;
+            if (age <= INPUT_CACHE_TTL_MS) {
+                const cached = readFileSync(cachePath, "utf8").trim();
+
+                if (cached) {
+                    return cached;
+                }
             }
         }
     } catch {
@@ -309,20 +338,33 @@ export async function probeMic(config: VoiceConfig, seconds = 3): Promise<MicPro
 
             settled = true;
             clearTimeout(timer);
+
+            // Await the exit before resolving: killTree only signals, so an
+            // immediate start could hit "device busy" (AUDIO-016).
+            const done = (): void => {
+                if (windows > 0) {
+                    result.voicedRatio = voicedWindows / windows;
+                }
+
+                if (result.samples > 0) {
+                    result.rms = Math.sqrt(sumSquares / result.samples);
+                }
+
+                resolve({
+                    ...result,
+                    error: error ?? (result.samples === 0 ? cleanStderr(stderr) : undefined),
+                });
+            };
+
+            if (child.exitCode !== null || child.signalCode !== null) {
+                done();
+
+                return;
+            }
+
+            child.once("close", done);
+            child.once("error", done);
             killTree(child);
-
-            if (windows > 0) {
-                result.voicedRatio = voicedWindows / windows;
-            }
-
-            if (result.samples > 0) {
-                result.rms = Math.sqrt(sumSquares / result.samples);
-            }
-
-            resolve({
-                ...result,
-                error: error ?? (result.samples === 0 ? cleanStderr(stderr) : undefined),
-            });
         };
 
         const timer = setTimeout(() => finish(), seconds * 1000 + 1500);
@@ -408,6 +450,11 @@ export class NativeTransport implements AudioSink {
     #wakeCooldownUntil = 0;
     #starting = false;
     #started = false;
+    /**
+     * Bumped by stop(). A start that is still awaiting a device probe notices the
+     * bump and aborts instead of spawning a transport the controller just stopped.
+     */
+    #generation = 0;
     #input = "";
     #aec: AcousticEchoCanceller | undefined;
     #kws: NativeKeywordSpotter | undefined;
@@ -420,10 +467,16 @@ export class NativeTransport implements AudioSink {
     #wakeMultiplier = 2.2;
     #playerMinimal = false;
     #playerSpawnedAt = 0;
+    /** Consecutive ffplay respawns, so an early death cannot wedge playback. */
+    #playerAttempts = 0;
     #carry = Buffer.alloc(0);
     #captureAttempts = 0;
     #captureTimer: ReturnType<typeof setTimeout> | undefined;
     #halfDuplexVoicedMs = 0;
+    /** Frames held while the barge-in is being confirmed (AUDIO-010). */
+    #halfDuplexPrefix: Float32Array[] = [];
+    /** Half a sample carried between playback chunks (AUDIO-015). */
+    #gainCarry = 0;
     /** Counts playback chunks, so the crash trail can say how far a turn got. */
     #playChunks = 0;
     /**
@@ -434,6 +487,9 @@ export class NativeTransport implements AudioSink {
 
     /** Restart the capture process at most this many times before reporting failure. */
     static readonly CAPTURE_ATTEMPTS = 5;
+
+    /** Restart ffplay at most this many times before reporting failure. */
+    static readonly PLAYER_ATTEMPTS = 5;
 
     /**
      * How long the wake detectors stay off after the mic is muted.
@@ -510,6 +566,7 @@ export class NativeTransport implements AudioSink {
 
         this.#starting = true;
 
+        const generation = this.#generation;
         const { config } = this.options;
 
         if (!hasBinary(config.ffmpegPath)) {
@@ -524,6 +581,13 @@ export class NativeTransport implements AudioSink {
             throw new Error(
                 `ffplay not found (${config.ffplayPath}). Install ffmpeg (which includes ffplay) or set ffplayPath.`,
             );
+        }
+
+        // stop() ran while the device probe was in flight: abandon this start.
+        if (generation !== this.#generation) {
+            this.#starting = false;
+
+            return;
         }
 
         this.#spawnPlayer();
@@ -554,6 +618,7 @@ export class NativeTransport implements AudioSink {
         if (wantsAsr) {
             this.#asr = await NativeAsrWakeSpotter.create({
                 modelDir: asrDir,
+                cwd: this.options.cwd,
                 phrases: config.wakePhrases,
                 provider: config.sherpaProvider,
                 onLog: (message) => this.#log(message),
@@ -561,11 +626,15 @@ export class NativeTransport implements AudioSink {
             });
 
             if (!this.#asr) {
-                this.#log("native wake: ASR recognizer failed to start, falling back to energy VAD");
+                this.#log("native wake: ASR recognizer failed to start, falling back to the keyword spotter");
             }
         }
 
-        if (wantsKws) {
+        // `auto` must not go straight to energy VAD when the ASR model exists but
+        // the recognizer could not start: the keyword spotter is still there.
+        const useKws = wantsKws || (config.wakeEngine === "auto" && !this.#asr);
+
+        if (useKws && config.wakeEngine !== "energy") {
             this.#kws = await NativeKeywordSpotter.create({
                 modelDir,
                 keywords: config.kwsKeywords,
@@ -603,7 +672,10 @@ export class NativeTransport implements AudioSink {
      * held the dshow device, and the replacement died with "device busy".
      */
     async stop(): Promise<void> {
+        // Invalidate any start that is still in flight (AUDIO-006).
+        this.#generation++;
         this.#started = false;
+        this.#starting = false;
 
         if (this.#captureTimer) {
             clearTimeout(this.#captureTimer);
@@ -617,6 +689,7 @@ export class NativeTransport implements AudioSink {
         this.#carry = Buffer.alloc(0);
         this.#captureAttempts = 0;
         this.#playingUntil = 0;
+        this.#gainCarry = 0;
         this.#resetReference();
 
         await Promise.all(children.map((child) => NativeTransport.#killAndWait(child)));
@@ -697,7 +770,19 @@ export class NativeTransport implements AudioSink {
         }
 
         // Output gain is applied once, here, so the AEC reference stays exact.
-        const source = scalePcm16(bytes, this.options.config.outputGain);
+        // An odd trailing byte is half a sample: carry it into the next chunk
+        // rather than leaving a zero behind, which clicked (AUDIO-015).
+        let input = bytes;
+
+        if (this.#gainCarry) {
+            input = new Uint8Array(bytes.length + 1);
+            input[0] = this.#gainCarry;
+            (input as Uint8Array).set(bytes, 1);
+        }
+
+        const source = scalePcm16(input, this.options.config.outputGain);
+
+        this.#gainCarry = source.length % 2 === 1 ? (source[source.length - 1] as number) : 0;
 
         // A stalled player must not build an unbounded buffer: better to drop audio
         // than to fall seconds behind the conversation.
@@ -775,6 +860,7 @@ export class NativeTransport implements AudioSink {
         }
 
         this.#playingUntil = 0;
+        this.#gainCarry = 0;
         // The queued audio is gone, so the reference timeline no longer matches the
         // speaker. Start a new one with the next chunk.
         this.#resetReference();
@@ -796,6 +882,7 @@ export class NativeTransport implements AudioSink {
         });
 
         this.#playerSpawnedAt = Date.now();
+        this.#playerAttempts = 0;
         crashTrail("ffplay spawned");
 
         child.on("error", (error) => this.#error(`ffplay: ${error.message}`));
@@ -861,12 +948,19 @@ export class NativeTransport implements AudioSink {
             // meant a clean exit (a device disappearing, a pipe closed by the OS) left
             // the session with no player at all: play() returned early forever, so the
             // model went silent with no error anywhere.
-            if (this.#started && Date.now() - this.#playerSpawnedAt > 1000) {
+            // Respawn on a ladder, not only when the player lived for a second: a
+            // missing binary or a rejected option kills it immediately, and the old
+            // guard then left the session silent forever (AUDIO-009).
+            if (this.#started && this.#playerAttempts < NativeTransport.PLAYER_ATTEMPTS) {
+                this.#playerAttempts++;
+
                 setTimeout(() => {
                     if (this.#started && !this.#player) {
                         this.#spawnPlayer();
                     }
-                }, 300);
+                }, 300 * this.#playerAttempts);
+            } else if (this.#started) {
+                this.#error("ffplay could not be restarted; check ffplayPath in /voice → Audio");
             }
         });
 
@@ -907,6 +1001,8 @@ export class NativeTransport implements AudioSink {
             }
 
             if (/error|failed|invalid|no such|cannot|denied|busy|not found/i.test(text)) {
+                // A cached device that no longer opens must not be reused forever.
+                invalidateDefaultInput();
                 this.#error(text);
             } else {
                 log("native", "ffmpeg", text);
@@ -1095,8 +1191,12 @@ export class NativeTransport implements AudioSink {
             // Energy wake with an adaptive noise floor, so a quiet mic still
             // wakes: a fixed threshold either misses soft speech or fires at
             // room tone.
+            // Adapt the floor always, not only below the threshold: a fan or an air
+            // conditioner that starts above the initial floor kept every frame above
+            // it and fired a wake (AUDIO-011).
+            this.#noiseFloor = Math.max(0.002, this.#noiseFloor * 0.995 + wakeRms * 0.005);
+
             if (wakeRms < threshold) {
-                this.#noiseFloor = Math.max(0.002, this.#noiseFloor * 0.95 + wakeRms * 0.05);
                 this.#voicedMs = 0;
             } else {
                 this.#voicedMs += 20;
@@ -1118,6 +1218,7 @@ export class NativeTransport implements AudioSink {
         if (this.options.config.nativeAec === "half-duplex" && this.playing) {
             if (rms < bargeThreshold) {
                 this.#halfDuplexVoicedMs = 0;
+                this.#halfDuplexPrefix.length = 0;
 
                 return;
             }
@@ -1125,11 +1226,22 @@ export class NativeTransport implements AudioSink {
             this.#halfDuplexVoicedMs += 20;
 
             if (this.#halfDuplexVoicedMs < 60) {
+                // Hold the frames instead of dropping them: the old code returned
+                // before onMic, so the model was cut off but never heard the first
+                // syllable of the interruption (AUDIO-010).
+                this.#halfDuplexPrefix.push(rawFloat);
+
                 return;
             }
 
             this.#halfDuplexVoicedMs = 0;
             this.flush();
+
+            for (const held of this.#halfDuplexPrefix) {
+                this.options.onMic(float32ToPcm16(held));
+            }
+
+            this.#halfDuplexPrefix.length = 0;
         }
 
         const outgoing = this.#cancel(rawFloat, frame);

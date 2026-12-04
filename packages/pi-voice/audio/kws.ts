@@ -115,7 +115,7 @@ export class NativeKeywordSpotter {
         }
     }
 
-    static async create(options: NativeKwsOptions, _cwd = process.cwd()): Promise<NativeKeywordSpotter | undefined> {
+    static async create(options: NativeKwsOptions, cwd = process.cwd()): Promise<NativeKeywordSpotter | undefined> {
         const { modelDir } = options;
 
         if (!modelDir || !existsSync(modelDir)) {
@@ -142,7 +142,7 @@ export class NativeKeywordSpotter {
             return undefined;
         }
 
-        const patched = loadSherpaModule() as SherpaModule | undefined;
+        const patched = loadSherpaModule(cwd) as SherpaModule | undefined;
 
         if (!patched?.KeywordSpotter) {
             options.onLog?.("sherpa: sherpa-onnx-node is not installed (run /voice sherpa to install it)");
