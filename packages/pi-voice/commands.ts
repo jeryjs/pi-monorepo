@@ -427,6 +427,21 @@ export function registerVoiceCommands(pi: ExtensionAPI, runtime: VoiceRuntime): 
                         return;
                     }
 
+                    // A completed download is not a usable model: verify the runtime
+                    // before switching the engine, or asr is selected and silently
+                    // falls back to energy VAD with no wake word at all.
+                    const verified = asrModelStatus(resolvedAsrModelDir(target));
+
+                    if (!verified.ok) {
+                        say(
+                            ctx,
+                            `asr model downloaded but incomplete (missing ${verified.missing.join(", ")}); `
+                                + "wakeEngine left unchanged",
+                            "warning",
+                        );
+                        return;
+                    }
+
                     runtime.patch({ wakeEngine: "asr" });
 
                     if (wasRunning) {

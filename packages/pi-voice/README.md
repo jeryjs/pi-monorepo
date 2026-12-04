@@ -16,8 +16,10 @@ work is needed. It is not a second coding agent — it is the go-between.
 
 - **Gemini Live is the only genuinely free realtime voice API with function
   calling** (AI Studio free tier: audio in *and* out at no charge).
-- The Gemini socket lives **inside the Pi process**: the API key never leaves it,
-  tool calls execute natively, and audio never leaves the machine.
+- The Gemini socket lives **inside the Pi process** and tool calls execute
+  natively, so the API key is never written to disk and never reaches a tool.
+  Audio does leave the machine: it is streamed to Google's Live endpoint, which
+  is what the feature is. Only the wake-word stage is local.
 - Audio I/O *is* `ffmpeg`/`ffplay`. No browser, no HTTP server, no tab, nothing to
   open — one transport, no switching.
 
@@ -619,7 +621,7 @@ scheduling · `voiceActivity` / `interactionStatus` signals · usage metadata ·
 
 - No network listener at all: there is no HTTP server and no local endpoint to
   authenticate, because no other process needs one.
-- The API key never leaves the Pi process.
+- The API key is held in the Pi process and never written to disk.
 - Everything the extension runs is `ffmpeg`/`ffplay` with fixed arguments.
 
 ## Limitations

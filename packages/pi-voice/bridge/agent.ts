@@ -6,6 +6,8 @@
  * mediates voice approvals.
  */
 
+import { resolve } from "node:path";
+
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { clip, log, redactSecrets } from "../util.ts";
 
@@ -100,7 +102,9 @@ export class AgentBridge {
 
     constructor(pi: ExtensionAPI, cwd: string, keepMessages = 24) {
         this.#pi = pi;
-        this.#cwd = cwd;
+        // Canonical, so the same workspace cannot appear under two spellings and
+        // split the per-workspace agent history.
+        this.#cwd = resolve(cwd);
         this.#keepMessages = keepMessages;
         this.#subscribe();
     }
