@@ -81,6 +81,18 @@ export function gainToFloat(samples: Int16Array, gain: number): Float32Array {
     return out;
 }
 
+/**
+ * Where the detected Windows input device is cached.
+ *
+ * Keyed by ffmpeg and aged: a cache with no invalidation kept returning a device
+ * that had been unplugged or renamed until the user deleted it by hand (AUDIO-014).
+ */
+export function inputCachePath(ffmpegPath: string): string {
+    const digest = createHash("sha1").update(ffmpegPath).digest("hex").slice(0, 8);
+
+    return join(tmpdir(), `pi-voice-input-cache-${digest}.txt`);
+}
+
 /** Drop the cached Windows input device so the next start re-enumerates. */
 export function invalidateDefaultInput(): void {
     if (process.platform !== "win32") {
@@ -157,11 +169,7 @@ export function detectDefaultInput(ffmpegPath: string): string {
         return process.platform === "darwin" ? ":0" : "default";
     }
 
-    // Keyed by ffmpeg and aged: a cache with no invalidation kept returning a
-    // device that had been unplugged or renamed until the user deleted it by hand
-    // (AUDIO-014).
-    const digest = createHash("sha1").update(ffmpegPath).digest("hex").slice(0, 8);
-    const cachePath = join(tmpdir(), `pi-voice-input-cache-${digest}.txt`);
+    const cachePath = inputCachePath(ffmpegPath);
 
     try {
         if (existsSync(cachePath)) {

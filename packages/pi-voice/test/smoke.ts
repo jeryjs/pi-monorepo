@@ -1781,6 +1781,45 @@ test("a binary server frame is detected as an unsupported wire format", async ()
     assert.equal(isUnsupportedBinaryFrame(undefined), false);
 });
 
+test("two model installs never share a staging directory", async () => {
+    // AUDIO-012: staging was keyed by pid alone, so /voice sherpa and /voice asr
+    // in one process collided and each deleted the other's partial extract.
+    const { stagingPath } = await import("../sherpa.ts");
+    const a = stagingPath("/models/kws");
+    const b = stagingPath("/models/asr");
+
+    assert.notEqual(a, b, "different targets get different staging paths");
+    assert.ok(a.includes(".staging-"), "the staging directory is hidden");
+    // Compare the parent of the staging path with the parent of the target, so
+    // this holds on both POSIX and Windows separators.
+    assert.equal(dirname(a), dirname(stagingPath("/models/other")), "staging sits beside its own target");
+});
+
+test("the Windows input cache is keyed by ffmpeg and can be invalidated", async () => {
+    // AUDIO-014: the cache had no invalidation, so a removed device was reused
+    // until the user deleted the file by hand.
+    const { inputCachePath, invalidateDefaultInput } = await import("../audio/native.ts");
+
+    assert.notEqual(inputCachePath("ffmpeg"), inputCachePath("/opt/ffmpeg/bin/ffmpeg"), "keyed by ffmpeg");
+
+    if (process.platform !== "win32") {
+        // Invalidation is a Windows-only concern; elsewhere it is a no-op.
+        assert.equal(invalidateDefaultInput(), undefined);
+
+        return;
+    }
+
+    const path = inputCachePath("ffmpeg");
+
+    try {
+        writeFileSync(path, "audio=old", "utf8");
+        invalidateDefaultInput();
+        assert.equal(existsSync(path), false, "the cached device was dropped");
+    } finally {
+        rmSync(path, { force: true });
+    }
+});
+
 test("inputGain 0 mutes the microphone instead of meaning 'unset'", () => {
     const samples = new Int16Array([16_384, -16_384, 0, 4_096]);
 

@@ -677,6 +677,18 @@ export async function downloadAsrModel(
  * Download a `.tar.bz2` model into `target`: stage next to it so the last step is a
  * rename on the same volume, and never leave a half-extracted directory behind.
  */
+/**
+ * Where a model is unpacked before the final rename.
+ *
+ * Per target, not per process: two installers running at once used to share (and
+ * delete) each other's staging directory (AUDIO-012).
+ */
+export function stagingPath(target: string): string {
+    const digest = createHash("sha1").update(target).digest("hex").slice(0, 8);
+
+    return join(dirname(target), `.staging-${process.pid}-${digest}`);
+}
+
 async function fetchModel(options: {
     url: string;
     label: string;
@@ -690,9 +702,7 @@ async function fetchModel(options: {
         return { ok: true, detail: `model already installed in ${target}` };
     }
     // Stage next to the target so the final move is a rename on the same volume.
-    // Per target, not per process: two installers running at once used to share
-    // (and delete) the same staging directory (AUDIO-012).
-    const staging = join(dirname(target), `.staging-${process.pid}-${createHash("sha1").update(target).digest("hex").slice(0, 8)}`);
+    const staging = stagingPath(target);
     const archive = "model.tar.bz2";
 
     const cleanup = (): void => {
