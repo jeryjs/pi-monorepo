@@ -89,6 +89,19 @@ regression inside one is hard to localise.
 
 **Gate:** a fresh clone can run `npm run pack:check` and get a green result.
 
+## Status
+
+- **R1 — DONE** (commit \`b741e66\`): 12 tests.
+- **R2 — PARTIAL** (commit \`1a87a46\`): staging path and input cache covered.
+  The ffplay ladder, barge-in prefix, npm tree kill and probe device release
+  still need a fake binary on the test path.
+- **R3 — DONE** (commit \`90ae151\`): 19 direct feature-module checks in
+  \`test/features.ts\`.
+- **R4 — DONE** (commit \`c8ff648\`): remote fixed, \`pack:check\` added,
+  register banner added.
+
+Suite: 233 checks (was 204). \`typecheck\` 0 errors.
+
 ## Order and conflicts
 
 R1 → R2 → R3 are independent; R4 touches only docs and `package.json`
