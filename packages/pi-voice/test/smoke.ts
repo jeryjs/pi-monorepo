@@ -1068,6 +1068,52 @@ test("the ASR spotter resets its segment so the wake word works twice", async ()
     assert.equal(asr.failed, false, "the engine is still healthy");
 });
 
+test("a throwing wake callback still resets the engine", () => {
+    // A dirty stream after a throwing callback is the "wake word works once" bug.
+    let resets = 0;
+    let ready = false;
+    const stream = { acceptWaveform: () => {} };
+    const spotter = {
+        createStream: () => stream,
+        isReady: () => {
+            const was = ready;
+            ready = false;
+
+            return was;
+        },
+        decode: () => {},
+        getResult: () => ({ keyword: "HEY PI" }),
+        reset: () => {
+            resets++;
+        },
+    };
+    const kws = NativeKeywordSpotter.fromSpotter(spotter, stream, "cpu", () => {
+        throw new Error("callback exploded");
+    });
+
+    ready = true;
+    kws.feed(new Float32Array(320));
+
+    assert.equal(resets, 1, "the stream was reset even though the callback threw");
+});
+
+test("an engine that cannot reset fails closed", () => {
+    const stream = { acceptWaveform: () => {} };
+    const spotter = {
+        createStream: () => stream,
+        isReady: () => false,
+        decode: () => {},
+        getResult: () => ({ keyword: "HEY PI" }),
+    };
+    const errors: string[] = [];
+    const kws = NativeKeywordSpotter.fromSpotter(spotter, stream, "cpu", () => {}, (message) => errors.push(message));
+
+    kws.reset();
+
+    assert.equal(kws.failed, true, "the engine reports failure instead of going silently deaf");
+    assert.ok(errors.length > 0, "and says why");
+});
+
 test("the AEC reference is released on the playback clock, not on queue time", () => {
     // The bug: play() pushed the whole chunk into the canceller immediately, so with
     // a backlog it subtracted audio the speaker had not emitted yet. A chunk queued
@@ -1123,10 +1169,12 @@ test("the AEC reference is released on the playback clock, not on queue time", (
     second.push(first, 0);
     second.push(next, 1_000);
 
+    // Frame-locked: one call releases at most one 20 ms frame, never a wall-clock
+    // catch-up, so a stalled process cannot misalign the ring for seconds.
     const firstRelease = second.advance(t1 + 400);
 
-    assert.ok(firstRelease, "the first chunk is emitting");
-    assert.equal(second.pendingSamples, 1_600, "the second chunk is still pending");
+    assert.equal(firstRelease!.length, 320, "exactly one capture frame is released");
+    assert.equal(second.pendingSamples, 2_880, "the rest is still pending");
 
     // The second chunk starts on ITS own clock (1000 ms after it was queued), not
     // 1000 ms after the first one.
@@ -1134,7 +1182,6 @@ test("the AEC reference is released on the playback clock, not on queue time", (
 
     assert.ok(later, "the second chunk has started");
     assert.ok(later!.length > 0, "and releases samples");
-    assert.ok(second.pendingSamples < 1_600, `the second chunk drains (${second.pendingSamples} left)`);
 
     clock.clear();
     assert.equal(clock.pendingSamples, 0, "clear drops everything");

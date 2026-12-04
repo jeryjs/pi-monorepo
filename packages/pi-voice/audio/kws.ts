@@ -99,9 +99,19 @@ export class NativeKeywordSpotter {
      */
     reset(): void {
         try {
-            this.#spotter.reset?.(this.#stream);
-        } catch {
-            // A spotter that cannot reset is no worse off than one that never did.
+            if (!this.#spotter.reset) {
+                // Fail closed: without a reset the spotter would fire once and then
+                // stay deaf, which looks exactly like a broken wake word.
+                this.#failed = true;
+                this.#onError?.("sherpa wake cannot reset its stream; falling back to energy VAD");
+
+                return;
+            }
+
+            this.#spotter.reset(this.#stream);
+        } catch (error) {
+            this.#failed = true;
+            this.#onError?.(`sherpa wake reset failed: ${String(error)}`);
         }
     }
 
@@ -224,10 +234,15 @@ export class NativeKeywordSpotter {
 
                 if (result.keyword) {
                     this.#failures = 0;
-                    fire(result.keyword);
+
                     // The phrase is consumed: clear the stream so the same audio
-                    // cannot fire again and the next phrase starts clean.
-                    this.reset();
+                    // cannot fire again and the next phrase starts clean. In a
+                    // `finally` so a throwing callback cannot leave the stream dirty.
+                    try {
+                        fire(result.keyword);
+                    } finally {
+                        this.reset();
+                    }
                 }
             }
         } catch (error) {

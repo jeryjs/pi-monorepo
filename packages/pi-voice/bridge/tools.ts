@@ -225,7 +225,7 @@ export async function dispatchTool(call: ToolCall, deps: ToolDeps): Promise<Func
             const mode = config.autonomy === "concierge" ? "queue" : requested;
 
             if (!(await bridge.ask(message, mode))) {
-                return respond({ error: "could not deliver the message to Pi; tell the user it did not go through" });
+                return respond({ error: "could not hand the message to Pi; tell the user it did not go through" });
             }
 
             return respond({

@@ -746,6 +746,9 @@ export class NativeTransport implements AudioSink {
         }
     }
 
+    /** One silent 20 ms frame, so the reference never stalls. */
+    static readonly #SILENT_FRAME = new Float32Array(320);
+
     /** Drop queued playback (barge-in): ffplay has no flush, so respawn it. */
     flush(): void {
         if (!this.#started) {
@@ -1002,8 +1005,11 @@ export class NativeTransport implements AudioSink {
         // Advance the echo reference in step with the speaker before anything reads it.
         const released = this.#ref.advance(Date.now());
 
-        if (released && this.#aec) {
-            this.#aec.pushReference(released);
+        if (this.#aec) {
+            // Keep the timeline running through the playback tail: once the queue is
+            // empty the clock stops, but `playingUntil` may still be in the future,
+            // and reusing that stale final frame would misalign the filter.
+            this.#aec.pushReference(released ?? NativeTransport.#SILENT_FRAME);
         }
         let sum = 0;
 

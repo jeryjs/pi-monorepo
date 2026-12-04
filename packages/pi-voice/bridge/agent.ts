@@ -369,9 +369,12 @@ export class AgentBridge {
     /**
      * Send a spoken request into Pi. `steer` injects mid-run; `queue` waits for the turn to end.
      *
-     * Resolves `true` only once Pi has accepted the message. The extension API returns a
-     * promise, so a synchronous `return true` reported success for a request that was
-     * rejected afterwards — the voice model then told the user it had gone through.
+     * Resolves `true` when the call did not throw. It does NOT prove Pi accepted the
+     * message: the public `ExtensionAPI.sendUserMessage` is typed `=> void` and Pi's
+     * loader calls the session without returning its promise, so an asynchronous
+     * rejection is swallowed inside Pi and cannot be observed from here. The thenable
+     * check below is therefore future-proofing, not a guarantee — callers must not
+     * promise the user that the request went through.
      */
     async ask(message: string, mode: "queue" | "steer" = "steer"): Promise<boolean> {
         // Both names on purpose. The extension API documents `deliverAs`, but the
@@ -388,7 +391,8 @@ export class AgentBridge {
             // The options shape is intentionally loose across Pi versions.
             const sent = (this.pi.sendUserMessage as (content: string, options?: unknown) => unknown)(message, options);
 
-            // Older Pi builds return void; treat that as accepted, as before.
+            // Older Pi builds return void, and the public interface always does:
+            // the real rejection happens inside Pi's loader and is not observable.
             if (sent && typeof (sent as Promise<unknown>).then === "function") {
                 await (sent as Promise<unknown>);
             }

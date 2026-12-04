@@ -117,6 +117,9 @@ export class AcousticEchoCanceller {
     }
 }
 
+/** One 20 ms capture frame at 16 kHz. */
+const MAX_FRAME_SAMPLES = 320;
+
 /** One queued chunk and where it has been released up to. */
 interface ReferenceChunk {
     /** Wall time the chunk's first sample reaches the speaker. */
@@ -194,9 +197,11 @@ export class PlaybackReference {
 
         this.#advanceAt = now;
 
-        // Cap the catch-up: a suspended process must not feed minutes of audio into
-        // a ring that holds a few thousand samples.
-        const total = Math.min(Math.round((elapsed / 1000) * this.#rate), this.#rate);
+        // Frame-locked: at most one 20 ms capture frame is released per call. A
+        // stalled process must not dump a wall-clock catch-up into a single mic
+        // frame (that would misalign the ring for seconds); the excess is skipped
+        // and the clock resynchronises to `now`.
+        const total = Math.min(Math.round((elapsed / 1000) * this.#rate), MAX_FRAME_SAMPLES);
         const out = new Float32Array(total);
         let filled = 0;
 

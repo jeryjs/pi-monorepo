@@ -171,9 +171,19 @@ export class NativeAsrWakeSpotter {
     /** Forget the decoded segment so the next phrase is matched from a clean slate. */
     reset(): void {
         try {
-            this.#recognizer.reset?.(this.#stream);
-        } catch {
-            // A recognizer that cannot reset is no worse off than one that never did.
+            if (!this.#recognizer.reset) {
+                // Fail closed: without a reset the segment stays open and the next
+                // wake is suppressed for the rest of the process.
+                this.#failed = true;
+                this.#onError?.("asr wake cannot reset its recognizer; falling back to energy VAD");
+
+                return;
+            }
+
+            this.#recognizer.reset(this.#stream);
+        } catch (error) {
+            this.#failed = true;
+            this.#onError?.(`asr wake reset failed: ${String(error)}`);
         }
 
         this.#heard = "";
@@ -223,11 +233,15 @@ export class NativeAsrWakeSpotter {
                     this.#firedInSegment = true;
                     this.#lastFireAt = Date.now();
                     this.#failures = 0;
-                    onWake(match.heard ?? match.phrase ?? "");
                     // The phrase is consumed. Without this the segment stays open and
                     // `#firedInSegment` suppresses the next wake for the rest of the
                     // process, because nothing may ever report an endpoint again.
-                    this.reset();
+                    // In a `finally` so a throwing callback cannot leave it dirty.
+                    try {
+                        onWake(match.heard ?? match.phrase ?? "");
+                    } finally {
+                        this.reset();
+                    }
                 }
             }
 
