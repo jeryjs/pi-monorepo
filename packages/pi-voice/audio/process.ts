@@ -106,31 +106,50 @@ export function forgetManaged(child: ChildProcess): void {
 export function killTree(child: ChildProcess, signal: NodeJS.Signals = "SIGKILL"): void {
     const pid = child.pid;
 
-    if (typeof pid !== "number" || child.exitCode !== null || child.signalCode !== null) {
+    if (typeof pid !== "number") {
         forgetManaged(child);
 
         return;
     }
 
+    // A wrapper that launched the real binary in the background can exit while its
+    // child lives on, so "the child has exited" does not mean "the tree is gone".
+    const exited = child.exitCode !== null || child.signalCode !== null;
+
     if (process.platform === "win32") {
-        try {
-            spawnSync("taskkill", ["/pid", String(pid), "/T", "/F"], {
-                stdio: "ignore",
-                windowsHide: true,
-                timeout: 10_000,
-            });
-        } catch {
-            // taskkill missing or refused: fall back to the direct signal below.
+        // taskkill /T needs a live pid to walk, so there is nothing to do for a
+        // wrapper that already exited; Windows shims are handled while they run.
+        if (!exited) {
+            try {
+                spawnSync("taskkill", ["/pid", String(pid), "/T", "/F"], {
+                    stdio: "ignore",
+                    windowsHide: true,
+                    timeout: 10_000,
+                });
+            } catch {
+                // taskkill missing or refused: fall back to the direct signal below.
+            }
         }
     } else {
         try {
             // Negative pid = the whole process group (see spawnManaged's `detached`).
+            // Attempted even after the leader exited: the group outlives it, and a
+            // reused pid is the accepted risk — the group id is only valid while the
+            // group exists, and ESRCH just means there is nothing left to signal.
             process.kill(-pid, signal);
+
+            forgetManaged(child);
 
             return;
         } catch {
             // No group (spawned elsewhere, or already reaped): signal the child.
         }
+    }
+
+    if (exited) {
+        forgetManaged(child);
+
+        return;
     }
 
     try {

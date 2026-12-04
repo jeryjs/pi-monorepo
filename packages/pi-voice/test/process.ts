@@ -108,6 +108,54 @@ await test("killTree takes the grandchildren too", async () => {
     );
 });
 
+await test("killTree still reaps a grandchild whose wrapper already exited", async () => {
+    // A shim that backgrounds the real binary exits immediately, leaving the real
+    // child holding the microphone. killTree used to return early for an exited
+    // child, so the grandchild survived every /voice off. POSIX only: Windows has
+    // no process group to signal and relies on taskkill /T while the shim lives.
+    if (process.platform === "win32") {
+        console.log("  skip  (POSIX groups only; Windows relies on taskkill while the shim lives)");
+
+        return;
+    }
+
+    const script = `
+        const { spawn } = require("node:child_process");
+        const child = spawn(process.execPath, ["-e", "setTimeout(() => {}, 60000)"], { stdio: "ignore" });
+        console.log(JSON.stringify({ grandchild: child.pid }));
+        setTimeout(() => {}, 60000);
+    `;
+    const parent = spawnManaged(process.execPath, ["-e", script], { stdio: "ignore" });
+    let buffer = "";
+    const grandchildPid = await new Promise<number>((resolve, reject) => {
+        const timer = setTimeout(() => reject(new Error(`no grandchild pid; saw ${JSON.stringify(buffer)}`)), 8000);
+
+        parent.stdout?.on("data", (chunk: Buffer) => {
+            buffer += chunk.toString();
+
+            const match = buffer.match(/\{"grandchild":(\d+)\}/);
+
+            if (match) {
+                clearTimeout(timer);
+                resolve(Number(match[1]));
+            }
+        });
+    });
+
+    // The wrapper exits first, the way a shim does.
+    await waitFor(() => parent.exitCode !== null || parent.signalCode !== null);
+    assert.equal(parent.exitCode !== null || parent.signalCode !== null, true, "the wrapper exited");
+    assert.ok(alive(grandchildPid), `grandchild ${grandchildPid} outlived the wrapper`);
+
+    killTree(parent);
+
+    assert.equal(
+        await waitFor(() => !alive(grandchildPid)),
+        true,
+        `grandchild ${grandchildPid} should be gone with its wrapper's group`,
+    );
+});
+
 await test("killAllManaged clears the registry and every child", async () => {
     const first = spawnManaged(process.execPath, ["-e", "setTimeout(() => {}, 60000)"], { stdio: "ignore" });
     const second = spawnManaged(process.execPath, ["-e", "setTimeout(() => {}, 60000)"], { stdio: "ignore" });
