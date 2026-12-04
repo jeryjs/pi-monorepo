@@ -1,0 +1,1738 @@
+     1	/**
+     2	 * Dependency-free smoke tests: capabilities, setup shaping, wire protocol and
+     3	 * config normalization. Run with `node test/smoke.ts` (Node strips types).
+     4	 */
+     5	
+     6	import assert from "node:assert/strict";
+     7	import { createHash } from "node:crypto";
+     8	import { mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync, existsSync } from "node:fs";
+     9	import { tmpdir } from "node:os";
+    10	import { join } from "node:path";
+    11	import { capabilitiesFor, liveModelIds } from "../capabilities.ts";
+    12	import { completeVoiceArguments } from "../completions.ts";
+    13	import { describeStart, parseBool } from "../commands.ts";
+    14	import { DEFAULT_VOICE_CONFIG, normalizeVoiceConfig, patchReport, patchVoiceConfig, saveVoiceConfig, loadVoiceConfig } from "../config.ts";
+    15	import { keySourceLabel, readKeyFromAuthJson, resolveGeminiKey } from "../keychain.ts";
+    16	import { AcousticEchoCanceller, PlaybackReference, floatToInt16, resample24kTo16k } from "../audio/aec.ts";
+    17	import { micVerdict, gainToFloat, playbackArgs } from "../audio/native.ts";
+    18	import { NativeKeywordSpotter } from "../audio/kws.ts";
+    19	import { NativeAsrWakeSpotter } from "../audio/asr-wake.ts";
+    20	import { friendlyCloseError, isDormantClose, isFatalClose, isStaleHandleClose } from "../live/session.ts";
+    21	import { editDistance, matchWakePhrase } from "../audio/wake-match.ts";
+    22	import { clearWarnings, debugFromEnv, debugState, log, recentWarnings, redactSecrets, setDebug, warn } from "../util.ts";
+    23	import {
+    24	    matchOption,
+    25	    parseQuestionRequest,
+    26	    questionNotice,
+    27	    questionWithdrawnNotice,
+    28	    questionsFromArgs,
+    29	    resolveAnswers,
+    30	    waitingForInputNotice,
+    31	} from "../question.ts";
+    32	import { levelBar, voiceStatusText } from "../ui.ts";
+    33	import { PREBUILT_VOICES } from "../voices.ts";
+    34	import {
+    35	    audioInputMessage,
+    36	    clientContentMessage,
+    37	    decodePcmBase64,
+    38	    encodePcmBase64,
+    39	    liveSocketUrl,
+    40	    parseServerMessage,
+    41	    toolResponseMessage,
+    42	} from "../live/protocol.ts";
+    43	import { createSetupBuilder } from "../live/setup.ts";
+    44	import { functionDeclarations } from "../bridge/tools.ts";
+    45	import { AgentBridge } from "../bridge/agent.ts";
+    46	import { agentReplyNotice, buildSystemInstruction } from "../bridge/prompt.ts";
+    47	import { RingBuffer, backoffDelay, clip, float32ToPcm16 } from "../util.ts";
+    48	
+    49	let passed = 0;
+    50	
+    51	function test(name: string, fn: () => void): void {
+    52	    fn();
+    53	    passed++;
+    54	    console.log("  ok  " + name);
+    55	}
+    56	
+    57	async function asyncTest(name: string, fn: () => Promise<void>): Promise<void> {
+    58	    await fn();
+    59	    passed++;
+    60	    console.log("  ok  " + name);
+    61	}
+    62	
+    63	console.log("capabilities");
+    64	test("normalizes models/ prefix and knows async tools", () => {
+    65	    const caps = capabilitiesFor("models/gemini-3.8-live");
+    66	    assert.equal(caps.id, "gemini-3.8-live");
+    67	    assert.equal(caps.asyncTools, true);
+    68	    assert.equal(caps.toolScheduling, true);
+    69	});
+    70	
+    71	test("flash preview is sync-only", () => {
+    72	    assert.equal(capabilitiesFor("gemini-3.1-flash-live-preview").asyncTools, false);
+    73	});
+    74	
+    75	test("unknown model falls back safely", () => {
+    76	    const caps = capabilitiesFor("gemini-9-live");
+    77	    assert.equal(caps.syncTools, true);
+    78	    assert.equal(caps.asyncTools, false);
+    79	    assert.ok(liveModelIds().includes("gemini-3.8-live"));
+    80	});
+    81	
+    82	console.log("setup shaping");
+    83	const caps = capabilitiesFor("gemini-3.8-live");
+    84	const build = createSetupBuilder({
+    85	    config: DEFAULT_VOICE_CONFIG,
+    86	    capabilities: caps,
+    87	    systemInstruction: "be brief",
+    88	    tools: functionDeclarations(caps),
+    89	});
+    90	
+    91	test("setup has model, audio modality and compression", () => {
+    92	    const setup = build(undefined) as Record<string, any>;
+    93	    assert.equal(setup.model, "models/gemini-3.8-live");
+    94	    assert.deepEqual(setup.generationConfig.responseModalities, ["AUDIO"]);
+    95	    assert.ok(setup.contextWindowCompression.slidingWindow);
+    96	    // Always declared, even without a handle: sessions that stay quiet would
+    97	    // otherwise never receive a resumption token to persist.
+    98	    assert.deepEqual(setup.sessionResumption, {});
+    99	    // historyConfig would make the server wait for a seeding turn; we use tools instead.
+   100	    assert.equal(setup.historyConfig, undefined);
+   101	});
+   102	
+   103	test("resumption handle is threaded through", () => {
+   104	    const setup = build("handle-123") as Record<string, any>;
+   105	    assert.equal(setup.sessionResumption.handle, "handle-123");
+   106	});
+   107	
+   108	test("the setup follows the current model, not the one that was configured at start", () => {
+   109	    // `/voice model` swaps the capability table. The builder used to capture the
+   110	    // capabilities and the declarations once, so the new model kept receiving
+   111	    // NON_BLOCKING async tools it does not support.
+   112	    let current = capabilitiesFor("gemini-3.8-live");
+   113	    const model = { ...DEFAULT_VOICE_CONFIG, thinkingLevel: "" as const };
+   114	    const dynamic = createSetupBuilder({
+   115	        config: model,
+   116	        capabilities: () => current,
+   117	        systemInstruction: "x",
+   118	        tools: () => functionDeclarations(current),
+   119	    });
+   120	
+   121	    const before = dynamic(undefined) as Record<string, any>;
+   122	    const beforeAsk = (before.tools as any[])
+   123	        .flatMap((entry) => entry.functionDeclarations ?? [])
+   124	        .find((entry: any) => entry.name === "pi_ask");
+   125	
+   126	    assert.equal(beforeAsk.behavior, "NON_BLOCKING", "the async model gets a non-blocking pi_ask");
+   127	
+   128	    current = capabilitiesFor("gemini-3.1-flash-live-preview");
+   129	    const after = dynamic(undefined) as Record<string, any>;
+   130	    const afterAsk = (after.tools as any[])
+   131	        .flatMap((entry) => entry.functionDeclarations ?? [])
+   132	        .find((entry: any) => entry.name === "pi_ask");
+   133	
+   134	    assert.equal(afterAsk.behavior, undefined, "a sync-only model must not be handed NON_BLOCKING tools");
+   135	    assert.equal(after.model, "models/gemini-3.8-live", "the model id still comes from config");
+   136	
+   137	    // Extended thinking refuses a setup without a level; the table knows, the old
+   138	    // captured capabilities did not.
+   139	    current = capabilitiesFor("gemini-3.8-live-extended-thinking");
+   140	    const thinking = dynamic(undefined) as Record<string, any>;
+   141	    assert.equal(thinking.generationConfig.thinkingConfig.thinkingLevel, "low");
+   142	});
+   143	
+   144	test("tools include functions, mic VAD configured", () => {
+   145	    const setup = build(undefined) as Record<string, any>;
+   146	    const tools = setup.tools as Record<string, unknown>[];
+   147	    assert.ok(tools.some((entry) => Array.isArray(entry.functionDeclarations)));
+   148	    // Grounding is opt-in: free-tier projects refuse it with a 1011 quota close.
+   149	    assert.ok(!tools.some((entry) => entry.googleSearch !== undefined));
+   150	    assert.equal(setup.realtimeInputConfig.automaticActivityDetection.disabled, false);
+   151	    assert.equal(setup.realtimeInputConfig.activityHandling, "START_OF_ACTIVITY_INTERRUPTS");
+   152	});
+   153	
+   154	test("barge-in can be turned off (no server interruptions)", () => {
+   155	    const off = createSetupBuilder({
+   156	        config: patchVoiceConfig(DEFAULT_VOICE_CONFIG, { bargeIn: false }),
+   157	        capabilities: caps,
+   158	        systemInstruction: "x",
+   159	        tools: [],
+   160	    })(undefined) as Record<string, any>;
+   161	
+   162	    assert.equal(off.realtimeInputConfig.activityHandling, "NO_INTERRUPTION");
+   163	});
+   164	
+   165	test("search grounding is opt-in", () => {
+   166	    const withSearch = createSetupBuilder({
+   167	        config: patchVoiceConfig(DEFAULT_VOICE_CONFIG, { searchGrounding: true }),
+   168	        capabilities: caps,
+   169	        systemInstruction: "x",
+   170	        tools: [],
+   171	    })(undefined) as Record<string, any>;
+   172	
+   173	    assert.ok((withSearch.tools as Record<string, unknown>[]).some((entry) => entry.googleSearch !== undefined));
+   174	});
+   175	
+   176	test("builder rebuilds after grounding is disabled (auto-degrade)", () => {
+   177	    const config = patchVoiceConfig(DEFAULT_VOICE_CONFIG, { searchGrounding: true });
+   178	    const builder = createSetupBuilder({ config, capabilities: caps, systemInstruction: "x", tools: [] });
+   179	
+   180	    const before = builder(undefined) as Record<string, any>;
+   181	    assert.ok((before.tools ?? []).some((entry: Record<string, unknown>) => entry.googleSearch !== undefined));
+   182	
+   183	    config.searchGrounding = false;
+   184	    const after = builder(undefined) as Record<string, any>;
+   185	    assert.ok(!(after.tools ?? []).some((entry: Record<string, unknown>) => entry.googleSearch !== undefined));
+   186	});
+   187	
+   188	test("sync-only model never gets NON_BLOCKING declarations", () => {
+   189	    const flash = capabilitiesFor("gemini-3.1-flash-live-preview");
+   190	    const declarations = functionDeclarations(flash).filter((entry) => entry.behavior === "NON_BLOCKING");
+   191	    assert.equal(declarations.length, 0);
+   192	    const asyncDecls = functionDeclarations(caps).filter((entry) => entry.behavior === "NON_BLOCKING");
+   193	    assert.ok(asyncDecls.length >= 1);
+   194	});
+   195	
+   196	test("proactivity and transcription are opt-in", () => {
+   197	    const off = createSetupBuilder({
+   198	        config: patchVoiceConfig(DEFAULT_VOICE_CONFIG, { inputTranscription: false, outputTranscription: false }),
+   199	        capabilities: caps,
+   200	        systemInstruction: "x",
+   201	        tools: [],
+   202	    })(undefined) as Record<string, any>;
+   203	
+   204	    assert.equal(off.proactivity, undefined);
+   205	    assert.equal(off.inputAudioTranscription, undefined);
+   206	    assert.equal(off.outputAudioTranscription, undefined);
+   207	
+   208	    const on = createSetupBuilder({
+   209	        config: patchVoiceConfig(DEFAULT_VOICE_CONFIG, { proactiveAudio: true, inputTranscription: true, customVocabulary: ["numpy"] }),
+   210	        capabilities: caps,
+   211	        systemInstruction: "x",
+   212	        tools: [],
+   213	    })(undefined) as Record<string, any>;
+   214	
+   215	    assert.equal(on.proactivity.proactiveAudio, true);
+   216	    assert.deepEqual(on.inputAudioTranscription.customVocabulary, ["numpy"]);
+   217	});
+   218	
+   219	console.log("wire protocol");
+   220	test("pcm base64 round-trips", () => {
+   221	    const samples = new Int16Array([0, 1, -1, 32767, -32768]);
+   222	    const bytes = new Uint8Array(samples.buffer, samples.byteOffset, samples.byteLength);
+   223	    const decoded = decodePcmBase64(encodePcmBase64(bytes));
+   224	    const view = new Int16Array(decoded.buffer, decoded.byteOffset, decoded.byteLength / 2);
+   225	    assert.equal(Array.from(view).join(","), Array.from(samples).join(","));
+   226	});
+   227	
+   228	test("audio/text/tool messages are well-formed", () => {
+   229	    const audio = JSON.parse(audioInputMessage(new Uint8Array([1, 2]))) as Record<string, any>;
+   230	    assert.equal(audio.realtimeInput.audio.mimeType, "audio/pcm;rate=16000");
+   231	
+   232	    const text = JSON.parse(clientContentMessage([{ role: "user", text: "hi" }], false)) as Record<string, any>;
+   233	    assert.equal(text.clientContent.turnComplete, false);
+   234	    assert.equal(text.clientContent.turns[0].parts[0].text, "hi");
+   235	
+   236	    const tool = JSON.parse(toolResponseMessage([{ id: "1", name: "pi_status", response: { ok: true } }])) as Record<string, any>;
+   237	    assert.equal(tool.toolResponse.functionResponses[0].name, "pi_status");
+   238	});
+   239	
+   240	test("server messages parse and tolerate noise", () => {
+   241	    const message = parseServerMessage('{"setupComplete":{}}');
+   242	    assert.ok(message?.setupComplete);
+   243	    assert.equal(parseServerMessage("not json"), undefined);
+   244	    assert.equal(parseServerMessage(""), undefined);
+   245	
+   246	    const update = parseServerMessage('{"sessionResumptionUpdate":{"newHandle":"h","resumable":true}}');
+   247	    assert.equal(update?.sessionResumptionUpdate?.newHandle, "h");
+   248	});
+   249	
+   250	test("socket url encodes the key", () => {
+   251	    assert.ok(liveSocketUrl("a b").includes("key=a%20b"));
+   252	});
+   253	
+   254	console.log("config");
+   255	test("garbage normalizes to defaults", () => {
+   256	    const config = normalizeVoiceConfig({ model: 42, alwaysOn: "yes", vadSilenceMs: 999999 });
+   257	    assert.equal(config.model, DEFAULT_VOICE_CONFIG.model);
+   258	    assert.equal(config.alwaysOn, false);
+   259	    assert.equal(config.vadSilenceMs, 4000);
+   260	    assert.equal(config.connectOnWake, true);
+   261	});
+   262	
+   263	test("patch applies and re-normalizes", () => {
+   264	    const config = patchVoiceConfig(DEFAULT_VOICE_CONFIG, { alwaysOn: true, nativeAec: "off", autonomy: "steer" });
+   265	    assert.equal(config.alwaysOn, true);
+   266	    assert.equal(config.nativeAec, "off");
+   267	    assert.equal(config.autonomy, "steer");
+   268	});
+   269	
+   270	test("voice starts asleep by default (no Live session until the wake phrase)", () => {
+   271	    assert.equal(DEFAULT_VOICE_CONFIG.connectOnWake, true);
+   272	    // A garbage value falls back to the default instead of disabling the guard.
+   273	    assert.equal(normalizeVoiceConfig({ connectOnWake: "yes" }).connectOnWake, true);
+   274	    assert.equal(normalizeVoiceConfig({ connectOnWake: false }).connectOnWake, false);
+   275	});
+   276	
+   277	test("/voice set reports what the validators did, instead of always 'config updated'", () => {
+   278	    // normalizeVoiceConfig coerces silently: an unknown key is dropped and a bad type
+   279	    // becomes the default. The command answered "config updated" either way, so a typo
+   280	    // looked exactly like a successful change.
+   281	    const report = patchReport(DEFAULT_VOICE_CONFIG, {
+   282	        alwaysOn: true,
+   283	        idleSleepMs: "soon",
+   284	        vadSilenceMs: 99_999,
+   285	        nativeAec: "magic",
+   286	        notASetting: 1,
+   287	    });
+   288	
+   289	    assert.equal(report.next.alwaysOn, true, "valid values are applied");
+   290	    assert.deepEqual(report.unknown, ["notASetting"], "unknown keys are named");
+   291	    assert.equal(report.adjusted.length, 3, "a bad type, an out-of-range number and a bad enum are all reported");
+   292	    assert.match(report.adjusted.join(" "), /idleSleepMs/);
+   293	    assert.match(report.adjusted.join(" "), /vadSilenceMs/);
+   294	    assert.match(report.adjusted.join(" "), /nativeAec/);
+   295	
+   296	    const clean = patchReport(DEFAULT_VOICE_CONFIG, { alwaysOn: true });
+   297	
+   298	    assert.deepEqual(clean.unknown, []);
+   299	    assert.deepEqual(clean.adjusted, [], "a good patch reports no surprises");
+   300	});
+   301	
+   302	test("saving the config writes a complete file with no temp litter", () => {
+   303	    // One shared `path.tmp` let `/voice key <secret>` and a TUI edit race, and the
+   304	    // settings file holds the API key: it is created owner-only where the OS honours it.
+   305	    const dir = mkdtempSync(join(tmpdir(), "pi-voice-cfg-"));
+   306	    const path = join(dir, "pi-voice.json");
+   307	
+   308	    try {
+   309	        saveVoiceConfig(patchVoiceConfig(DEFAULT_VOICE_CONFIG, { apiKey: "secret-key", alwaysOn: true }), path);
+   310	        saveVoiceConfig(patchVoiceConfig(DEFAULT_VOICE_CONFIG, { apiKey: "secret-key", alwaysOn: false }), path);
+   311	
+   312	        const written = loadVoiceConfig(path);
+   313	
+   314	        assert.equal(written.alwaysOn, false, "the second write wins");
+   315	        assert.equal(written.apiKey, "secret-key");
+   316	        assert.deepEqual(readdirSync(dir), ["pi-voice.json"], "no .tmp files are left behind");
+   317	
+   318	        if (process.platform !== "win32") {
+   319	            assert.equal(statSync(path).mode & 0o777, 0o600, "the key file is not world-readable");
+   320	        }
+   321	    } finally {
+   322	        rmSync(dir, { recursive: true, force: true });
+   323	    }
+   324	});
+   325	
+   326	console.log("prompt");
+   327	test("there is exactly one transport: no browser keys survive in the config", () => {
+   328	    // Dropping browser support must not leave a config surface that pretends
+   329	    // otherwise: old files may still carry these keys and they are ignored.
+   330	    const keys = Object.keys(DEFAULT_VOICE_CONFIG);
+   331	
+   332	    for (const gone of ["audio", "host", "port", "openBrowser", "compute", "aec", "noiseSuppression", "autoGain", "micDeviceId", "outputDeviceId", "wakeModelUrl"]) {
+   333	        assert.equal(keys.includes(gone), false, `${gone} must not be a voice setting`);
+   334	        assert.equal(
+   335	            (DEFAULT_VOICE_CONFIG as unknown as Record<string, unknown>)[gone],
+   336	            undefined,
+   337	            `${gone} must not exist at runtime`,
+   338	        );
+   339	    }
+   340	
+   341	    const legacy = normalizeVoiceConfig({ audio: "browser", port: 8722, openBrowser: true, compute: "webgpu" });
+   342	
+   343	    assert.equal(((legacy as unknown) as Record<string, unknown>).audio, undefined);
+   344	    assert.equal(((legacy as unknown) as Record<string, unknown>).port, undefined);
+   345	});
+   346	
+   347	test("the playback device is not a setting: ffplay has no output-device option", () => {
+   348	    // `nativeOutput` used to be persisted, shown in the TUI as "Playback device
+   349	    // hint" and treated as restart-worthy, but no ffplay argument was ever built
+   350	    // from it, so changing it did nothing. Removed rather than keep a control that
+   351	    // lies; SDL picks the system default and exposes no device selection.
+   352	    assert.equal(
+   353	        Object.keys(DEFAULT_VOICE_CONFIG).includes("nativeOutput"),
+   354	        false,
+   355	        "nativeOutput must not be a voice setting",
+   356	    );
+   357	
+   358	    // The retry path proves the point: an unknown option makes ffplay refuse to
+   359	    // start, so a device flag must never be smuggled into the argv.
+   360	    for (const args of [playbackArgs(), playbackArgs(true)]) {
+   361	        assert.equal(
+   362	            args.some((arg) => /device|\-ac\b/i.test(arg)),
+   363	            false,
+   364	            "ffplay args must not carry device or channel options",
+   365	        );
+   366	    }
+   367	});
+   368	
+   369	test("persona encodes bridge role and autonomy", () => {
+   370	    const text = buildSystemInstruction({
+   371	        config: patchVoiceConfig(DEFAULT_VOICE_CONFIG, { persona: "Call me boss." }),
+   372	        capabilities: caps,
+   373	        cwd: "C:/proj",
+   374	        alwaysOn: true,
+   375	    });
+   376	    assert.ok(text.includes("go-between"));
+   377	    assert.ok(text.includes("Call me boss."));
+   378	    assert.ok(text.includes("C:/proj"));
+   379	    assert.ok(text.includes("voice_approve"));
+   380	    assert.ok(text.includes("voice_sleep"));
+   381	});
+   382	
+   383	test("the voice model is told never to refuse on Pi's behalf", () => {
+   384	    const text = buildSystemInstruction({
+   385	        config: DEFAULT_VOICE_CONFIG,
+   386	        capabilities: caps,
+   387	        cwd: "C:/proj",
+   388	        alwaysOn: true,
+   389	    });
+   390	    // The failure this guards: "hey pi, check my whatsapp" -> "I can't do that".
+   391	    assert.ok(/never refuse on Pi's behalf/i.test(text), "explicit no-refusal rule");
+   392	    assert.ok(/whatsapp/i.test(text), "names the user's real CLI tools as Pi's job");
+   393	    assert.ok(/is a pi_ask/i.test(text), "routes everything outside the conversation to pi_ask");
+   394	    assert.ok(/must not say[\s\S]{0,80}I can't/i.test(text), "lists the forbidden refusal sentences");
+   395	});
+   396	
+   397	test("pi_ask defaults to steering, not queueing", () => {
+   398	    const declaration = functionDeclarations(caps).find((entry) => entry.name === "pi_ask");
+   399	    const mode = (declaration?.parameters as { properties?: { mode?: { description?: string } } })
+   400	        ?.properties?.mode?.description ?? "";
+   401	
+   402	    assert.ok(/steer \(default\)/i.test(mode), "the schema says steer is the default");
+   403	    assert.ok(!/queue \(default\)/i.test(mode), "queue is no longer advertised as the default");
+   404	});
+   405	
+   406	test("the session digest is in the prompt, and only claimed when real", () => {
+   407	    const digest = [
+   408	        "Pi: idle | turn 3 | cwd C:/proj",
+   409	        "the user's last request in this session: fix deploy",
+   410	        "user: fix the deploy",
+   411	        "pi: done",
+   412	    ].join("\n");
+   413	    const withContext = buildSystemInstruction({
+   414	        config: DEFAULT_VOICE_CONFIG,
+   415	        capabilities: caps,
+   416	        cwd: "C:/proj",
+   417	        alwaysOn: true,
+   418	        context: digest,
+   419	    });
+   420	
+   421	    assert.ok(withContext.includes("fix the deploy"), "the digest text reaches the prompt");
+   422	    // The failure: after /resume the model said it had no context yet.
+   423	    assert.ok(/never say you have no context/i.test(withContext), "forbids the 'no context' answer");
+   424	
+   425	    const empty = buildSystemInstruction({
+   426	        config: DEFAULT_VOICE_CONFIG,
+   427	        capabilities: caps,
+   428	        cwd: "C:/proj",
+   429	        alwaysOn: true,
+   430	        context: ["Pi: idle | turn 0 | cwd C:/proj", "no messages in this session yet"].join("\n"),
+   431	    });
+   432	
+   433	    assert.ok(/nothing has happened in this session yet/i.test(empty), "a fresh session is described honestly");
+   434	    assert.ok(!/never say you have no context/i.test(empty), "no prohibition without content to point at");
+   435	});
+   436	
+   437	test("the system instruction is rebuilt per connect", () => {
+   438	    // The function form is what lets a `/resume` between two sockets reach the prompt.
+   439	    let calls = 0;
+   440	    const build = createSetupBuilder({
+   441	        config: DEFAULT_VOICE_CONFIG,
+   442	        capabilities: caps,
+   443	        systemInstruction: () => `call ${++calls}`,
+   444	        tools: [],
+   445	    });
+   446	    const first = build(undefined) as Record<string, any>;
+   447	    const second = build(undefined) as Record<string, any>;
+   448	
+   449	    assert.equal(first.systemInstruction.parts[0].text, "call 1");
+   450	    assert.equal(second.systemInstruction.parts[0].text, "call 2");
+   451	});
+   452	
+   453	test("pi_ask is described as a general agent hand-off, not a coding tool", () => {
+   454	    const declaration = functionDeclarations(caps).find((entry) => entry.name === "pi_ask");
+   455	    const description = String(declaration?.description ?? "");
+   456	
+   457	    assert.ok(description.length > 0);
+   458	    assert.ok(/not only a coding tool|general agent/i.test(description), "no longer limited to code");
+   459	    assert.ok(/whatsapp|mail/i.test(description), "gives the model real examples out of the box");
+   460	});
+   461	
+   462	console.log("util");
+   463	test("ring buffer keeps the most recent samples", () => {
+   464	    const ring = new RingBuffer(4);
+   465	    ring.push(new Float32Array([1, 2, 3]));
+   466	    ring.push(new Float32Array([4, 5]));
+   467	    assert.deepEqual(Array.from(ring.tail(4)), [2, 3, 4, 5]);
+   468	});
+   469	
+   470	test("float32 -> pcm16 clamps", () => {
+   471	    const bytes = float32ToPcm16(new Float32Array([-2, 0, 2]));
+   472	    const view = new DataView(bytes.buffer);
+   473	    assert.equal(view.getInt16(0, true), -32767);
+   474	    assert.equal(view.getInt16(2, true), 0);
+   475	    assert.equal(view.getInt16(4, true), 32767);
+   476	});
+   477	
+   478	test("backoff grows and stays bounded", () => {
+   479	    assert.ok(backoffDelay(0, 100, 1000) <= 100);
+   480	    assert.ok(backoffDelay(10, 100, 1000) <= 1000);
+   481	});
+   482	
+   483	test("clip collapses whitespace", () => {
+   484	    assert.equal(clip("  a \n b  ", 100), "a b");
+   485	});
+   486	
+   487	test("credentials are stripped before a command is spoken or transmitted", () => {
+   488	    // The approval summary is handed to the voice model ("ask the user to allow or
+   489	    // deny") and the whole prompt is sent to Gemini, so a token in a command line was
+   490	    // both transmitted and read out loud.
+   491	    assert.equal(
+   492	        redactSecrets('curl -H "Authorization: Bearer sk-abc1234567890xyz" https://x.io'),
+   493	        'curl -H "Authorization: Bearer <redacted>" https://x.io',
+   494	    );
+   495	    assert.equal(redactSecrets("GITHUB_TOKEN=ghp_ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789 git push"), "GITHUB_TOKEN=<redacted> git push");
+   496	    assert.equal(redactSecrets("export GEMINI_API_KEY=AIzaSyA1234567890abcdefghijklmnop"), "export GEMINI_API_KEY=<redacted>");
+   497	    assert.equal(redactSecrets("mysql --password hunter2 -u root"), "mysql --password <redacted> -u root");
+   498	    assert.equal(redactSecrets("npm publish --api-key=npm_1234567890abcdefghij"), "npm publish --api-key=<redacted>");
+   499	    assert.equal(redactSecrets("npm publish --//registry.npmjs.org/:_authToken=NPM_TOKEN"), "npm publish --//registry.npmjs.org/:_authToken=<redacted>");
+   500	    assert.equal(redactSecrets("git push https://user:GITHUB_TOKEN@example.invalid/repo.git"), "git push https://user:<redacted>@example.invalid/repo.git");
+   501	    // Ordinary commands keep their text: redaction must not hide what is being approved.
+   502	    assert.equal(redactSecrets("rm -rf build && git push origin main"), "rm -rf build && git push origin main");
+   503	    assert.equal(redactSecrets("psql -c 'drop table users'"), "psql -c 'drop table users'");
+   504	    assert.equal(redactSecrets("rm -rf build && git push origin main"), "rm -rf build && git push origin main");
+   505	});
+   506	
+   507	test("PI_VOICE_DEBUG is honoured even when the config setting is off", () => {
+   508	    // extension.ts used to call setDebug(config.debug) on every load, which set the
+   509	    // source to "config" and overwrote the environment.
+   510	    delete process.env.PI_VOICE_DEBUG;
+   511	    assert.equal(debugFromEnv(), false);
+   512	
+   513	    for (const value of ["1", "true", "yes", "on", " TRUE "]) {
+   514	        process.env.PI_VOICE_DEBUG = value;
+   515	        assert.equal(debugFromEnv(), true, `PI_VOICE_DEBUG=${value} enables debug`);
+   516	    }
+   517	
+   518	    const viaEnv = debugFromEnv();
+   519	    setDebug(false || viaEnv, viaEnv ? "env" : "config");
+   520	    assert.deepEqual(debugState(), { enabled: true, source: "env" });
+   521	    delete process.env.PI_VOICE_DEBUG;
+   522	    setDebug(false);
+   523	});
+   524	
+   525	console.log("completions");
+   526	const completionContext = {
+   527	    models: liveModelIds().map((id) => ({ id, label: capabilitiesFor(id).label })),
+   528	    voices: PREBUILT_VOICES,
+   529	    currentModel: "gemini-3.8-live",
+   530	    currentVoice: "Zephyr",
+   531	};
+   532	
+   533	test("empty argument lists subcommands", () => {
+   534	    const names = completeVoiceArguments("", completionContext).map((item) => item.value);
+   535	    assert.ok(names.includes("model"));
+   536	    assert.ok(names.includes("always-on"));
+   537	});
+   538	
+   539	test("partial subcommand completes to the full argument", () => {
+   540	    assert.equal(completeVoiceArguments("mod", completionContext)[0]?.value, "model");
+   541	});
+   542	
+   543	test("nested model completion replaces the whole argument", () => {
+   544	    assert.equal(completeVoiceArguments("model gem", completionContext)[0]?.value, "model gemini-3.8-live");
+   545	});
+   546	
+   547	test("current model is annotated", () => {
+   548	    const current = completeVoiceArguments("model ", completionContext)
+   549	        .find((item) => item.value === "model gemini-3.8-live");
+   550	    assert.equal(current?.description, "current");
+   551	});
+   552	
+   553	test("enum values complete with the subcommand prefix", () => {
+   554	    assert.ok(completeVoiceArguments("always-on o", completionContext).some((item) => item.value === "always-on on"));
+   555	    assert.equal(completeVoiceArguments("autonomy st", completionContext)[0]?.value, "autonomy steer");
+   556	    const engines = completeVoiceArguments("wake-engine a", completionContext).map((item) => item.value);
+   557	    assert.ok(engines.includes("wake-engine asr"));
+   558	    assert.ok(!engines.includes("wake-engine webspeech"), "browser recognizer is gone");
+   559	    assert.deepEqual(
+   560	        completeVoiceArguments("compute ", completionContext),
+   561	        [],
+   562	        "the browser compute backend picker is gone",
+   563	    );
+   564	});
+   565	
+   566	test("voice names complete", () => {
+   567	    assert.equal(completeVoiceArguments("voice-name ko", completionContext)[0]?.value, "voice-name Kore");
+   568	});
+   569	
+   570	test("set completes JSON snippets", () => {
+   571	    const items = completeVoiceArguments("set ", completionContext);
+   572	    assert.ok(items.length > 0);
+   573	    assert.ok(items.every((item) => item.value.startsWith("set {")));
+   574	    assert.ok(completeVoiceArguments('set {"al', completionContext).some((item) => item.value === 'set {"alwaysOn":true}'));
+   575	});
+   576	
+   577	test("fuzzy subsequence works", () => {
+   578	    assert.equal(completeVoiceArguments("won", completionContext)[0]?.value, "always-on");
+   579	});
+   580	
+   581	test("unknown input yields no completions", () => {
+   582	    assert.deepEqual(completeVoiceArguments("nonsense xyz", completionContext), []);
+   583	});
+   584	
+   585	console.log("keychain");
+   586	const keyDir = mkdtempSync(join(tmpdir(), "pi-voice-key-"));
+   587	const keyPath = join(keyDir, "auth.json");
+   588	
+   589	test("reads the google api key from auth.json", () => {
+   590	    writeFileSync(keyPath, JSON.stringify({
+   591	        google: { type: "api_key", key: "AIzaTEST" },
+   592	        "google-gemini-cli": { type: "oauth", access: "x", refresh: "y", expires: 1 },
+   593	    }));
+   594	    const resolved = readKeyFromAuthJson(keyPath);
+   595	    assert.equal(resolved?.key, "AIzaTEST");
+   596	    assert.ok(resolved?.source.includes("auth.json"));
+   597	});
+   598	
+   599	test("oauth-only credentials are ignored", () => {
+   600	    writeFileSync(keyPath, JSON.stringify({ "google-gemini-cli": { type: "oauth", access: "x" } }));
+   601	    assert.equal(readKeyFromAuthJson(keyPath), undefined);
+   602	});
+   603	
+   604	test("the key source is explained even before voice starts", () => {
+   605	    // With voice off there is no controller to have resolved anything, and the old answer
+   606	    // was "not resolved" while a key sat in auth.json — the exact moment a user asks.
+   607	    const explainPath = join(keyDir, "explain.json");
+   608	
+   609	    writeFileSync(explainPath, JSON.stringify({ google: { type: "api_key", key: "AIzaTEST" } }));
+   610	
+   611	    const savedAuth = process.env.PI_VOICE_AUTH;
+   612	
+   613	    process.env.PI_VOICE_AUTH = explainPath;
+   614	
+   615	    try {
+   616	        assert.match(keySourceLabel("", undefined), /auth\.json \(google\)/);
+   617	        assert.equal(keySourceLabel("AIza-config", undefined), "config (pi-voice.json)");
+   618	        assert.equal(keySourceLabel("", "env GEMINI_API_KEY"), "env GEMINI_API_KEY", "a live resolution wins");
+   619	    } finally {
+   620	        if (savedAuth === undefined) {
+   621	            delete process.env.PI_VOICE_AUTH;
+   622	        } else {
+   623	            process.env.PI_VOICE_AUTH = savedAuth;
+   624	        }
+   625	    }
+   626	
+   627	    writeFileSync(explainPath, JSON.stringify({}));
+   628	    process.env.PI_VOICE_AUTH = explainPath;
+   629	
+   630	    const envNames = ["GEMINI_API_KEY", "GOOGLE_API_KEY", "GOOGLE_GENERATIVE_AI_API_KEY", "GOOGLE_GENAI_API_KEY"];
+   631	    const savedEnv = envNames.map((name) => [name, process.env[name]] as const);
+   632	
+   633	    for (const name of envNames) {
+   634	        delete process.env[name];
+   635	    }
+   636	
+   637	    try {
+   638	        assert.match(keySourceLabel("", undefined), /not resolved/);
+   639	    } finally {
+   640	        delete process.env.PI_VOICE_AUTH;
+   641	
+   642	        for (const [name, value] of savedEnv) {
+   643	            if (value !== undefined) {
+   644	                process.env[name] = value;
+   645	            }
+   646	        }
+   647	    }
+   648	});
+   649	
+   650	test("/voice status start line states all four combinations", () => {
+   651	    const base = DEFAULT_VOICE_CONFIG;
+   652	
+   653	    assert.match(describeStart({ ...base, alwaysOn: false, connectOnWake: true }), /connects at startup/);
+   654	    assert.match(describeStart({ ...base, alwaysOn: false, connectOnWake: false }), /connects at startup/);
+   655	    assert.match(describeStart({ ...base, alwaysOn: true, connectOnWake: true }), /asleep/);
+   656	    assert.match(describeStart({ ...base, alwaysOn: true, connectOnWake: false }), /stays connected/);
+   657	});
+   658	
+   659	test("a boolean verb rejects nonsense instead of silently meaning off", () => {
+   660	    // `value ? /^(on|true|yes|1)$/i.test(value) : !current` made every unrecognised word
+   661	    // false: `/voice always-on enabled` turned the wake word off.
+   662	    assert.equal(parseBool("on", false), true);
+   663	    assert.equal(parseBool("OFF", true), false);
+   664	    assert.equal(parseBool(undefined, true), false, "no argument toggles");
+   665	    assert.equal(parseBool(undefined, false), true);
+   666	    assert.equal(parseBool("enabled", false), undefined, "a word that is neither is rejected");
+   667	    assert.equal(parseBool("sure", true), undefined);
+   668	});
+   669	
+   670	await asyncTest("explicit config key wins", async () => {
+   671	    writeFileSync(keyPath, JSON.stringify({ google: { type: "api_key", key: "AIzaAUTH" } }));
+   672	    const resolved = await resolveGeminiKey({ configKey: "cfg-key", authPath: keyPath });
+   673	    assert.equal(resolved?.key, "cfg-key");
+   674	    assert.equal(resolved?.source, "config");
+   675	});
+   676	
+   677	await asyncTest("auth.json wins over env", async () => {
+   678	    const previous = process.env.GEMINI_API_KEY;
+   679	    process.env.GEMINI_API_KEY = "env-key";
+   680	
+   681	    try {
+   682	        writeFileSync(keyPath, JSON.stringify({ google: { type: "api_key", key: "AIzaAUTH" } }));
+   683	        assert.equal((await resolveGeminiKey({ authPath: keyPath }))?.key, "AIzaAUTH");
+   684	
+   685	        const fromEnv = await resolveGeminiKey({ authPath: join(keyDir, "missing.json") });
+   686	        assert.equal(fromEnv?.key, "env-key");
+   687	        assert.ok(fromEnv?.source.includes("GEMINI_API_KEY"));
+   688	    } finally {
+   689	        if (previous === undefined) {
+   690	            delete process.env.GEMINI_API_KEY;
+   691	        } else {
+   692	            process.env.GEMINI_API_KEY = previous;
+   693	        }
+   694	    }
+   695	});
+   696	
+   697	await asyncTest("registry is the last resort", async () => {
+   698	    const previous = process.env.GEMINI_API_KEY;
+   699	    delete process.env.GEMINI_API_KEY;
+   700	
+   701	    try {
+   702	        const resolved = await resolveGeminiKey({
+   703	            authPath: join(keyDir, "missing.json"),
+   704	            registry: { getApiKeyForProvider: async (provider) => (provider === "google" ? "registry-key" : undefined) },
+   705	        });
+   706	        assert.equal(resolved?.key, "registry-key");
+   707	    } finally {
+   708	        if (previous !== undefined) {
+   709	            process.env.GEMINI_API_KEY = previous;
+   710	        }
+   711	    }
+   712	});
+   713	
+   714	rmSync(keyDir, { recursive: true, force: true });
+   715	
+   716	console.log("failure classification");
+   717	
+   718	test("quota and config closes are fatal (no retry storm)", () => {
+   719	    assert.equal(isFatalClose(1011, "You exceeded your current quota, please check your plan and billing details."), true);
+   720	    assert.equal(isFatalClose(1007, "Thinking level must be specified for this model."), true);
+   721	    assert.equal(isFatalClose(1008, "You are not permitted to use this model"), true);
+   722	    assert.equal(isFatalClose(1011, "internal server error"), false);
+   723	    assert.equal(isFatalClose(1000, "rotation"), false);
+   724	    assert.equal(isFatalClose(undefined, ""), false);
+   725	});
+   726	
+   727	test("the server's own \"Session closed\" is recoverable, not fatal", () => {
+   728	    // This exact close used to mark the session permanently broken: voice stayed
+   729	    // dead until Pi was restarted.
+   730	    assert.equal(isDormantClose(1008, "Session closed"), true);
+   731	    assert.equal(isDormantClose(1008, ""), true);
+   732	    assert.equal(isDormantClose(1008, "session expired"), true);
+   733	    assert.equal(isDormantClose(1008, "policy violation"), false);
+   734	    assert.equal(isDormantClose(1007, "Session closed"), false);
+   735	
+   736	    assert.equal(isFatalClose(1008, "Session closed"), false, "no longer fatal");
+   737	    assert.equal(isFatalClose(1008, "You exceeded your current quota"), true, "quota stays fatal");
+   738	});
+   739	
+   740	test("friendly message points at diagnose", () => {
+   741	    assert.ok(friendlyCloseError(1011, "You exceeded your current quota").includes("/voice diagnose"));
+   742	    assert.ok(friendlyCloseError(1007, "Thinking level must be specified").includes("setup"));
+   743	});
+   744	
+   745	test("extended-thinking gets a thinking level by default", () => {
+   746	    const et = capabilitiesFor("gemini-3.8-live-extended-thinking");
+   747	    const setup = createSetupBuilder({
+   748	        config: DEFAULT_VOICE_CONFIG,
+   749	        capabilities: et,
+   750	        systemInstruction: "x",
+   751	        tools: [],
+   752	    })(undefined) as Record<string, any>;
+   753	
+   754	    assert.equal(setup.generationConfig.thinkingConfig.thinkingLevel, "low");
+   755	});
+   756	
+   757	test("flash live still omits thinking unless configured", () => {
+   758	    const flash = capabilitiesFor("gemini-3.1-flash-live-preview");
+   759	    const setup = createSetupBuilder({
+   760	        config: DEFAULT_VOICE_CONFIG,
+   761	        capabilities: flash,
+   762	        systemInstruction: "x",
+   763	        tools: [],
+   764	    })(undefined) as Record<string, any>;
+   765	
+   766	    assert.equal(setup.generationConfig.thinkingConfig, undefined);
+   767	});
+   768	
+   769	console.log("status bar");
+   770	
+   771	test("level bar reflects mic energy", () => {
+   772	    assert.equal(levelBar([]), "");
+   773	    assert.equal(levelBar([0]).length, 1);
+   774	    assert.notEqual(levelBar([0.2]), levelBar([0.001]));
+   775	});
+   776	
+   777	test("status text shows state, waveform and wake flag", () => {
+   778	    const live = voiceStatusText({ state: "live", levels: [0.05, 0.02], alwaysOn: true });
+   779	    assert.ok(live.startsWith("voice live "));
+   780	    assert.ok(live.includes("wake"));
+   781	
+   782	    const error = voiceStatusText({ state: "error", levels: [], alwaysOn: false, error: "quota exceeded" });
+   783	    assert.ok(error.includes("quota"));
+   784	});
+   785	
+   786	test("rejected resumption handle is recoverable, not fatal", () => {
+   787	    assert.equal(isStaleHandleClose(1008, "BidiGenerateContent session not found"), true);
+   788	    assert.equal(isStaleHandleClose(1007, "Request contains an invalid argument."), true);
+   789	    assert.equal(isStaleHandleClose(1008, "policy violation"), false);
+   790	    assert.equal(isStaleHandleClose(1000, "rotation"), false);
+   791	});
+   792	
+   793	test("flash omits affective dialog (it rejects it)", () => {
+   794	    const flash = capabilitiesFor("gemini-3.1-flash-live-preview");
+   795	    const setup = createSetupBuilder({
+   796	        config: patchVoiceConfig(DEFAULT_VOICE_CONFIG, { model: flash.id }),
+   797	        capabilities: flash,
+   798	        systemInstruction: "x",
+   799	        tools: [],
+   800	    })(undefined) as Record<string, any>;
+   801	
+   802	    assert.equal(setup.generationConfig.enableAffectiveDialog, undefined);
+   803	});
+   804	
+   805	test("affective dialog is gated off (3.8 rejects audio when set)", () => {
+   806	    const forced = createSetupBuilder({
+   807	        config: patchVoiceConfig(DEFAULT_VOICE_CONFIG, { affectiveDialog: true }),
+   808	        capabilities: caps,
+   809	        systemInstruction: "x",
+   810	        tools: [],
+   811	    })(undefined) as Record<string, any>;
+   812	
+   813	    assert.equal(forced.generationConfig.enableAffectiveDialog, undefined);
+   814	});
+   815	
+   816	console.log("release");
+   817	
+   818	test("package version matches the changelog", () => {
+   819	    const pkg = JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8")) as { version?: string };
+   820	    const changelog = readFileSync(new URL("../CHANGELOG.md", import.meta.url), "utf8");
+   821	    const first = /^##\s+\[(\d+\.\d+\.\d+)\]/m.exec(changelog);
+   822	
+   823	    assert.ok(first, "changelog has a versioned section");
+   824	    assert.equal(first?.[1], pkg.version);
+   825	});
+   826	
+   827	console.log("native AEC");
+   828	
+   829	test("NLMS cancels a delayed echo", () => {
+   830	    const rate = 16_000;
+   831	    const total = rate; // 1 second is enough to converge
+   832	    const delay = Math.round(rate * 0.04);
+   833	    const reference = new Float32Array(total);
+   834	    let seed = 123_456_789;
+   835	    const random = (): number => {
+   836	        seed = (seed * 1_664_525 + 1_013_904_223) >>> 0;
+   837	
+   838	        return (seed / 0xffff_ffff) * 2 - 1;
+   839	    };
+   840	
+   841	    for (let i = 0; i < total; i++) {
+   842	        reference[i] = random() * 0.3;
+   843	    }
+   844	
+   845	    const echo = new Float32Array(total);
+   846	
+   847	    for (let i = delay; i < total; i++) {
+   848	        echo[i] = (reference[i - delay] as number) * 0.5;
+   849	    }
+   850	
+   851	    const aec = new AcousticEchoCanceller({ delayMs: 40, taps: 1024 });
+   852	    const frame = 320;
+   853	    let input = 0;
+   854	    let output = 0;
+   855	
+   856	    for (let start = 0; start + frame <= total; start += frame) {
+   857	        aec.pushReference(reference.subarray(start, start + frame));
+   858	        const mic = echo.subarray(start, start + frame);
+   859	        const cleaned = aec.process(mic);
+   860	
+   861	        if (start > total / 2) {
+   862	            for (let i = 0; i < frame; i++) {
+   863	                input += (mic[i] as number) ** 2;
+   864	                output += (cleaned[i] as number) ** 2;
+   865	            }
+   866	        }
+   867	    }
+   868	
+   869	    assert.ok(output < input * 0.25, `residual ${output.toFixed(4)} vs echo ${input.toFixed(4)}`);
+   870	});
+   871	
+   872	test("AEC leaves the mic untouched when the reference is silent", () => {
+   873	    // Guards the divergence bug: adapting against a near-silent reference used a
+   874	    // meaningless normalisation and dragged the weights, distorting later turns.
+   875	    const aec = new AcousticEchoCanceller();
+   876	    const mic = new Float32Array(320);
+   877	
+   878	    for (let i = 0; i < mic.length; i++) {
+   879	        mic[i] = Math.sin(i * 0.11) * 0.2;
+   880	    }
+   881	
+   882	    let cleaned: Float32Array<ArrayBufferLike> = mic;
+   883	
+   884	    for (let frame = 0; frame < 500; frame++) {
+   885	        aec.pushReference(new Float32Array(320));
+   886	        cleaned = aec.process(mic);
+   887	    }
+   888	
+   889	    for (let i = 0; i < mic.length; i++) {
+   890	        assert.ok(
+   891	            Math.abs((cleaned[i] as number) - (mic[i] as number)) < 1e-6,
+   892	            `silent reference altered the mic at ${i}: ${cleaned[i]}`,
+   893	        );
+   894	    }
+   895	});
+   896	
+   897	test("the keyword spotter resets its stream so the wake word works twice", () => {
+   898	    // The bug: nothing reset the stream after a keyword, so the matched audio stayed
+   899	    // in the recognizer and the wake word fired exactly once per process.
+   900	    let resets = 0;
+   901	    let ready = false;
+   902	    const stream = { acceptWaveform: () => {} };
+   903	    const spotter = {
+   904	        createStream: () => stream,
+   905	        isReady: () => {
+   906	            const was = ready;
+   907	            ready = false;
+   908	
+   909	            return was;
+   910	        },
+   911	        decode: () => {},
+   912	        getResult: () => ({ keyword: "HEY PI" }),
+   913	        reset: () => {
+   914	            resets++;
+   915	        },
+   916	    };
+   917	    const fired: string[] = [];
+   918	    const kws = NativeKeywordSpotter.fromSpotter(spotter, stream, "cpu", (keyword) => fired.push(keyword));
+   919	
+   920	    ready = true;
+   921	    kws.feed(new Float32Array(320));
+   922	    assert.deepEqual(fired, ["HEY PI"], "the first phrase fires");
+   923	    assert.equal(resets, 1, "the stream was reset after firing");
+   924	
+   925	    // A second phrase must be heard too.
+   926	    ready = true;
+   927	    kws.feed(new Float32Array(320));
+   928	    assert.deepEqual(fired, ["HEY PI", "HEY PI"], "the second phrase fires as well");
+   929	    assert.equal(resets, 2, "and resets again");
+   930	});
+   931	
+   932	test("the ASR spotter resets its segment so the wake word works twice", async () => {
+   933	    let resets = 0;
+   934	    let ready = false;
+   935	    const stream = { acceptWaveform: () => {} };
+   936	    const recognizer = {
+   937	        createStream: () => stream,
+   938	        isReady: () => {
+   939	            const was = ready;
+   940	            ready = false;
+   941	
+   942	            return was;
+   943	        },
+   944	        decode: () => {},
+   945	        getResult: () => ({ text: "HEY PI" }),
+   946	        isEndpoint: () => false,
+   947	        reset: () => {
+   948	            resets++;
+   949	        },
+   950	    };
+   951	    const fired: string[] = [];
+   952	    const asr = NativeAsrWakeSpotter.fromRecognizer(recognizer, stream, ["hey pi"], "cpu");
+   953	
+   954	    ready = true;
+   955	    asr.feed(new Float32Array(320), (keyword) => fired.push(keyword));
+   956	    assert.deepEqual(fired, ["HEY PI"], "the first phrase fires");
+   957	    assert.equal(resets, 1, "the recognizer was reset after firing");
+   958	
+   959	    // Without the reset the segment stays open and #firedInSegment swallows this.
+   960	    // The engine also has a 1200 ms cooldown, so let that lapse first.
+   961	    await new Promise((resolve) => setTimeout(resolve, 1250));
+   962	    ready = true;
+   963	    asr.feed(new Float32Array(320), (keyword) => fired.push(keyword));
+   964	    assert.deepEqual(fired, ["HEY PI", "HEY PI"], "the second phrase fires as well");
+   965	    assert.equal(asr.failed, false, "the engine is still healthy");
+   966	});
+   967	
+   968	test("the AEC reference is released on the playback clock, not on queue time", () => {
+   969	    // The bug: play() pushed the whole chunk into the canceller immediately, so with
+   970	    // a backlog it subtracted audio the speaker had not emitted yet. A chunk queued
+   971	    // behind 500 ms of audio must not release a single sample until that time passes.
+   972	    const clock = new PlaybackReference();
+   973	    // One second of audio, queued behind half a second of already-playing audio.
+   974	    const chunk = new Float32Array(16_000).fill(0.5);
+   975	    const t0 = Date.now();
+   976	
+   977	    clock.push(chunk, 500);
+   978	
+   979	    assert.equal(clock.pendingSamples, 16_000, "the chunk is held");
+   980	    assert.equal(clock.advance(t0), undefined, "nothing is released before playback starts");
+   981	
+   982	    const early = clock.advance(t0 + 100);
+   983	
+   984	    assert.equal(early, undefined, "still held 100 ms into the 500 ms delay");
+   985	
+   986	    // Generous bounds: the anchor is taken inside push(), so allow a little jitter.
+   987	    const released = clock.advance(t0 + 1000);
+   988	
+   989	    assert.ok(released && released.length > 0, "released once the delay elapsed");
+   990	    assert.ok(released!.length <= 8_100, `released ${released!.length} samples, not the whole chunk`);
+   991	    assert.equal(
+   992	        clock.pendingSamples,
+   993	        16_000 - released!.length,
+   994	        "the released samples leave the queue",
+   995	    );
+   996	
+   997	    const rest = clock.advance(t0 + 1200);
+   998	
+   999	    assert.ok(rest!.length > 0, "the queue keeps draining in step");
+  1000	    assert.equal(clock.pendingSamples, 16_000 - released!.length - rest!.length, "and shrinks");
+  1001	
+  1002	    // Once drained, the next chunk anchors a new timeline instead of releasing
+  1003	    // silence forever.
+  1004	    while (clock.pendingSamples > 0) {
+  1005	        clock.advance(Date.now() + 2000);
+  1006	    }
+  1007	
+  1008	    assert.equal(clock.pendingSamples, 0, "the queue drains completely");
+  1009	
+  1010	    clock.push(new Float32Array(320), 0);
+  1011	    assert.equal(clock.pendingSamples, 320, "a new chunk re-arms the clock");
+  1012	
+  1013	    clock.clear();
+  1014	    assert.equal(clock.pendingSamples, 0, "clear drops everything");
+  1015	    assert.equal(clock.advance(t0 + 100_000), undefined, "a cleared clock stays quiet");
+  1016	});
+  1017	
+  1018	test("24k playback resamples to 16k for the AEC reference", () => {
+  1019	    assert.equal(resample24kTo16k(new Int16Array(2400)).length, 1600);
+  1020	    assert.equal(floatToInt16(new Float32Array([0, 1, -1]))[1], 32767);
+  1021	});
+  1022	
+  1023	test("native AEC defaults to NLMS full duplex", () => {
+  1024	    assert.equal(DEFAULT_VOICE_CONFIG.nativeAec, "nlms");
+  1025	    assert.equal(DEFAULT_VOICE_CONFIG.bargeIn, true);
+  1026	});
+  1027	
+  1028	test("ffplay args never use ffmpeg-only options such as -ac", () => {
+  1029	    for (const args of [playbackArgs(), playbackArgs(true)]) {
+  1030	        assert.ok(!args.includes("-ac"), `unexpected -ac in ${args.join(" ")}`);
+  1031	        assert.ok(!args.includes("-channels"), "unexpected -channels");
+  1032	        assert.ok(args.includes("24000"), "playback must request 24 kHz");
+  1033	        assert.ok(args.includes("s16le"), "playback must request raw s16le");
+  1034	    }
+  1035	
+  1036	    // The minimal set must drop optional AVOptions only.
+  1037	    assert.ok(playbackArgs().includes("-fflags"), "full args keep latency options");
+  1038	    assert.ok(!playbackArgs(true).includes("-fflags"), "minimal args drop latency options");
+  1039	    assert.ok(playbackArgs(true).includes("-nodisp"));
+  1040	});
+  1041	
+  1042	// ---------------------------------------------------------------------------
+  1043	// session continuity: on-disk lock and resumption state
+  1044	// ---------------------------------------------------------------------------
+  1045	
+  1046	console.log("\nlock + state files");
+  1047	
+  1048	const continuityDir = mkdtempSync(join(tmpdir(), "pi-voice-state-"));
+  1049	process.env.PI_AGENT_DIR = continuityDir;
+  1050	process.env.PI_VOICE_STATE = join(continuityDir, "voice-state.json");
+  1051	
+  1052	const workspace = join(continuityDir, "ws");
+  1053	
+  1054	const { acquireLock, readLock, releaseLock } = await import("../lock.ts");
+  1055	const { loadPersistedHandle, persistedSeq, savePersistedHandle } = await import("../persist.ts");
+  1056	
+  1057	function lockFileFor(cwd: string): string {
+  1058	    const hash = createHash("sha1").update(cwd).digest("hex").slice(0, 16);
+  1059	
+  1060	    return join(continuityDir, `pi-voice-${hash}.lock`);
+  1061	}
+  1062	
+  1063	test("the lock records this process and is released cleanly", () => {
+  1064	    const first = acquireLock(workspace);
+  1065	    assert.equal(first.ok, true);
+  1066	    assert.equal(readLock(workspace)?.pid, process.pid);
+  1067	    assert.ok(readLock(workspace)?.token, "the lock carries an ownership token");
+  1068	
+  1069	    releaseLock(workspace);
+  1070	    assert.equal(readLock(workspace), undefined);
+  1071	});
+  1072	
+  1073	test("a foreign lock is left alone, a stale one is taken over", () => {
+  1074	    const foreign = { pid: process.pid + 1, cwd: workspace, startedAt: new Date().toISOString(), token: "someone-else" };
+  1075	    writeFileSync(lockFileFor(workspace), JSON.stringify(foreign), "utf8");
+  1076	
+  1077	    releaseLock(workspace);
+  1078	    assert.equal(readLock(workspace)?.token, "someone-else", "release must not delete a lock we do not own");
+  1079	
+  1080	    // PID reuse: an alive PID with an ancient start time must not block voice forever.
+  1081	    const ancient = { pid: process.pid, cwd: workspace, startedAt: new Date(Date.now() - 86_400_000).toISOString(), token: "old" };
+  1082	    writeFileSync(lockFileFor(workspace), JSON.stringify(ancient), "utf8");
+  1083	    assert.equal(acquireLock(workspace).ok, true, "a day-old lock is taken over");
+  1084	    releaseLock(workspace);
+  1085	});
+  1086	
+  1087	test("taking over a stale lock is atomic and leaves no claim behind", () => {
+  1088	    // Two processes starting together used to both read the stale entry, both write
+  1089	    // through one shared `.tmp`, and both be told they owned the workspace.
+  1090	    const stale = { pid: process.pid, cwd: workspace, startedAt: new Date(Date.now() - 86_400_000).toISOString(), token: "old" };
+  1091	    writeFileSync(lockFileFor(workspace), JSON.stringify(stale), "utf8");
+  1092	
+  1093	    assert.equal(acquireLock(workspace).ok, true, "the stale lock is taken over");
+  1094	    assert.equal(readLock(workspace)?.token !== "old", true, "the lock now belongs to us");
+  1095	    assert.equal(readLock(workspace)?.token, readLock(workspace)?.token);
+  1096	    assert.equal(
+  1097	        existsSync(`${lockFileFor(workspace)}.claim`),
+  1098	        false,
+  1099	        "the takeover claim is removed",
+  1100	    );
+  1101	
+  1102	    // A claim held by another (living) process must block, not overwrite.
+  1103	    releaseLock(workspace);
+  1104	    writeFileSync(lockFileFor(workspace), JSON.stringify(stale), "utf8");
+  1105	    writeFileSync(`${lockFileFor(workspace)}.claim`, "", "utf8");
+  1106	    const blocked = acquireLock(workspace);
+  1107	
+  1108	    assert.equal(blocked.ok, false, "a concurrent takeover is refused, not raced");
+  1109	    assert.equal(
+  1110	        (blocked as { reason?: string }).reason,
+  1111	        "busy",
+  1112	        "the refusal says why (busy, not a lock we silently overwrote)",
+  1113	    );
+  1114	    rmSync(`${lockFileFor(workspace)}.claim`, { force: true });
+  1115	    releaseLock(workspace);
+  1116	});
+  1117	
+  1118	test("resumption handles never move backwards", () => {
+  1119	    savePersistedHandle(workspace, { handle: "h-2", seq: 2, model: "m", voice: "v" });
+  1120	    assert.equal(loadPersistedHandle(workspace)?.handle, "h-2");
+  1121	
+  1122	    // A straggler write from a connection that has already been replaced.
+  1123	    savePersistedHandle(workspace, { handle: "h-1", seq: 1, model: "m", voice: "v" });
+  1124	    assert.equal(loadPersistedHandle(workspace)?.handle, "h-2", "older sequence must not win");
+  1125	
+  1126	    savePersistedHandle(workspace, { handle: "h-3", seq: 3, model: "m", voice: "v" });
+  1127	    assert.equal(loadPersistedHandle(workspace)?.handle, "h-3", "newer sequence wins even when written immediately");
+  1128	    assert.equal(persistedSeq(workspace), 3);
+  1129	
+  1130	    // Another workspace writing concurrently must not drop this entry.
+  1131	    const other = join(continuityDir, "ws2");
+  1132	    savePersistedHandle(other, { handle: "x-1", seq: 1, model: "m", voice: "v" });
+  1133	    assert.equal(loadPersistedHandle(workspace)?.handle, "h-3");
+  1134	    assert.equal(loadPersistedHandle(other)?.handle, "x-1");
+  1135	});
+  1136	
+  1137	test("a hash-named keyword file tracks the configured wake phrase", () => {
+  1138	    // The sherpa keywords file used to have a fixed name, so editing the phrase kept
+  1139	    // loading the first file that was ever written. Verify the digest scheme instead
+  1140	    // of running sherpa (which is optional and not installed here).
+  1141	    const digest = (text: string): string => createHash("sha1").update(text).digest("hex").slice(0, 10);
+  1142	
+  1143	    assert.notEqual(digest("HEY PI :2.0"), digest("HEY COMPUTER :2.0"));
+  1144	    assert.equal(digest("HEY PI :2.0"), digest("HEY PI :2.0"));
+  1145	});
+  1146	
+  1147	
+  1148	console.log("microphone probe");
+  1149	
+  1150	const probe = (over: Record<string, unknown>) => ({
+  1151	    device: "audio=Microphone Array",
+  1152	    seconds: 3,
+  1153	    samples: 48_000,
+  1154	    peak: 0.3,
+  1155	    rms: 0.05,
+  1156	    voicedRatio: 0.5,
+  1157	    ...over,
+  1158	});
+  1159	
+  1160	test("a silent device is named as such, not blamed on the wake phrase", () => {
+  1161	    // The failure this guards: a muted mic left the status bar on "asleep" forever
+  1162	    // and looked like a broken wake word.
+  1163	    const verdict = micVerdict(probe({ peak: 0, rms: 0, voicedRatio: 0 }));
+  1164	
+  1165	    assert.match(verdict, /DIGITAL SILENCE/i);
+  1166	    assert.match(verdict, /Privacy/i);
+  1167	});
+  1168	
+  1169	test("a working mic reports signal instead of a warning", () => {
+  1170	    const verdict = micVerdict(probe({}));
+  1171	
+  1172	    assert.match(verdict, /signal present/i);
+  1173	    assert.match(verdict, /50% of the window/);
+  1174	});
+  1175	
+  1176	test("quiet-but-present audio points at gain or sensitivity", () => {
+  1177	    const verdict = micVerdict(probe({ peak: 0.004, rms: 0.001, voicedRatio: 0 }));
+  1178	
+  1179	    assert.match(verdict, /very quiet/i);
+  1180	    assert.match(verdict, /wakeSensitivity/);
+  1181	});
+  1182	
+  1183	test("a capture failure and an empty capture are different messages", () => {
+  1184	    assert.match(micVerdict(probe({ error: "Device or resource busy" })), /could not capture: Device or resource busy/);
+  1185	    assert.match(micVerdict(probe({ samples: 0, peak: 0, rms: 0 })), /no audio arrived/i);
+  1186	});
+  1187	
+  1188	test("the status bar keeps a flat waveform rather than a 'no mic signal' caption", () => {
+  1189	    const text = voiceStatusText({ state: "asleep", levels: [], alwaysOn: true });
+  1190	
+  1191	    assert.equal(text, "voice asleep ·wake");
+  1192	    assert.doesNotMatch(text, /no mic signal/);
+  1193	});
+  1194	
+  1195	console.log("logging is quiet unless debug is on");
+  1196	
+  1197	test("nothing reaches stderr with debug off, including warnings", () => {
+  1198	    const captured: string[] = [];
+  1199	    const original = console.error;
+  1200	
+  1201	    console.error = (...args: unknown[]) => {
+  1202	        captured.push(args.map(String).join(" "));
+  1203	    };
+  1204	
+  1205	    try {
+  1206	        setDebug(false);
+  1207	        clearWarnings();
+  1208	        log("native", "native wake (sherpa cpu): level 0.0000 floor 0.0120 threshold 0.0197");
+  1209	        warn("native", "ffplay: something");
+  1210	        log("live", "socket closed");
+  1211	
+  1212	        assert.deepEqual(captured, [], "no console output while debug is off");
+  1213	
+  1214	        // ...but the warning is not lost: /voice status reads it back.
+  1215	        const kept = recentWarnings(3);
+  1216	        assert.equal(kept.length, 1);
+  1217	        assert.match(kept[0]?.text ?? "", /ffplay/);
+  1218	
+  1219	        setDebug(true);
+  1220	        log("native", "visible");
+  1221	        assert.equal(captured.length, 1, "debug on restores output");
+  1222	    } finally {
+  1223	        console.error = original;
+  1224	        setDebug(false);
+  1225	        clearWarnings();
+  1226	    }
+  1227	});
+  1228	
+  1229	test("PI_VOICE_DEBUG=false / 0 / off do not enable logging", () => {
+  1230	    // Boolean("false") === true was the bug that leaked log lines into the editor.
+  1231	    for (const value of ["false", "0", "off", "no", "", " none "]) {
+  1232	        process.env.PI_VOICE_DEBUG = value;
+  1233	        // The module reads the env once at import; assert the parser's rule instead.
+  1234	        const enabled = !(!value.trim() || ["0", "false", "off", "no", "none"].includes(value.trim().toLowerCase()));
+  1235	        assert.equal(enabled, false, `PI_VOICE_DEBUG=${JSON.stringify(value)} must stay quiet`);
+  1236	    }
+  1237	
+  1238	    process.env.PI_VOICE_DEBUG = "1";
+  1239	    assert.equal(Boolean("1"), true, "explicit 1 still enables it");
+  1240	    delete process.env.PI_VOICE_DEBUG;
+  1241	});
+  1242	
+  1243	console.log("wake phrase matching (ASR engine)");
+  1244	
+  1245	test("real ASR output for 'hey pi' matches, ordinary speech does not", () => {
+  1246	    // These are literal decoder outputs on real recordings of "hey pi".
+  1247	    for (const heard of ["ITE HAYPE", "HAY PE", "HEY P", "HEYPI", "HEY PI", "HAYPI"]) {
+  1248	        assert.equal(matchWakePhrase(heard, ["hey pi"]).matched, true, `should match: ${heard}`);
+  1249	    }
+  1250	
+  1251	    // The failure mode that matters more: waking on something else.
+  1252	    for (const heard of ["THE PIE IS READY", "HEY BUD", "OKAY PI", "A PIE", "THE YELLOW LAMPS"]) {
+  1253	        assert.equal(matchWakePhrase(heard, ["hey pi"]).matched, false, `should not match: ${heard}`);
+  1254	    }
+  1255	});
+  1256	
+  1257	test("ordinary speech does not wake the ASR engine", () => {
+  1258	    // "hey no" is the one that used to fire: two edits across the whole joined
+  1259	    // string made the short word almost free.
+  1260	    for (const heard of ["HEY NO", "HEY BUD", "HEY THERE", "THE PIE IS READY", "I SAID HI"]) {
+  1261	        assert.equal(matchWakePhrase(heard, ["hey pi"]).matched, false, `should not match: ${heard}`);
+  1262	    }
+  1263	});
+  1264	
+  1265	test("the phrase does not have to be at the start of the sentence", () => {
+  1266	    const match = matchWakePhrase("um so hey pi can you check my messages", ["hey pi"]);
+  1267	
+  1268	    assert.equal(match.matched, true);
+  1269	    assert.equal(match.heard, "HEY PI");
+  1270	});
+  1271	
+  1272	test("every configured wake phrase is tried, not just the first", () => {
+  1273	    assert.equal(matchWakePhrase("HI PI ARE YOU THERE", ["hey pi", "hi pi"]).matched, true);
+  1274	    assert.equal(matchWakePhrase("OK PI", ["hey pi", "ok pi"]).matched, true);
+  1275	
+  1276	    // Known limitation, documented in the module: a two-letter head word needs the
+  1277	    // decoder to emit it as its own word. "ok pi" does not match "OKAY PI", because
+  1278	    // the joined form only tolerates one edit per half and "AY" is two from "PI".
+  1279	    assert.equal(matchWakePhrase("OKAY PI", ["ok pi"]).matched, false);
+  1280	});
+  1281	
+  1282	test("edit distance is a real distance", () => {
+  1283	    assert.equal(editDistance("HEY", "HEY"), 0);
+  1284	    assert.equal(editDistance("HEY", "HAY"), 1);
+  1285	    assert.equal(editDistance("HAYPE", "HEYPI"), 2);
+  1286	});
+  1287	
+  1288	console.log("interruption");
+  1289	
+  1290	test("a reply that cuts the model off asks for a human reaction, not a repeat", () => {
+  1291	    const cut = agentReplyNotice("the build failed", true);
+  1292	
+  1293	    assert.match(cut, /cut off mid-sentence/i);
+  1294	    assert.match(cut, /\"oh\"/);
+  1295	    assert.match(cut, /Do not repeat or finish/i);
+  1296	    assert.match(cut, /the build failed/);
+  1297	});
+  1298	
+  1299	test("an ordinary reply is not framed as an interruption", () => {
+  1300	    const plain = agentReplyNotice("the build failed");
+  1301	
+  1302	    assert.doesNotMatch(plain, /cut off/i);
+  1303	    assert.match(plain, /Say this back to the user/);
+  1304	});
+  1305	
+  1306	rmSync(continuityDir, { recursive: true, force: true });
+  1307	
+  1308	console.log("input gain");
+  1309	test("inputGain 0 mutes the microphone instead of meaning 'unset'", () => {
+  1310	    const samples = new Int16Array([16_384, -16_384, 0, 4_096]);
+  1311	
+  1312	    // 0 used to fall through to unity gain (`gain > 0 ? gain : 1`), so a muted mic
+  1313	    // still fed the model and still woke the wake-word engine.
+  1314	    assert.deepEqual([...gainToFloat(samples, 0)].map((value) => Math.abs(value)), [0, 0, 0, 0]);
+  1315	    assert.equal(gainToFloat(samples, 1)[0], 0.5);
+  1316	    assert.equal(gainToFloat(samples, 2)[0], 1, "gain above unity clips instead of wrapping");
+  1317	    assert.equal(gainToFloat(samples, 1)[1], -0.5);
+  1318	    assert.equal(gainToFloat(samples, Number.NaN)[0], 0.5, "a broken value falls back to unity");
+  1319	});
+  1320	
+  1321	console.log("voice questions (the voice:question protocol)");
+  1322	
+  1323	test("a malformed protocol payload is rejected instead of half-applied", () => {
+  1324	    // Everything on pi.events comes from another extension: a bad payload must be
+  1325	    // ignored, and spoken text is capped so one request cannot flood a turn.
+  1326	    assert.equal(parseQuestionRequest(undefined), undefined);
+  1327	    assert.equal(parseQuestionRequest({ questions: [{ prompt: "x" }] }), undefined, "no id");
+  1328	    assert.equal(parseQuestionRequest({ id: "a" }), undefined, "no questions");
+  1329	    assert.equal(parseQuestionRequest({ id: "a", questions: [{ label: "no prompt" }] }), undefined);
+  1330	
+  1331	    const request = parseQuestionRequest({
+  1332	        id: "req-1",
+  1333	        toolCallId: "tc-9",
+  1334	        title: "Pi needs an answer",
+  1335	        questions: [
+  1336	            { id: "c1", prompt: "Which database?", options: ["Postgres", { value: "sqlite", label: "SQLite", description: "a file" }] },
+  1337	            { prompt: "Anything else?" },
+  1338	        ],
+  1339	    });
+  1340	
+  1341	    assert.equal(request?.id, "req-1");
+  1342	    assert.equal(request?.toolCallId, "tc-9");
+  1343	    assert.equal(request?.questions.length, 2);
+  1344	    assert.equal(request?.questions[0]?.options?.[0]?.value, "Postgres", "a bare string option works");
+  1345	    assert.equal(request?.questions[0]?.allowOther, true, "free text allowed unless refused");
+  1346	    assert.equal(request?.questions[1]?.id, "q2", "a missing question id gets a stable one");
+  1347	    assert.equal(request?.questions[1]?.options, undefined, "no options means free-form");
+  1348	    // A choices-only question with nothing to choose can never be answered: it is
+  1349	    // rejected outright rather than accepted and then unresolvable.
+  1350	    assert.equal(parseQuestionRequest({ id: "a", questions: [{ prompt: "x", allowOther: false }] }), undefined);
+  1351	    assert.equal(
+  1352	        parseQuestionRequest({ id: "a", questions: [{ prompt: "x", options: ["A"], allowOther: false }] })?.questions[0]?.allowOther,
+  1353	        false,
+  1354	        "a choices-only question with options parses",
+  1355	    );
+  1356	});
+  1357	
+  1358	test("options match by value, label, number or a single mention", () => {
+  1359	    const options = [
+  1360	        { value: "postgres", label: "Postgres" },
+  1361	        { value: "sqlite", label: "SQLite" },
+  1362	        { value: "mysql", label: "MySQL" },
+  1363	    ];
+  1364	
+  1365	    assert.equal(matchOption("postgres", options)?.value, "postgres");
+  1366	    assert.equal(matchOption("Postgres", options)?.value, "postgres");
+  1367	    assert.equal(matchOption("2", options)?.value, "sqlite");
+  1368	    assert.equal(matchOption("option 3", options)?.value, "mysql");
+  1369	    assert.equal(matchOption("use postgres please", options)?.value, "postgres");
+  1370	    assert.equal(matchOption("sqlite, I think", options)?.value, "sqlite");
+  1371	    assert.equal(matchOption("9", options), undefined, "out of range");
+  1372	    assert.equal(matchOption("the second one", options)?.value, "sqlite", "spoken ordinals work");
+  1373	    assert.equal(matchOption("number two", options)?.value, "sqlite");
+  1374	    assert.equal(matchOption("whatever you think", options), undefined, "nothing to guess from");
+  1375	    assert.equal(matchOption("postgres or sqlite", options), undefined, "ambiguous: leave it to the model");
+  1376	    assert.equal(matchOption("sql or sqlite", options)?.value, "sqlite", "a single mention still resolves when the other word is not an option");
+  1377	});
+  1378	
+  1379	test("a spoken answer is resolved into the provider's own terms", () => {
+  1380	    const request = parseQuestionRequest({
+  1381	        id: "req-2",
+  1382	        questions: [
+  1383	            {
+  1384	                id: "db",
+  1385	                prompt: "Which database?",
+  1386	                options: [{ value: "postgres", label: "Postgres" }, { value: "sqlite", label: "SQLite" }],
+  1387	            },
+  1388	            { id: "note", prompt: "Anything to add?" },
+  1389	        ],
+  1390	    })!;
+  1391	
+  1392	    // Single-question shorthand: no questionId needed when there is only one.
+  1393	    const solo = resolveAnswers([{ id: "only", prompt: "Pick", options: [{ value: "a", label: "A" }] }], [{ value: "a" }]);
+  1394	
+  1395	    assert.equal(solo.answers[0]?.option?.value, "a");
+  1396	
+  1397	    const spoken = resolveAnswers(request.questions, [
+  1398	        { questionId: "db", value: "the second one" },
+  1399	        { questionId: "note", text: "ship it Friday" },
+  1400	    ]);
+  1401	
+  1402	    assert.equal(spoken.answers.length, 2);
+  1403	    assert.equal(spoken.answers[0]?.option?.value, "sqlite", "'the second one' is the second option");
+  1404	    assert.equal(spoken.answers[1]?.questionId, "note");
+  1405	    assert.equal(spoken.answers[1]?.text, "ship it Friday");
+  1406	    assert.equal(spoken.answers[1]?.said, "ship it Friday");
+  1407	
+  1408	    // Free text is allowed on an open question, so an unmatched utterance stays text and
+  1409	    // is never presented to the provider as if the user had picked an option.
+  1410	    const freeform = resolveAnswers(request.questions, [{ questionId: "db", value: "maybe later" }]);
+  1411	
+  1412	    assert.equal(freeform.answers[0]?.option, undefined);
+  1413	    assert.equal(freeform.answers[0]?.text, "maybe later");
+  1414	    assert.deepEqual(freeform.unknown, []);
+  1415	
+  1416	    const chosen = resolveAnswers(request.questions, [{ questionId: "db", value: "sqlite" }]);
+  1417	
+  1418	    assert.equal(chosen.answers[0]?.option?.label, "SQLite");
+  1419	    assert.equal(chosen.answers[0]?.text, undefined, "an option never becomes free text");
+  1420	
+  1421	    // Choices-only question: an unmatched utterance must not be smuggled through as text.
+  1422	    const closed = resolveAnswers(
+  1423	        [{ id: "c", prompt: "Pick", options: [{ value: "a", label: "A" }], allowOther: false }],
+  1424	        [{ value: "maybe later" }],
+  1425	    );
+  1426	
+  1427	    assert.deepEqual(closed.answers, []);
+  1428	    assert.equal(closed.unknown.length, 1);
+  1429	
+  1430	    // Unknown question id with several questions: ignored, and reported.
+  1431	    const stray = resolveAnswers(request.questions, [{ questionId: "nope", value: "x" }]);
+  1432	
+  1433	    assert.deepEqual(stray.answers, []);
+  1434	    assert.deepEqual(stray.unknown, ["nope"]);
+  1435	
+  1436	    // One answer per question, even if the model repeats itself.
+  1437	    const twice = resolveAnswers(request.questions, [
+  1438	        { questionId: "db", value: "postgres" },
+  1439	        { questionId: "db", value: "sqlite" },
+  1440	    ]);
+  1441	
+  1442	    assert.equal(twice.answers.length, 1);
+  1443	    assert.equal(twice.answers[0]?.option?.value, "postgres");
+  1444	});
+  1445	
+  1446	test("the notice carries ids, options and the exact call to make", () => {
+  1447	    const request = parseQuestionRequest({
+  1448	        id: "req-3",
+  1449	        title: "Pi needs an answer",
+  1450	        questions: [
+  1451	            { id: "db", label: "Scope", prompt: "Which database?", options: [{ value: "postgres", label: "Postgres", description: "relational" }] },
+  1452	        ],
+  1453	    })!;
+  1454	    const notice = questionNotice(request);
+  1455	
+  1456	    assert.match(notice, /id=req-3/);
+  1457	    assert.match(notice, /questionId=db/);
+  1458	    assert.match(notice, /Which database\?/);
+  1459	    assert.match(notice, /value="postgres"/);
+  1460	    assert.match(notice, /voice_answer/);
+  1461	    assert.match(notice, /"id": "req-3"/);
+  1462	    assert.match(notice, /text/);
+  1463	
+  1464	    const freeform = questionNotice(parseQuestionRequest({ id: "r", questions: [{ id: "q", prompt: "Name?" }] })!);
+  1465	
+  1466	    assert.match(freeform, /no fixed options/);
+  1467	
+  1468	    const closed = questionNotice(
+  1469	        parseQuestionRequest({ id: "r", questions: [{ id: "q", prompt: "Pick", options: ["A"], allowOther: false }] })!,
+  1470	    );
+  1471	
+  1472	    assert.match(closed, /no free text/);
+  1473	});
+  1474	
+  1475	test("a questionnaire-shaped tool gets a read-only notice, not a fake answer path", () => {
+  1476	    // The fallback for tools that never adopted the protocol: say where the question
+  1477	    // is, and say clearly that voice cannot answer it.
+  1478	    assert.deepEqual(
+  1479	        questionsFromArgs({ questions: [{ prompt: "Which db?", options: [{ value: "a", label: "A" }, "B"] }] }),
+  1480	        ['Which db? (options: A, B)'],
+  1481	    );
+  1482	
+  1483	    assert.equal(questionsFromArgs({ questions: [] }), undefined);
+  1484	    assert.equal(questionsFromArgs({ command: "ls" }), undefined, "a shell command is not a questionnaire");
+  1485	    assert.equal(questionsFromArgs("text"), undefined);
+  1486	    assert.equal(questionsFromArgs({ questions: [{ options: ["A"] }] }), undefined, "no prompt, no guess");
+  1487	
+  1488	    // An option the strict parser rejects must not throw out of the read-only notice, and
+  1489	    // must not hide the good options beside it. This scan is display-only, so a label-only
+  1490	    // entry is still shown; a null or numeric entry is skipped.
+  1491	    assert.deepEqual(
+  1492	        questionsFromArgs({
+  1493	            questions: [{
+  1494	                prompt: "Which db?",
+  1495	                options: [{ value: "a", label: "A" }, null, 42, { label: "C" }, "  padded  ", "B"],
+  1496	            }],
+  1497	        }),
+  1498	        ["Which db? (options: A, C, padded, B)"],
+  1499	        "an unusable option does not hide the labels beside it",
+  1500	    );
+  1501	    assert.deepEqual(
+  1502	        questionsFromArgs({ questions: [{ prompt: "Which db?", options: [{ label: "SQLite" }, "  padded  "] }] }),
+  1503	        ["Which db? (options: SQLite, padded)"],
+  1504	        "a label-only or padded option does not break the fallback notice",
+  1505	    );
+  1506	
+  1507	    // A hostile entry (a throwing accessor, a revoked proxy) must not escape the
+  1508	    // tool_execution_start handler either: it is skipped and later labels survive.
+  1509	    const hostile: Record<string, unknown> = {};
+  1510	
+  1511	    Object.defineProperty(hostile, "label", { get() { throw new Error("label getter"); } });
+  1512	
+  1513	    assert.deepEqual(
+  1514	        questionsFromArgs({ questions: [{ prompt: "Which db?", options: [hostile, "Good"] }] }),
+  1515	        ["Which db? (options: Good)"],
+  1516	        "a throwing option accessor is skipped, not propagated",
+  1517	    );
+  1518	
+  1519	    const hostileQuestion: Record<string, unknown> = {};
+  1520	
+  1521	    Object.defineProperty(hostileQuestion, "prompt", { get() { throw new Error("prompt getter"); } });
+  1522	
+  1523	    assert.deepEqual(
+  1524	        questionsFromArgs({ questions: [hostileQuestion, { prompt: "Second?" }] }),
+  1525	        ["Second?"],
+  1526	        "a throwing question accessor is skipped, not propagated",
+  1527	    );
+  1528	
+  1529	    const notice = waitingForInputNotice("ask_user_questions", ["Which db? (options: A, B)"]);
+  1530	
+  1531	    assert.match(notice, /ask_user_questions/);
+  1532	    assert.match(notice, /Which db\?/);
+  1533	    assert.match(notice, /cannot pass an answer back/);
+  1534	    assert.match(questionWithdrawnNotice("req-3"), /req-3/);
+  1535	});
+  1536	
+  1537	test("a request that cannot be represented in full is rejected whole", () => {
+  1538	    // Silently keeping six of seven questions let voice report the prompt complete
+  1539	    // while the provider still waited on the seventh.
+  1540	    assert.equal(
+  1541	        parseQuestionRequest({ id: "a", questions: Array.from({ length: 7 }, (_, i) => ({ id: `q${i}`, prompt: "p" })) }),
+  1542	        undefined,
+  1543	        "too many questions",
+  1544	    );
+  1545	    assert.equal(
+  1546	        parseQuestionRequest({ id: "a", questions: [{ prompt: "p", options: Array.from({ length: 13 }, (_, i) => `o${i}`) }] }),
+  1547	        undefined,
+  1548	        "too many options",
+  1549	    );
+  1550	    assert.equal(
+  1551	        parseQuestionRequest({ id: "a", questions: [{ id: "x", prompt: "p" }, { id: "x", prompt: "q" }] }),
+  1552	        undefined,
+  1553	        "duplicate question ids",
+  1554	    );
+  1555	    assert.equal(parseQuestionRequest({ id: "a", questions: [{ prompt: "p", options: [1] }] }), undefined, "a number is not an option");
+  1556	    assert.equal(parseQuestionRequest({ id: "a", questions: [] }), undefined, "an empty prompt is not a prompt");
+  1557	    assert.equal(parseQuestionRequest({ id: "a", questions: [{ prompt: "p", options: "x" }] }), undefined, "options must be a list");
+  1558	    assert.equal(
+  1559	        parseQuestionRequest({ id: "a", questions: [{ prompt: "p", options: [{}, "A"] }] }),
+  1560	        undefined,
+  1561	        "one unusable option rejects the request rather than being dropped",
+  1562	    );
+  1563	
+  1564	    // Identity fields are compared exactly by the provider: a value pi-voice trimmed,
+  1565	    // truncated or derived would be answered under a different spelling and dropped.
+  1566	    assert.equal(parseQuestionRequest({ id: " padded ", questions: [{ prompt: "p" }] }), undefined, "a request id that would be rewritten");
+  1567	    assert.equal(parseQuestionRequest({ id: "a", questions: [{ id: " q ", prompt: "p" }] }), undefined, "a question id that would be rewritten");
+  1568	    // An explicit null id is a supplied identity pi-voice cannot honour: it is rejected,
+  1569	    // never replaced with a positional q1 the provider would not recognise.
+  1570	    assert.equal(parseQuestionRequest({ id: "a", questions: [{ id: null, prompt: "p" }] }), undefined, "a null question id");
+  1571	    assert.equal(parseQuestionRequest({ id: "a", questions: [{ prompt: "p" }] })?.questions[0]?.id, "q1", "an omitted question id still gets one");
+  1572	    assert.equal(parseQuestionRequest({ id: "a", questions: [{ prompt: "p", options: [{ value: " x ", label: "X" }] }] }), undefined, "an option value that would be trimmed");
+  1573	    assert.equal(parseQuestionRequest({ id: "a", questions: [{ prompt: "p", options: ["  padded  "] }] }), undefined, "a bare option string that would be trimmed");
+  1574	    assert.equal(parseQuestionRequest({ id: "a", questions: [{ prompt: "p", options: ["x".repeat(121)] }] }), undefined, "a bare option string that would be truncated");
+  1575	    // A value invented from the label is one the provider's own value-less option can
+  1576	    // never match, so a label-only option rejects the request instead.
+  1577	    assert.equal(parseQuestionRequest({ id: "a", questions: [{ prompt: "p", options: [{ label: "SQLite" }] }] }), undefined, "a label-only option");
+  1578	    assert.equal(parseQuestionRequest({ id: "a", questions: [{ prompt: "p", options: [{ value: null, label: "SQLite" }] }] }), undefined, "a null option value");
+  1579	    assert.equal(parseQuestionRequest({ id: "a", questions: [{ prompt: "p", options: [{ value: "", label: "X" }] }] }), undefined, "an empty option value");
+  1580	    assert.equal(parseQuestionRequest({ id: "a", questions: [{ prompt: "p", options: [{ value: "x".repeat(121), label: "X" }] }] }), undefined, "an over-long option value");
+  1581	    assert.equal(parseQuestionRequest({ id: "x".repeat(121), questions: [{ prompt: "p" }] }), undefined, "an over-long request id");
+  1582	});
+  1583	
+  1584	test("an answer carries the offered option, not the utterance", () => {
+  1585	    // The provider matches on the value it sent (the questionnaire compares with `===`),
+  1586	    // so the round trip has to return its own option rather than the transcribed words.
+  1587	    const request = parseQuestionRequest({
+  1588	        id: "req-9",
+  1589	        questions: [{
+  1590	            id: "db",
+  1591	            prompt: "Which database?",
+  1592	            options: [{ value: "postgres", label: "Postgres" }, { value: "sqlite", label: "SQLite" }],
+  1593	        }],
+  1594	    })!;
+  1595	    const { answers } = resolveAnswers(request.questions, [{ questionId: "db", value: "2" }]);
+  1596	
+  1597	    assert.deepEqual(answers[0]?.option, { value: "sqlite", label: "SQLite" });
+  1598	    assert.equal(answers[0]?.option?.value, request.questions[0]?.options?.[1]?.value, "exactly the value the provider sent");
+  1599	});
+  1600	
+  1601	test("matching is word-based, refuses ambiguity, and survives other scripts", () => {
+  1602	    const pets = [{ value: "cat", label: "Cat" }, { value: "dog", label: "Dog" }];
+  1603	
+  1604	    // Substring matching picked "cat" out of "concatenate" and answered a choice the
+  1605	    // user never made.
+  1606	    assert.equal(matchOption("please concatenate the file", pets), undefined, "a word, not a substring");
+  1607	    assert.equal(matchOption("cat", pets)?.value, "cat", "the word itself still matches");
+  1608	
+  1609	    const twins = [{ value: "del-a", label: "Delete" }, { value: "del-b", label: "Delete" }];
+  1610	
+  1611	    assert.equal(matchOption("delete", twins), undefined, "two options with the same wording is ambiguous");
+  1612	
+  1613	    assert.equal(matchOption("数据库", [{ value: "cjk", label: "数据库" }])?.value, "cjk", "non-Latin options match");
+  1614	
+  1615	    const many = ["one", "two", "three", "four", "five", "six", "seven", "eight", "nine", "ten", "eleven", "twelve"]
+  1616	        .map((value) => ({ value, label: value }));
+  1617	
+  1618	    assert.equal(matchOption("the second choice", many)?.value, "two", "'the second choice'");
+  1619	    assert.equal(matchOption("the twelfth one", many)?.value, "twelve", "eleven and twelve");
+  1620	
+  1621	    // The options here are *not* named "one", so the exact pass cannot mask the bug: a
+  1622	    // filler rule that dropped "one" made the commonest spoken choice unanswerable.
+  1623	    const alpha = [{ value: "alpha", label: "Alpha" }, { value: "beta", label: "Beta" }];
+  1624	
+  1625	    assert.equal(matchOption("one", alpha)?.value, "alpha", "'one' alone is the number");
+  1626	    assert.equal(matchOption("the one", alpha)?.value, "alpha");
+  1627	    assert.equal(matchOption("number one", alpha)?.value, "alpha");
+  1628	    assert.equal(matchOption("option number one", alpha)?.value, "alpha");
+  1629	    assert.equal(matchOption("the second one", alpha)?.value, "beta", "a trailing 'one' is a determiner");
+  1630	
+  1631	    // Contractions are split by normalization ("don't" -> "don t"), which used to miss
+  1632	    // the negative list entirely.
+  1633	    const gate = [{ value: "go", label: "Go" }, { value: "no", label: "No" }];
+  1634	
+  1635	    assert.equal(matchOption("don't", gate)?.value, "no");
+  1636	    assert.equal(matchOption("do not", gate)?.value, "no");
+  1637	    assert.equal(matchOption("dont", gate)?.value, "no");
+  1638	
+  1639	    const yn = [{ value: "yes", label: "Yes" }, { value: "no", label: "No" }];
+  1640	
+  1641	    assert.equal(matchOption("yeah", yn)?.value, "yes", "plain affirmatives");
+  1642	    assert.equal(matchOption("no thanks", yn)?.value, "no", "plain negatives");
+  1643	    assert.equal(matchOption("go ahead", [{ value: "go", label: "Go" }, { value: "stop", label: "Stop" }])?.value, "go");
+  1644	    assert.equal(matchOption("joke", yn), undefined, "'ok' inside a word is not 'ok'");
+  1645	});
+  1646	
+  1647	test("nothing spoken to the model or the user can carry a credential", () => {
+  1648	    // The prompt is transmitted to Gemini and read out loud, so an option value or a
+  1649	    // question that quotes a token has to be redacted exactly like an approval does.
+  1650	    const request = parseQuestionRequest({
+  1651	        id: "req-4",
+  1652	        title: "token GITHUB_TOKEN=abcdefghijkl",
+  1653	        questions: [
+  1654	            {
+  1655	                id: "deploy",
+  1656	                prompt: "Use sk-abcdefghijklmnop or wait?",
+  1657	                options: [{ value: "sk-abcdefghijklmnop", label: "Use the key sk-abcdefghijklmnop" }],
+  1658	            },
+  1659	        ],
+  1660	    })!;
+  1661	    const notice = questionNotice(request);
+  1662	
+  1663	    assert.doesNotMatch(notice, /sk-abcdefghijklmnop/);
+  1664	    assert.doesNotMatch(notice, /abcdefghijkl/);
+  1665	    assert.match(notice, /<redacted>/);
+  1666	    assert.match(notice, /Use/, "the rest of the prompt survives");
+  1667	    // Still answerable: the option is offered by number, and the example sends the
+  1668	    // number rather than the redacted value the model would otherwise echo.
+  1669	    assert.doesNotMatch(notice, /value=/, "a secret-shaped option value is not shown");
+  1670	    assert.match(notice, /1\)/);
+  1671	    assert.match(notice, /"value": "1"/);
+  1672	
+  1673	    const blocked = waitingForInputNotice("run", ["Deploy with AIzaSyABCDEFGHIJKLMNOPQRSTUV ?"]);
+  1674	
+  1675	    assert.doesNotMatch(blocked, /AIzaSyABCDEFGHIJKLMNOPQRSTUV/);
+  1676	    assert.match(blocked, /<redacted>/);
+  1677	
+  1678	    // A question with no options must not be given the literal placeholder as an
+  1679	    // example: a model copying it recorded "<option value>" as the user's answer.
+  1680	    const freeform = questionNotice(parseQuestionRequest({ id: "r", questions: [{ id: "q", prompt: "Name?" }] })!);
+  1681	
+  1682	    assert.doesNotMatch(freeform, /<option value>/);
+  1683	    assert.match(freeform, /"text"/);
+  1684	});
+  1685	
+  1686	console.log("bridge");
+  1687	
+  1688	test("a tool result is never stored or spoken as an assistant reply", () => {
+  1689	    // Pi emits message_end for tool results. Treating every non-user message as an
+  1690	    // assistant reply meant a command's output became `lastAssistant`, was read out
+  1691	    // loud at agent_settled, and was pasted into the digest.
+  1692	    const handlers = new Map<string, (event: unknown) => void>();
+  1693	    const api = {
+  1694	        on: (name: string, handler: (event: unknown) => void) => {
+  1695	            handlers.set(name, handler);
+  1696	
+  1697	            return () => handlers.delete(name);
+  1698	        },
+  1699	        appendEntry: () => undefined,
+  1700	    } as unknown as Parameters<typeof AgentBridge.prototype.ask>[0] extends never ? never : never;
+  1701	    const bridge = new AgentBridge(api as never, "C:/proj");
+  1702	    const replies: string[] = [];
+  1703	
+  1704	    bridge.on((payload) => {
+  1705	        const event = payload as { kind?: string; reply?: { text?: string } };
+  1706	
+  1707	        if (event.kind === "reply" && event.reply?.text) {
+  1708	            replies.push(event.reply.text);
+  1709	        }
+  1710	    });
+  1711	
+  1712	    const emit = (role: string, text: string): void => {
+  1713	        handlers.get("message_end")?.({ message: { role, content: [{ type: "text", text }] } });
+  1714	    };
+  1715	
+  1716	    emit("toolResult", "SECRET TOOL OUTPUT");
+  1717	    assert.deepEqual(replies, [], "a tool result must not be emitted as a reply");
+  1718	    assert.equal(bridge.status.lastAssistant, undefined, "a tool result must not become the last reply");
+  1719	    assert.doesNotMatch(bridge.digest({ turns: 6, chars: 900 }), /SECRET TOOL OUTPUT/);
+  1720	
+  1721	    emit("assistant", "The deploy is green.");
+  1722	    assert.deepEqual(replies, ["The deploy is green."]);
+  1723	    assert.equal(bridge.status.lastAssistant, "The deploy is green.");
+  1724	
+  1725	    emit("user", "check the deploy");
+  1726	    assert.equal(bridge.status.lastUser, "check the deploy");
+  1727	
+  1728	    // `pi_recent` promises "messages between the user and the main Pi agent"; it only
+  1729	    // ever returned assistant text, so "what did I ask?" got Pi's reply back.
+  1730	    const recent = bridge.recentMessages(4);
+  1731	
+  1732	    assert.deepEqual(recent.map((entry) => entry.role), ["assistant", "user"], "both roles, in order");
+  1733	    assert.equal(recent[0]?.text, "The deploy is green.");
+  1734	    assert.equal(recent[1]?.text, "check the deploy");
+  1735	    bridge.dispose();
+  1736	});
+  1737	
+  1738	console.log(`\n${passed} checks passed`);

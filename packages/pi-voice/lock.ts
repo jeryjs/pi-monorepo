@@ -400,6 +400,12 @@ export function requestTakeover(cwd: string): boolean {
         return false;
     }
 
+    // Two processes that both saw "no pending request" used to each write one and
+    // both report success (LOCK-003). Claim the pathname exclusively first.
+    if (!acquireTakeoverClaim(cwd)) {
+        return false;
+    }
+
     const request: TakeoverRequest = {
         pid: process.pid,
         token: PROCESS_LOCK_TOKEN,
@@ -423,6 +429,47 @@ export function requestTakeover(cwd: string): boolean {
         }
 
         return false;
+    } finally {
+        releaseTakeoverClaim(cwd);
+    }
+}
+
+/** Exclusive claim on the takeover pathname, so only one requester proceeds. */
+function acquireTakeoverClaim(cwd: string): boolean {
+    const path = `${takeoverPath(cwd)}.claim`;
+
+    try {
+        const fd = openSync(path, "wx");
+
+        closeSync(fd);
+
+        return true;
+    } catch (error) {
+        if ((error as NodeJS.ErrnoException).code === "EEXIST") {
+            // A crashed requester leaves the claim behind; break an ancient one.
+            try {
+                if (Date.now() - statSync(path).mtimeMs > CLAIM_TTL_MS) {
+                    unlinkSync(path);
+
+                    return acquireTakeoverClaim(cwd);
+                }
+            } catch {
+                // ignore
+            }
+
+            return false;
+        }
+
+        // No permission to claim: stay advisory rather than blocking voice.
+        return true;
+    }
+}
+
+function releaseTakeoverClaim(cwd: string): void {
+    try {
+        unlinkSync(`${takeoverPath(cwd)}.claim`);
+    } catch {
+        // already gone
     }
 }
 

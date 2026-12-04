@@ -18,6 +18,14 @@ export function liveSocketUrl(apiKey: string): string {
     const override = process.env.PI_VOICE_LIVE_URL?.trim();
 
     if (override) {
+        // A plaintext remote override would send the real API key in the query
+        // string (SEC-003). Only loopback may use ws://.
+        const loopback = /^wss?:\/\/(?:localhost|127\.0\.0\.1|\[::1\])(?::\d+)?(?:\/|$)/i.test(override);
+
+        if (override.startsWith("ws://") && !loopback) {
+            throw new Error("PI_VOICE_LIVE_URL must use wss:// for a non-loopback host");
+        }
+
         return `${override}${override.includes("?") ? "&" : "?"}key=${encodeURIComponent(apiKey)}`;
     }
 

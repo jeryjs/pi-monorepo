@@ -7,9 +7,10 @@
  */
 
 import { createHash, randomBytes } from "node:crypto";
-import { mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { closeSync, mkdirSync, openSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { agentDir } from "./keychain.ts";
+import { warn } from "./util.ts";
 
 export interface PersistedVoiceState {
     handle?: string;
@@ -38,11 +39,28 @@ function keyFor(cwd: string): string {
 }
 
 function readAll(): Record<string, PersistedVoiceState> {
+    let raw: string;
+
     try {
-        const parsed: unknown = JSON.parse(readFileSync(statePath(), "utf8"));
+        raw = readFileSync(statePath(), "utf8");
+    } catch {
+        // Missing or unreadable: nothing to preserve.
+        return {};
+    }
+
+    try {
+        const parsed: unknown = JSON.parse(raw);
 
         return parsed && typeof parsed === "object" ? (parsed as Record<string, PersistedVoiceState>) : {};
     } catch {
+        // A corrupt file used to look empty and was then replaced, destroying every
+        // workspace's handle with no diagnostic (STATE-003).
+        try {
+            renameSync(statePath(), `${statePath()}.corrupt-${Date.now().toString(36)}.bak`);
+        } catch {
+            // best effort
+        }
+
         return {};
     }
 }
@@ -56,10 +74,11 @@ function writeAll(data: Record<string, PersistedVoiceState>): void {
         // two writers could clobber each other's temporary file and one rename would
         // fail — silently, taking the other workspace's handle with it.
         const temporary = `${path}.${process.pid}.${randomBytes(4).toString("hex")}.tmp`;
-        writeFileSync(temporary, `${JSON.stringify(prune(data), null, 2)}\n`, "utf8");
+        writeFileSync(temporary, `${JSON.stringify(prune(data), null, 2)}\n`, { encoding: "utf8", mode: 0o600 });
         renameSync(temporary, path);
-    } catch {
-        // A read-only agent directory must not break voice.
+    } catch (error) {
+        // A read-only agent directory must not break voice, but say so once.
+        warn("persist", `could not write ${path}: ${String(error)}`);
     }
 }
 
@@ -121,11 +140,22 @@ export function savePersistedHandle(cwd: string, state: Omit<PersistedVoiceState
         return;
     }
 
-    data[key] = { ...state, cwd, updatedAt: new Date().toISOString() };
+    // Serialize the whole read-modify-write: the re-read narrowed the window but
+    // did not close it, so two workspaces could still lose each other's entry
+    // (STATE-001).
+    const guard = openSync(`${statePath()}.lock`, "wx");
 
-    // Re-read just before writing so a concurrent writer for another workspace is
-    // not clobbered by our read-modify-write.
-    writeAll({ ...readAll(), [key]: data[key] });
+    try {
+        data[key] = { ...state, cwd, updatedAt: new Date().toISOString() };
+        writeAll({ ...readAll(), [key]: data[key] as PersistedVoiceState });
+    } finally {
+        closeSync(guard);
+        try {
+            unlinkSync(`${statePath()}.lock`);
+        } catch {
+            // already gone
+        }
+    }
 }
 
 export function clearPersistedHandle(cwd: string): void {

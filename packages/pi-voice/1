@@ -1,0 +1,226 @@
+     1	/**
+     2	 * Process-lifetime tests for the audio transport.
+     3	 *
+     4	 * The bug these exist for: `child.kill()` only signals the process Node spawned.
+     5	 * On Windows that is usually a shim (chocolatey's `ffmpeg.exe` launches the real
+     6	 * `ffmpeg.exe` as its own child), so killing it orphaned the real binary with the
+     7	 * microphone still open. Every `/voice off` and every settings-driven restart
+     8	 * leaked another ffmpeg/ffplay pair, and the next start failed with "device busy".
+     9	 *
+    10	 * These tests spawn a real parent → grandchild chain and assert both are gone, so
+    11	 * they fail on Windows if `killTree` stops using a tree-aware kill. They use
+    12	 * `node` itself as the payload, so they need no ffmpeg.
+    13	 */
+    14	
+    15	import assert from "node:assert/strict";
+    16	import { spawn } from "node:child_process";
+    17	import { absorbPipeErrors, killAllManaged, killTree, managedPids, spawnManaged } from "../audio/process.ts";
+    18	
+    19	let passed = 0;
+    20	
+    21	async function test(name: string, fn: () => void | Promise<void>): Promise<void> {
+    22	    await fn();
+    23	    passed++;
+    24	    console.log("  ok  " + name);
+    25	}
+    26	
+    27	/** A parent node process that itself spawns a long-lived grandchild. */
+    28	function spawnChain(): { parent: ReturnType<typeof spawnManaged>; grandchildPid: number } {
+    29	    const script = `
+    30	        const { spawn } = require("node:child_process");
+    31	        const child = spawn(process.execPath, ["-e", "setTimeout(() => {}, 60000)"], { stdio: "ignore" });
+    32	        console.log(JSON.stringify({ grandchild: child.pid }));
+    33	        setTimeout(() => {}, 60000);
+    34	    `;
+    35	    const parent = spawnManaged(process.execPath, ["-e", script], { stdio: ["ignore", "pipe", "ignore"] });
+    36	    return { parent, grandchildPid: -1 };
+    37	}
+    38	
+    39	function alive(pid: number): boolean {
+    40	    if (!Number.isFinite(pid) || pid <= 0) {
+    41	        return false;
+    42	    }
+    43	
+    44	    try {
+    45	        process.kill(pid, 0);
+    46	
+    47	        return true;
+    48	    } catch {
+    49	        return false;
+    50	    }
+    51	}
+    52	
+    53	async function waitFor(predicate: () => boolean, timeoutMs = 8000): Promise<boolean> {
+    54	    const deadline = Date.now() + timeoutMs;
+    55	
+    56	    while (Date.now() < deadline) {
+    57	        if (predicate()) {
+    58	            return true;
+    59	        }
+    60	
+    61	        await new Promise((resolve) => setTimeout(resolve, 100));
+    62	    }
+    63	
+    64	    return predicate();
+    65	}
+    66	
+    67	// ---------------------------------------------------------------------------
+    68	
+    69	await test("spawnManaged tracks the child and forgets it once it exits", async () => {
+    70	    const child = spawnManaged(process.execPath, ["-e", "setTimeout(() => {}, 300)"], { stdio: "ignore" });
+    71	
+    72	    assert.ok(typeof child.pid === "number" && child.pid > 0, "expected a pid");
+    73	    assert.ok(managedPids().includes(child.pid as number), "child should be tracked");
+    74	
+    75	    await waitFor(() => !managedPids().includes(child.pid as number));
+    76	    assert.equal(managedPids().includes(child.pid as number), false, "child should be untracked after exit");
+    77	});
+    78	
+    79	await test("killTree takes the grandchildren too", async () => {
+    80	    const { parent } = spawnChain();
+    81	
+    82	    // Read the grandchild pid the parent printed.
+    83	    let buffer = "";
+    84	    const grandchildPid = await new Promise<number>((resolve, reject) => {
+    85	        const timer = setTimeout(() => reject(new Error(`no grandchild pid; saw ${JSON.stringify(buffer)}`)), 8000);
+    86	
+    87	        parent.stdout?.on("data", (chunk: Buffer) => {
+    88	            buffer += chunk.toString();
+    89	
+    90	            const match = buffer.match(/\{"grandchild":(\d+)\}/);
+    91	
+    92	            if (match) {
+    93	                clearTimeout(timer);
+    94	                resolve(Number(match[1]));
+    95	            }
+    96	        });
+    97	    });
+    98	
+    99	    assert.ok(alive(parent.pid as number), "parent should be running");
+   100	    assert.ok(alive(grandchildPid), `grandchild ${grandchildPid} should be running`);
+   101	
+   102	    killTree(parent);
+   103	
+   104	    assert.equal(
+   105	        await waitFor(() => !alive(parent.pid as number) && !alive(grandchildPid)),
+   106	        true,
+   107	        `parent ${parent.pid} / grandchild ${grandchildPid} should both be gone`,
+   108	    );
+   109	});
+   110	
+   111	await test("killTree still reaps a grandchild whose wrapper already exited", async () => {
+   112	    // A shim that backgrounds the real binary exits immediately, leaving the real
+   113	    // child holding the microphone. killTree used to return early for an exited
+   114	    // child, so the grandchild survived every /voice off. POSIX only: Windows has
+   115	    // no process group to signal and relies on taskkill /T while the shim lives.
+   116	    if (process.platform === "win32") {
+   117	        console.log("  skip  (POSIX groups only; Windows relies on taskkill while the shim lives)");
+   118	
+   119	        return;
+   120	    }
+   121	
+   122	    const script = `
+   123	        const { spawn } = require("node:child_process");
+   124	        const child = spawn(process.execPath, ["-e", "setTimeout(() => {}, 60000)"], { stdio: "ignore" });
+   125	        console.log(JSON.stringify({ grandchild: child.pid }));
+   126	        setTimeout(() => {}, 60000);
+   127	    `;
+   128	    const parent = spawnManaged(process.execPath, ["-e", script], { stdio: "ignore" });
+   129	    let buffer = "";
+   130	    const grandchildPid = await new Promise<number>((resolve, reject) => {
+   131	        const timer = setTimeout(() => reject(new Error(`no grandchild pid; saw ${JSON.stringify(buffer)}`)), 8000);
+   132	
+   133	        parent.stdout?.on("data", (chunk: Buffer) => {
+   134	            buffer += chunk.toString();
+   135	
+   136	            const match = buffer.match(/\{"grandchild":(\d+)\}/);
+   137	
+   138	            if (match) {
+   139	                clearTimeout(timer);
+   140	                resolve(Number(match[1]));
+   141	            }
+   142	        });
+   143	    });
+   144	
+   145	    // The wrapper exits first, the way a shim does.
+   146	    await waitFor(() => parent.exitCode !== null || parent.signalCode !== null);
+   147	    assert.equal(parent.exitCode !== null || parent.signalCode !== null, true, "the wrapper exited");
+   148	    assert.ok(alive(grandchildPid), `grandchild ${grandchildPid} outlived the wrapper`);
+   149	
+   150	    killTree(parent);
+   151	
+   152	    assert.equal(
+   153	        await waitFor(() => !alive(grandchildPid)),
+   154	        true,
+   155	        `grandchild ${grandchildPid} should be gone with its wrapper's group`,
+   156	    );
+   157	});
+   158	
+   159	await test("killAllManaged clears the registry and every child", async () => {
+   160	    const first = spawnManaged(process.execPath, ["-e", "setTimeout(() => {}, 60000)"], { stdio: "ignore" });
+   161	    const second = spawnManaged(process.execPath, ["-e", "setTimeout(() => {}, 60000)"], { stdio: "ignore" });
+   162	
+   163	    assert.equal(managedPids().length >= 2, true, "both children should be tracked");
+   164	
+   165	    killAllManaged();
+   166	
+   167	    assert.deepEqual(managedPids(), [], "registry should be empty");
+   168	    assert.equal(await waitFor(() => !alive(first.pid as number) && !alive(second.pid as number)), true, "both should be gone");
+   169	});
+   170	
+   171	await test("killTree on an already-exited child is a no-op", () => {
+   172	    const child = spawnManaged(process.execPath, ["-e", "0"], { stdio: "ignore" });
+   173	
+   174	    assert.doesNotThrow(() => killTree(child));
+   175	    assert.doesNotThrow(() => killTree(child));
+   176	});
+   177	
+   178	await test("a write into a killed child's stdin is absorbed, not an uncaught EPIPE", async () => {
+   179	    // The bug: `flush()` (barge-in) hard-kills ffplay while the model's audio frames
+   180	    // keep arriving. The write into the pipe it left behind fails with EPIPE, which
+   181	    // Node reports asynchronously as an `'error'` event — an event with no listener
+   182	    // becomes an uncaughtException, and Pi answers *any* uncaught EPIPE with
+   183	    // `process.exit(129)` because it reads it as a dead terminal. The whole session
+   184	    // died with no message. This asserts the listener absorbs it.
+   185	    const uncaught: unknown[] = [];
+   186	    const safety = (error: unknown): void => {
+   187	        uncaught.push(error);
+   188	    };
+   189	
+   190	    process.on("uncaughtException", safety);
+   191	
+   192	    try {
+   193	        const child = spawnManaged(process.execPath, ["-e", "setTimeout(() => {}, 60000)"], { stdio: ["pipe", "ignore", "ignore"] });
+   194	        let reported: NodeJS.ErrnoException | undefined;
+   195	
+   196	        absorbPipeErrors(child.stdin, (error) => {
+   197	            reported = error;
+   198	        });
+   199	
+   200	        killTree(child);
+   201	        await waitFor(() => child.exitCode !== null || child.signalCode !== null || !child.stdin.writable);
+   202	
+   203	        // The pipe still looks writable for a tick after the reader dies, which is
+   204	        // exactly the window the barge-in crash lived in. Keep writing until the
+   205	        // failure surfaces (a synchronous throw counts too: it is the same EPIPE).
+   206	        for (let attempt = 0; attempt < 50 && !reported; attempt++) {
+   207	            try {
+   208	                child.stdin.write(Buffer.alloc(8192));
+   209	            } catch {
+   210	                break;
+   211	            }
+   212	
+   213	            await new Promise((resolve) => setTimeout(resolve, 100));
+   214	        }
+   215	
+   216	        assert.deepEqual(uncaught, [], `no uncaught exception may escape: ${String(uncaught[0])}`);
+   217	    } finally {
+   218	        process.off("uncaughtException", safety);
+   219	    }
+   220	});
+   221	
+   222	// ---------------------------------------------------------------------------
+   223	
+   224	killAllManaged();
+   225	
+   226	console.log(`\n${passed} process checks passed`);
