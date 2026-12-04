@@ -119,11 +119,13 @@ await test("killTree still reaps a grandchild whose wrapper already exited", asy
         return;
     }
 
+    // No trailing keep-alive: the wrapper must exit first, the way a shim does,
+    // leaving the grandchild holding the device. With a keep-alive this test
+    // could never pass, and it is skipped on Windows, so it never ran.
     const script = `
         const { spawn } = require("node:child_process");
         const child = spawn(process.execPath, ["-e", "setTimeout(() => {}, 60000)"], { stdio: "ignore" });
         console.log(JSON.stringify({ grandchild: child.pid }));
-        setTimeout(() => {}, 60000);
     `;
     // stdout must be a pipe: the pid is read from it. With "ignore" the stream is
     // null, so this test could only ever pass on Windows, where it is skipped.
