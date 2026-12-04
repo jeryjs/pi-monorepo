@@ -87,7 +87,10 @@ export class NoticeQueue {
         const session = this.#ctx.session();
         const state = session?.state;
 
-        if (!session || (state !== "live" && state !== "sleeping")) {
+        // "connecting" is deliberately included: a notice for a dormant session
+        // arrives after wake() has opened the socket but before setupComplete, and
+        // refusing it here cancelled the only prompt that explains what is happening.
+        if (!session || (state !== "live" && state !== "sleeping" && state !== "connecting")) {
             return false;
         }
 

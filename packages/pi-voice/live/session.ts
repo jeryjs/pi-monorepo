@@ -413,6 +413,13 @@ export class LiveSession extends Emitter<LiveSessionEvents> {
                 return;
             }
 
+            // Otherwise the timer fires up to 15s later and reports a setup
+            // timeout for a socket that had already closed and parked.
+            if (this.#setupTimer) {
+                clearTimeout(this.#setupTimer);
+                this.#setupTimer = undefined;
+            }
+
             this.#ws = undefined;
             this.#setupComplete = false;
             log("live", "socket closed", event.code, event.reason);
@@ -697,6 +704,21 @@ export class LiveSession extends Emitter<LiveSessionEvents> {
         warn("live", error.message);
         this.#setState("error");
         this.emit("error", error);
+
+        // Drop the reference to the dead socket. Leaving it set made connect()
+        // refuse to dial - it saw #ws and returned - so the scheduled reconnect
+        // never opened a replacement and voice stayed "reconnecting" until a
+        // manual /voice restart.
+        const dead = this.#ws;
+        this.#ws = undefined;
+
+        if (dead) {
+            try {
+                dead.close();
+            } catch {
+                // already closing
+            }
+        }
         // -1, not undefined: `undefined` is treated as a clean 1000 rotation, which
         // meant a failing connect retried every 300 ms forever without backoff.
         this.#scheduleReconnect(-1, error.message);

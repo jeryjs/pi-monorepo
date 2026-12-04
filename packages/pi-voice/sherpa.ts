@@ -15,7 +15,7 @@
  */
 
 import { spawn, spawnSync } from "node:child_process";
-import { killTree } from "./audio/process.ts";
+import { killTree, spawnManaged } from "./audio/process.ts";
 import { createHash } from "node:crypto";
 import {
     closeSync,
@@ -461,9 +461,13 @@ function run(
         const tail: string[] = [];
         let settled = false;
 
-        const child = spawn(invocation.command, [...invocation.prefixArgs, ...args], {
+        // spawnManaged, not spawn: npm is a shim that can leave a real install
+        // running after the wrapper is killed, so the timeout below has to reap
+        // the whole tree (AUDIO-013).
+        const child = spawnManaged(invocation.command, [...invocation.prefixArgs, ...args], {
             shell: invocation.shell,
             windowsHide: true,
+            stdio: ["ignore", "pipe", "pipe"],
         });
 
         const finish = (result: StepResult): void => {

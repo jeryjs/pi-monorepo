@@ -11,7 +11,7 @@
  */
 
 import { createHash, randomBytes } from "node:crypto";
-import { closeSync, fsyncSync, mkdirSync, openSync, readFileSync, statSync, unlinkSync, writeFileSync, renameSync, utimesSync } from "node:fs";
+import { closeSync, fstatSync, fsyncSync, mkdirSync, openSync, readFileSync, statSync, unlinkSync, writeFileSync, renameSync, utimesSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { agentDir } from "./keychain.ts";
 
@@ -430,8 +430,33 @@ export function requestTakeover(cwd: string): boolean {
 
     try {
         mkdirSync(dirname(path), { recursive: true });
-        writeFileSync(temporary, `${JSON.stringify(request, null, 2)}\n`, "utf8");
+
+        // Write through a descriptor we hold open, then prove the pathname still
+        // resolves to *our* inode. A rival that renamed over the path between the
+        // claim and this write would otherwise leave us writing to an unlinked
+        // inode while both callers reported success.
+        const fd = openSync(temporary, "wx");
+        const ourInode = fstatSync(fd);
+
+        try {
+            writeFileSync(fd, `${JSON.stringify(request, null, 2)}\n`, "utf8");
+        } finally {
+            closeSync(fd);
+        }
+
         renameSync(temporary, path);
+
+        const landed = statSync(path);
+
+        if (landed.dev !== ourInode.dev || landed.ino !== ourInode.ino) {
+            try {
+                unlinkSync(path);
+            } catch {
+                // ignore
+            }
+
+            return false;
+        }
 
         return true;
     } catch {

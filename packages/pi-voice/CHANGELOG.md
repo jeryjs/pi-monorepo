@@ -13,6 +13,8 @@
 ### Corrected
 
 - The 0.9.0 entry claimed 204 checks; the suite is 253.
+- README no longer claims the API key is "never written to disk": it can come from
+  `~/.pi/agent/auth.json`, and it is not encrypted at rest.
 
 ## [0.9.2] - 2026-12-04
 

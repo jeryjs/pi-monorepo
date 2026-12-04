@@ -8,9 +8,13 @@
       "types": "./index.ts",
       "default": "./index.ts"
     },
+    "./*.ts": {
+      "types": "./*.ts",
+      "default": "./*.ts"
+    },
     "./*": {
-      "types": "./*",
-      "default": "./*"
+      "types": "./*.ts",
+      "default": "./*.ts"
     },
     "./package.json": "./package.json"
   },

@@ -17,7 +17,7 @@ work is needed. It is not a second coding agent — it is the go-between.
 - **Gemini Live is the only genuinely free realtime voice API with function
   calling** (AI Studio free tier: audio in *and* out at no charge).
 - The Gemini socket lives **inside the Pi process** and tool calls execute
-  natively, so the API key is never written to disk and never reaches a tool.
+  natively, so the API key never reaches a tool.
   Audio does leave the machine: it is streamed to Google's Live endpoint, which
   is what the feature is. Only the wake-word stage is local.
 - Audio I/O *is* `ffmpeg`/`ffplay`. No browser, no HTTP server, no tab, nothing to
@@ -621,7 +621,8 @@ scheduling · `voiceActivity` / `interactionStatus` signals · usage metadata ·
 
 - No network listener at all: there is no HTTP server and no local endpoint to
   authenticate, because no other process needs one.
-- The API key is held in the Pi process and never written to disk.
+- The API key is held in the Pi process (or read from `auth.json` / the environment)
+  and is never passed to a tool. It is not encrypted at rest.
 - Everything the extension runs is `ffmpeg`/`ffplay` with fixed arguments.
 
 ## Limitations
@@ -657,7 +658,7 @@ scheduling · `voiceActivity` / `interactionStatus` signals · usage metadata ·
 
 ## Version
 
-Current: **0.8.3** — pre-1.0 while the Gemini Live API is in preview. See
+Current: **0.9.3** — pre-1.0 while the Gemini Live API is in preview. See
 [CHANGELOG.md](CHANGELOG.md) for the history and the versioning policy.
 
 ## Layout
@@ -675,7 +676,7 @@ test/                     smoke + lifecycle + installer suites
 ## Tests
 
 ```bash
-npm test   # smoke (129) + lifecycle (71) + process (6) + crashlog (4) + sherpa (13) + features (24)
+npm test   # smoke (131) + lifecycle (71) + process (6) + crashlog (4) + sherpa (13) + features (24) + fakebin (4)
 npm run typecheck   # tsc --noEmit (manual check, not enforced by anything yet)
 ```
 

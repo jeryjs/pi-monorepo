@@ -113,17 +113,29 @@ export function wireSession(session: LiveSession, ctx: SessionWiringContext): vo
                     log("controller", "pi_ask delivered; waiting for Pi's reply to speak");
                 }
 
-                // One retry: the outbox may have drained since the call finished. If
-                // it is still full the result is gone, and the model is waiting on a
-                // call that will never resolve - say so instead of dropping it silently.
+                // The outbox may have drained since the call finished, so wait a
+                // tick before retrying - an immediate second attempt queued nothing
+                // new and made the boolean look like a silent drop. If it is still
+                // full the result is gone and the model is waiting on a call that
+                // will never resolve, so say that instead of losing it quietly.
                 if (!session.sendToolResult([response])) {
+                    await new Promise((resolve) => setTimeout(resolve, 50));
+
                     if (!session.sendToolResult([response])) {
                         warn("tool", `tool result for ${call.id} was dropped: the Live outbox is full`);
                     }
                 }
             } catch (error) {
                 warn("tool", `dispatch failed: ${String(error)}`);
-                session.sendToolResult([{ id: call.id, name: call.name, response: { error: String(error) } }]);
+
+                // The exception path matters most: a build that throws leaves the
+                // model waiting on a call that never resolves, so a dropped error
+                // result has to be reported too.
+                const failure = { id: call.id, name: call.name, response: { error: String(error) } };
+
+                if (!session.sendToolResult([failure])) {
+                    warn("tool", `error result for ${call.id} was dropped: the Live outbox is full`);
+                }
             }
         })();
     });

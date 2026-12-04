@@ -979,6 +979,14 @@ export class NativeTransport implements AudioSink {
     #spawnPlayer(): void {
         const { config } = this.options;
 
+        // Checked before spawning: a child spawned on the exhausted path was never
+        // assigned to #player, so stop() could not reap it and it survived /voice off.
+        if (this.#playerExhausted) {
+            this.#log("ffplay is parked after repeated failures; not respawning");
+
+            return;
+        }
+
         // A fresh player has nothing queued, so the previous reference timeline is
         // void even if the old child had not been flushed first.
         this.#resetReference();
@@ -992,11 +1000,6 @@ export class NativeTransport implements AudioSink {
         // player that died at once was replaced forever every 300 ms and the ladder
         // never reached its cap. It resets in the exit handler once a player has
         // proved it can stay up (PLAYER_HEALTHY_MS).
-        if (this.#playerExhausted) {
-            this.#log("ffplay is parked after repeated failures; not respawning");
-            return;
-        }
-
         this.#playerSpawnedAt = Date.now();
         crashTrail("ffplay spawned");
 
