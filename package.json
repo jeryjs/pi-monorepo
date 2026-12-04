@@ -33,5 +33,8 @@
     "@sinclair/typebox": "*"
   },
   "author": "jeryjs",
-  "license": "MIT"
+  "license": "MIT",
+  "devDependencies": {
+    "typescript": "6.0.3"
+  }
 }
