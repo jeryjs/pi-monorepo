@@ -689,6 +689,9 @@ export class VoiceController implements VoiceControl {
 
         // Resolves any pending approval instead of leaving a tool call hanging.
         this.#bridge.dispose();
+        // dispose() also drops the controller's own listener (a discarded bridge must
+        // not keep consuming). Forget which bridge is wired so the next start
+        // re-registers instead of early-returning on a listener that is gone.
         this.#wiredBridge = undefined;
         setVoiceStatus(this.ctx, undefined);
 

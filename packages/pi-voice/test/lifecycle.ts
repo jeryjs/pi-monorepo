@@ -657,6 +657,72 @@ await controller.stop();
 ok("/reload rebind keeps the Live socket and hands subscriptions to the new bridge");
 
 // ---------------------------------------------------------------------------
+// 5d. a stop/start cycle re-arms the bridge listener (LIFE-004)
+// ---------------------------------------------------------------------------
+
+const replyPi = makePi();
+const replyCtl = makeController(replyPi.api, makeCtx(), makeConfig({ announce: true }));
+
+await replyCtl.start();
+await until(() => replyCtl.liveState === "live", "reply: first session live");
+await replyCtl.stop();
+await replyCtl.start();
+await until(() => replyCtl.liveState === "live", "reply: second session live");
+
+const replyConnection = live.connections[live.connections.length - 1]!;
+
+replyPi.emit("agent_start");
+replyPi.emit("message_end", { message: { role: "assistant", content: [{ type: "text", text: "the deploy is green" }] } });
+replyPi.emit("agent_settled");
+
+await until(
+    () => textsOf(replyConnection).some((text) => text.includes("the deploy is green")),
+    "a reply after a restart still reaches the voice model",
+);
+ok("a stop/start cycle re-arms the bridge listener");
+
+await replyCtl.stop();
+
+// ---------------------------------------------------------------------------
+// 5e. a redundant stop must not release another owner's lock (LIFE-002)
+// ---------------------------------------------------------------------------
+
+const racePi = makePi();
+const raceCtl = makeController(racePi.api, makeCtx(), makeConfig());
+
+await raceCtl.start();
+await until(() => raceCtl.liveState === "live", "lock race: live");
+await raceCtl.stop();
+assert.equal(readLock(cwd), undefined, "stop released our own lock");
+
+const lockHolder = spawn(process.execPath, [
+    "--input-type=module",
+    "-e",
+    `import { acquireLock } from ${JSON.stringify(new URL("../lock.ts", import.meta.url).href)};
+     acquireLock(${JSON.stringify(cwd)});
+     setInterval(() => {}, 1000);`,
+], { stdio: "ignore" });
+
+await until(() => readLock(cwd)?.pid === lockHolder.pid, "a second process took the lock");
+
+// The cancelled-start path runs teardown a second time. That must be a no-op now
+// that somebody else owns the workspace, or two Pi sessions would both hold voice.
+await raceCtl.stop();
+assert.equal(readLock(cwd)?.pid, lockHolder.pid, "a redundant stop left the other owner's lock alone");
+ok("a redundant stop does not release another process's lock");
+
+lockHolder.kill();
+await until(() => {
+    try {
+        process.kill(lockHolder.pid as number, 0);
+
+        return false;
+    } catch {
+        return true;
+    }
+}, "holder process gone");
+
+// ---------------------------------------------------------------------------
 // 5b. idle gate: quiet time gates the mic but keeps the session
 // ---------------------------------------------------------------------------
 

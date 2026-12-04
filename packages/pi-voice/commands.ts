@@ -142,10 +142,8 @@ export function registerVoiceCommands(pi: ExtensionAPI, runtime: VoiceRuntime): 
 
                     switch (action) {
                         case "restart":
-                            await runtime.stop();
-
                             try {
-                                await runtime.start();
+                                await runtime.restart("settings screen");
                                 say(ctx, "voice restarted", "info");
                             } catch (error) {
                                 say(ctx, `voice failed to start: ${String(error)}`, "error");
@@ -236,9 +234,10 @@ export function registerVoiceCommands(pi: ExtensionAPI, runtime: VoiceRuntime): 
                 case "restart": {
                     // A restart must always report what happened: stop() is now
                     // idempotent and start() may legitimately fail (lock, key, device).
+                    // It goes through the runtime queue so it cannot overlap a
+                    // settings change or an installer that is already restarting.
                     try {
-                        await runtime.stop();
-                        await runtime.start();
+                        await runtime.restart("/voice restart");
                         say(ctx, "voice restarted", "info");
                     } catch (error) {
                         say(ctx, `voice failed to restart: ${String(error)}`, "error");
@@ -382,8 +381,7 @@ export function registerVoiceCommands(pi: ExtensionAPI, runtime: VoiceRuntime): 
 
                     if (wasRunning) {
                         try {
-                            await runtime.stop();
-                            await runtime.start();
+                            await runtime.restart("wake model installed");
                         } catch (error) {
                             say(ctx, `installed, but restarting voice failed: ${String(error)}`, "warning");
                             return;
@@ -433,8 +431,7 @@ export function registerVoiceCommands(pi: ExtensionAPI, runtime: VoiceRuntime): 
 
                     if (wasRunning) {
                         try {
-                            await runtime.stop();
-                            await runtime.start();
+                            await runtime.restart("asr model installed");
                         } catch (error) {
                             say(ctx, `installed, but restarting voice failed: ${String(error)}`, "warning");
                             return;

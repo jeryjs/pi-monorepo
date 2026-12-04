@@ -27,7 +27,7 @@ import {
 } from "./question.ts";
 import { NativeTransport } from "./audio/native.ts";
 import { installCrashLog, lastCrash } from "./crashlog.ts";
-import { debugFromEnv, redactSecrets, setDebug, warn } from "./util.ts";
+import { debugFromEnv, log, redactSecrets, setDebug, warn } from "./util.ts";
 
 /** Commands that should never run without a human saying yes. */
 const RISKY: { pattern: RegExp; label: string }[] = [
@@ -237,10 +237,66 @@ export default function voiceExtension(pi: ExtensionAPI): void {
         refreshStatus();
     };
 
-    /** Coalesces the automatic transport rebuild that some settings require. */
-    let rebuilding: Promise<void> | undefined;
+    /**
+     * One lifecycle queue for every mutation of the controller.
+     *
+     * Stop, start, restart and the enabled/disabled transition used to be reachable
+     * from four places (session_start, applyConfig, /voice restart, the sherpa/asr
+     * installers) with no ordering between them, so two could overlap and tear down
+     * a session the other had just opened. Everything now runs one at a time, in the
+     * order it was asked for, and a caller that awaits still sees its own result.
+     */
+    let lifecycle: Promise<void> = Promise.resolve();
+
+    const enqueue = <T>(task: () => Promise<T>): Promise<T> => {
+        const run = lifecycle.then(task);
+
+        // The chain must survive a failed task, or one bad restart would wedge voice.
+        lifecycle = run.then(() => undefined, () => undefined);
+
+        return run;
+    };
+
+    /** Stop, then start again only if voice was running and is still enabled. */
+    const restartNow = async (reason?: string): Promise<void> => {
+        const wasRunning = Boolean(controller?.running);
+
+        await stop();
+
+        if (wasRunning && config.enabled) {
+            await start();
+        }
+
+        if (reason) {
+            log("extension", `voice restarted: ${reason}`);
+        }
+    };
+
+    /** Coalesce bursts of settings changes into a single restart. */
+    let restartQueued = false;
+
+    const queueRestart = (reason: string): void => {
+        if (restartQueued) {
+            return;
+        }
+
+        restartQueued = true;
+
+        void enqueue(async () => {
+            try {
+                await restartNow(reason);
+            } catch (error) {
+                warn("extension", `restart after a settings change failed: ${String(error)}`);
+                notify("error", `Voice did not restart: ${String(error)}. Run /voice restart.`);
+            } finally {
+                restartQueued = false;
+            }
+        });
+    };
 
     const applyConfig = (patch: Partial<VoiceConfig>): VoiceConfig => {
+        const wasEnabled = config.enabled;
+
         config = patchVoiceConfig(config, patch);
 
         // A read-only or locked settings file must not break the command.
@@ -255,22 +311,33 @@ export default function voiceExtension(pi: ExtensionAPI): void {
         const result = controller?.updateConfig(config);
         refreshStatus();
 
+        // The master switch is a lifecycle transition, not a restart: turning it off
+        // has to release the microphone, the socket and the workspace lock now, or
+        // the switch lies until the next Pi restart. Turning it back on starts again
+        // when the config says voice should start on its own.
+        if (config.enabled !== wasEnabled) {
+            void enqueue(async () => {
+                try {
+                    if (!config.enabled) {
+                        await stop();
+                        notify("info", "Voice disabled.");
+                    } else if (config.autoStart && !controller?.running) {
+                        await start();
+                    }
+                } catch (error) {
+                    warn("extension", `enabled transition failed: ${String(error)}`);
+                }
+            });
+
+            return config;
+        }
+
         // Transport-level settings (input device, AEC mode, wake engine) only exist
         // inside the rebuilt process side: ffmpeg capture, player, wake spotter.
         // That result used to be discarded, so those settings silently did nothing
         // until the next manual restart.
-        if (result?.restart && controller?.running && !rebuilding) {
-            rebuilding = (async () => {
-                try {
-                    await stop();
-                    await start();
-                } catch (error) {
-                    warn("extension", `restart after a settings change failed: ${String(error)}`);
-                    notify("error", `Voice did not restart: ${String(error)}. Run /voice restart.`);
-                } finally {
-                    rebuilding = undefined;
-                }
-            })();
+        if (result?.restart && controller?.running) {
+            queueRestart("transport settings changed");
         }
 
         return config;
@@ -280,8 +347,10 @@ export default function voiceExtension(pi: ExtensionAPI): void {
         getConfig: () => config,
         patch: applyConfig,
         controller: () => controller,
-        start,
-        stop,
+        start: () => enqueue(start),
+        stop: () => enqueue(stop),
+        /** Restart through the lifecycle queue, so it cannot overlap another change. */
+        restart: (reason?: string) => enqueue(() => restartNow(reason)),
         diagnose: async () => {
             const resolved = await resolveGeminiKey({
                 configKey: config.apiKey,
