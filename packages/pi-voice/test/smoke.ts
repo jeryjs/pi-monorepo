@@ -547,14 +547,52 @@ test("redaction covers Basic auth, cookies, quoted JSON and key blocks", () => {
         redactSecrets("curl -H 'Authorization: Basic dXNlcjpzZWNyZXQ=' https://x.io"),
         "curl -H 'Authorization: Basic <redacted>' https://x.io",
     );
-    // Only the session value is secret; the remaining cookies are ordinary.
+    // Every cookie in the request is session material, wherever it appears.
     assert.equal(
         redactSecrets("Cookie: session=abcdef1234567890; theme=dark"),
-        "Cookie: <redacted>; theme=dark",
+        "Cookie: <redacted>",
+    );
+    assert.equal(
+        redactSecrets("Cookie: theme=dark; session=abcdef1234567890"),
+        "Cookie: <redacted>",
+    );
+    // A JSON-encoded header stops at its closing quote.
+    assert.equal(
+        redactSecrets('{"Cookie":"theme=dark; session=abcdef1234567890"}'),
+        '{"Cookie":<redacted>}',
     );
     assert.equal(
         redactSecrets('{"api_key":"secret-value-123","model":"x"}'),
         '{"api_key":<redacted>,"model":"x"}',
+    );
+    // Escaped quotes inside a quoted value must not leak the suffix.
+    assert.equal(
+        redactSecrets('{"password":"\\"hunter2"}'),
+        '{"password":<redacted>}',
+    );
+    assert.equal(
+        redactSecrets('{"password":"abc\\"def"}'),
+        '{"password":<redacted>}',
+    );
+    // Short but valid credentials, and other authorization schemes.
+    assert.equal(redactSecrets("Authorization: Basic YTpi"), "Authorization: Basic <redacted>");
+    assert.equal(
+        redactSecrets("Authorization: Token tok_abcdef123456"),
+        "Authorization: Token <redacted>",
+    );
+    // Connection-string password aliases.
+    assert.equal(
+        redactSecrets("Server=db;UID=alice;PWD=hunter2"),
+        "Server=db;UID=alice;PWD=<redacted>",
+    );
+    // The word "basic" in ordinary prose is not a credential.
+    assert.equal(
+        redactSecrets("The basic authentication flow failed."),
+        "The basic authentication flow failed.",
+    );
+    assert.equal(
+        redactSecrets("Review the basic principles before deployment."),
+        "Review the basic principles before deployment.",
     );
     assert.equal(
         redactSecrets("-----BEGIN RSA PRIVATE KEY-----\nMIIEowIBAAKCAQEA\n-----END RSA PRIVATE KEY-----"),
@@ -1389,6 +1427,29 @@ test("an ordinary reply is not framed as an interruption", () => {
 
     assert.doesNotMatch(plain, /cut off/i);
     assert.match(plain, /Say this back to the user/);
+});
+
+test("a credential in Pi's reply never reaches the spoken notice", () => {
+    // The notice is the last egress before Gemini and the speakers. The unit tests
+    // for redactSecrets passed while this path still leaked, so assert end to end.
+    const leaked = 'I ran the deploy with {"password":"hunter2"} and it failed.';
+
+    assert.doesNotMatch(agentReplyNotice(leaked), /hunter2/);
+    assert.doesNotMatch(agentReplyNotice(leaked, true), /hunter2/);
+    assert.match(agentReplyNotice(leaked), /<redacted>/);
+
+    // Redaction happens BEFORE the 1200-character slice, so a secret that straddles
+    // the boundary is removed rather than half-shown.
+    const straddling = `${"x".repeat(1190)}API_KEY=hunter2`;
+
+    // The value is gone; the (non-secret) name may be clipped at the boundary.
+    assert.doesNotMatch(agentReplyNotice(straddling), /hunter2/);
+
+    // A cookie header anywhere in the reply is session material.
+    assert.doesNotMatch(
+        agentReplyNotice("Cookie: theme=dark; session=abcdef1234567890"),
+        /abcdef1234567890/,
+    );
 });
 
 rmSync(continuityDir, { recursive: true, force: true });
