@@ -14,19 +14,21 @@ import { capabilitiesFor, type ModelCapabilities } from "./capabilities.ts";
 import type { VoiceConfig } from "./config.ts";
 import { AgentBridge } from "./bridge/agent.ts";
 import { agentReplyNotice, approvalNotice, buildSystemInstruction } from "./bridge/prompt.ts";
-import { dispatchTool, functionDeclarations, type VoiceControl } from "./bridge/tools.ts";
+import { functionDeclarations, type VoiceControl } from "./bridge/tools.ts";
 import { NativeTransport, type AudioSink, type NativeTransportOptions } from "./audio/native.ts";
 import { LiveSession } from "./live/session.ts";
 import { createSetupBuilder } from "./live/setup.ts";
 import { persistVoiceState, readVoiceState } from "./state.ts";
 import { resolveGeminiKey, type KeyRegistry } from "./keychain.ts";
 import { clearTakeoverRequest, readTakeoverRequest, releaseLock, touchLock } from "./lock.ts";
-import { clearPersistedHandle, loadPersistedHandle, persistedSeq, savePersistedHandle } from "./persist.ts";
+import { loadPersistedHandle, persistedSeq, savePersistedHandle } from "./persist.ts";
 import { QUESTION_TTL_MS, type VoiceAnswerResult, type VoiceQuestionRequest } from "./question.ts";
 import { QuestionRegistry } from "./features/questions.ts";
 import { NoticeQueue } from "./features/notices.ts";
+import { wireSession } from "./features/session.ts";
+import { StatusBar } from "./features/status.ts";
 import { acquireOwnership, TAKEOVER_WAIT_MS } from "./features/ownership.ts";
-import { setVoiceStatus, voiceStatusText } from "./ui.ts";
+import { setVoiceStatus } from "./ui.ts";
 import { log, warn } from "./util.ts";
 
 /**
@@ -64,7 +66,6 @@ export class VoiceController implements VoiceControl {
     #config: VoiceConfig;
     /** Snapshot the setup builder reads; mutated in place when degrading features. */
     #setupConfig: VoiceConfig | undefined;
-    #groundingDegraded = false;
     #bridge: AgentBridge;
     #capabilities: ModelCapabilities;
     #session: LiveSession | undefined;
@@ -102,8 +103,8 @@ export class VoiceController implements VoiceControl {
     /** Set while handing voice to another Pi process, so the tick does not re-enter. */
     #handingOver = false;
     #keySource: string | undefined;
-    #levels: number[] = [];
-    #lastStatusAt = 0;
+    /** Status-bar waveform and silence detection (see features/status.ts). */
+    #status: StatusBar;
     #lastError: string | undefined;
     /**
      * Started asleep: the mic and the wake spotter run, no Gemini socket exists
@@ -119,9 +120,6 @@ export class VoiceController implements VoiceControl {
     #wakeCount = 0;
     #lastWakeAt = 0;
     #lastWakeSource = "";
-    #lastLevelAt = 0;
-    /** Last moment the model produced audio; used to decide "was it mid-sentence?". */
-    #lastAudioOutAt = 0;
     /**
      * Set after cutting playback for an interruption: the rest of the sentence we cut
      * is still streaming down and would play on top of the new one. Dropped until the
@@ -169,6 +167,13 @@ export class VoiceController implements VoiceControl {
             onUserSpoke: () => {
                 this.#lastVoiceAt = Date.now();
             },
+        });
+        this.#status = new StatusBar({
+            isRunning: () => this.#running,
+            liveState: () => this.liveState,
+            alwaysOn: () => this.#config.alwaysOn,
+            lastError: () => this.#lastError,
+            setStatus: (status) => setVoiceStatus(this.ctx, status),
         });
         this.#notices = new NoticeQueue({
             session: () => this.#session,
@@ -279,12 +284,6 @@ export class VoiceController implements VoiceControl {
     pushLevel(rms: number): void {
         const level = Number.isFinite(rms) ? rms : 0;
 
-        this.#levels.push(level);
-
-        if (this.#levels.length > 24) {
-            this.#levels.shift();
-        }
-
         // The native transport reports the mic level here, which makes this the one
         // place that knows whether anybody is actually talking. The idle gate keys
         // on that.
@@ -296,11 +295,7 @@ export class VoiceController implements VoiceControl {
             this.#voiceFloor = Math.max(0.002, this.#voiceFloor * 0.95 + level * 0.05);
         }
 
-        if (level > 0.0005) {
-            this.#lastLevelAt = Date.now();
-        }
-
-        this.#renderStatus();
+        this.#status.push(level);
     }
 
     /**
@@ -309,11 +304,7 @@ export class VoiceController implements VoiceControl {
      * also `/voice mic`.
      */
     get micSilent(): boolean {
-        if (this.#levels.length < 5 || !this.#running) {
-            return false;
-        }
-
-        return Date.now() - this.#lastLevelAt > 8000;
+        return this.#status.micSilent;
     }
 
     /** Wake-word counters for /voice status (never fired = the useful fact). */
@@ -608,14 +599,12 @@ export class VoiceController implements VoiceControl {
             log("controller", "native stop failed", error);
         }
 
-        this.#levels = [];
+        this.#status.reset();
         this.#dormant = false;
         this.#wakePending = false;
         this.#pendingAudio = [];
         this.#pendingBytes = 0;
         this.#awaitingReplyUntil = 0;
-        this.#lastLevelAt = 0;
-        this.#lastAudioOutAt = 0;
         // Held notices and the cut-sentence mute belong to the session that just
         // closed: leaving either armed let it fire into the next one, and a turn left
         // open by a session that died must not block the next idle gate forever.
@@ -697,7 +686,6 @@ export class VoiceController implements VoiceControl {
         // #setupConfig is picked up by the setup the next connect builds.
         if (this.#running && !this.#dormant && changed.length > 0) {
             log("controller", `setup changed (${changed.join(", ")}); reconnecting the live session`);
-            this.#groundingDegraded = false;
             this.#session?.reconnectNow();
             reconnected = true;
         }
@@ -794,7 +782,7 @@ export class VoiceController implements VoiceControl {
     // VoiceControl (called from the voice model's function calls)
     // -----------------------------------------------------------------------
 
-    sleep(reason?: string): void {
+    sleep(_reason?: string): void {
         this.#session?.setStreaming(false);
         this.#native?.setStreaming(false);
     }
@@ -1029,123 +1017,51 @@ export class VoiceController implements VoiceControl {
     // Session wiring
     // -----------------------------------------------------------------------
 
+    /** Attach every socket listener (see features/session.ts). */
     #wireSession(session: LiveSession): void {
-        session.on("audio", (bytes) => {
-            // The tail of a sentence we deliberately cut: playing it would put two
-            // voices on top of each other, which is exactly what the user heard.
-            if (this.#notices.isMuted) {
-                return;
-            }
+        const notices = this.#notices;
 
-            this.#lastAudioOutAt = Date.now();
-            // A turn is open from its first audio frame until the server ends it.
-            this.#notices.turnStarted();
-            // The model speaking counts as conversation activity, so the idle gate
-            // counts from the end of its sentence rather than from the last thing we
-            // said.
-            this.#lastVoiceAt = Date.now();
-            this.#native?.play(bytes);
-        });
-
-        session.on("turnComplete", () => {
-            // The old turn is finished: a notice held back for that reason can go now.
-            this.#notices.turnEnded();
-        });
-
-        session.on("toolCall", (call) => {
-            void (async () => {
-                try {
-                    const response = await dispatchTool(call, {
-                        config: this.#config,
-                        capabilities: this.#capabilities,
-                        bridge: this.#bridge,
-                        control: this,
-                    });
-
-                    const status = (response.response as { status?: unknown }).status;
-
-                    if (call.name === "pi_ask" && (status === "sent" || status === "steering")) {
-                        this.#awaitingReplyUntil = Date.now() + 10 * 60_000;
-                        log("controller", "pi_ask delivered; waiting for Pi's reply to speak");
-                    }
-
-                    session.sendToolResult([response]);
-                } catch (error) {
-                    warn("tool", `dispatch failed: ${String(error)}`);
-                    session.sendToolResult([{ id: call.id, name: call.name, response: { error: String(error) } }]);
-                }
-            })();
-        });
-
-        session.on("interrupted", () => {
-            this.#notices.turnEnded();
-        });
-
-        session.on("state", (state) => {
-            // `sleeping` counts too: the session was built with startSleeping, so a
-            // socket opened while gated reports setup-complete as sleeping.
-            if (this.#dormant && (state === "live" || state === "sleeping")) {
-                this.#flushWakeAudio();
-            }
-
-            this.#renderStatus(true);
-        });
-
-        session.on("handleInvalid", () => {
-            // The persisted handle was rejected; make sure a restart does not reuse it.
-            persistVoiceState(this.pi, { handle: undefined, model: this.#config.model, voice: this.#config.voice });
-            clearPersistedHandle(this.ctx.cwd);
-            this.#tellUser("Saved voice session expired; starting a fresh one.");
-        });
-
-        session.on("resumption", (handle) => {
-            const now = Date.now();
-
-            if (now - this.#lastPersist > 20_000) {
-                this.#lastPersist = now;
-                persistVoiceState(this.pi, { handle, model: this.#config.model, voice: this.#config.voice });
-                this.#saveHandle(handle);
-            }
-        });
-
-        session.on("goAway", (ms) => {
-            log("controller", `server will rotate the connection in ${Math.round(ms)}ms`);
-        });
-
-        // The socket is gone and will not be retried: back to wake-word listening
-        // with an honest status, so the next "hey pi" opens a fresh session instead
-        // of the user having to restart Pi.
-        session.on("dormant", ({ reason }) => {
-            this.#notices.reset();
-            this.#lastError = undefined;
-            warn("live", `session closed (${reason}); listening for the wake phrase again`);
-            this.#armDormant(`Gemini closed the voice session (${reason}). Say the wake phrase to start a new one.`);
-        });
-
-        session.on("error", (error) => {
-            warn("live", error.message);
-            this.#lastError = error.message;
-            this.#renderStatus(true);
-
-            // Live grounding is refused on free-tier projects with the same
-            // "quota" close. Drop it and retry once instead of dying.
-            const quota = /quota|billing|exceeded/i.test(error.message);
-
-            if (quota && this.#setupConfig?.searchGrounding && !this.#groundingDegraded) {
-                this.#groundingDegraded = true;
-                this.#setupConfig.searchGrounding = false;
-                this.#config = { ...this.#config, searchGrounding: false };
-                log("controller", "quota refused: retrying without Google Search grounding");
-                this.#tellUser("Google Search grounding needs a billed project; reconnecting without it.", "warning");
-                setTimeout(() => session.reconnectNow(), 200).unref?.();
-
-                return;
-            }
-
-            // Whatever killed the session, do not leave the voice unusable: arm the
-            // wake path so the phrase can bring it back without a restart.
-            this.#armDormant(error.message);
-            this.#tellUser(error.message, "error");
+        wireSession(session, {
+            config: () => this.#config,
+            capabilities: () => this.#capabilities,
+            bridge: () => this.#bridge,
+            control: () => this,
+            setConfig: (config) => {
+                this.#config = config;
+            },
+            degradeSetup: () => this.#setupConfig,
+            noteVoice: () => {
+                this.#lastVoiceAt = Date.now();
+            },
+            noteAudioOut: () => {
+                },
+            notices: {
+                get isMuted() {
+                    return notices.isMuted;
+                },
+                turnStarted: () => notices.turnStarted(),
+                turnEnded: () => notices.turnEnded(),
+                reset: () => notices.reset(),
+            },
+            flushWakeAudio: () => this.#flushWakeAudio(),
+            isDormant: () => this.#dormant,
+            renderStatus: (force) => this.#renderStatus(force),
+            onError: (message) => {
+                this.#lastError = message;
+                this.#renderStatus(true);
+            },
+            armDormant: (reason) => this.#armDormant(reason),
+            tellUser: (message, kind) => this.#tellUser(message, kind),
+            saveHandle: (handle) => this.#saveHandle(handle),
+            lastPersistAt: () => this.#lastPersist,
+            setLastPersistAt: (at) => {
+                this.#lastPersist = at;
+            },
+            pi: () => this.pi,
+            cwd: () => this.ctx.cwd,
+            setAwaitingReply: (until) => {
+                this.#awaitingReplyUntil = until;
+            },
         });
     }
 
@@ -1255,25 +1171,7 @@ export class VoiceController implements VoiceControl {
     }
 
     #renderStatus(force = false): void {
-        if (!this.#running) {
-            setVoiceStatus(this.ctx, undefined);
-
-            return;
-        }
-
-        const now = Date.now();
-
-        if (!force && now - this.#lastStatusAt < 110) {
-            return;
-        }
-
-        this.#lastStatusAt = now;
-        setVoiceStatus(this.ctx, voiceStatusText({
-            state: this.liveState,
-            levels: this.#levels,
-            alwaysOn: this.#config.alwaysOn,
-            error: this.#lastError,
-        }));
+        this.#status.render(force);
     }
 
     #tickIdle(): void {

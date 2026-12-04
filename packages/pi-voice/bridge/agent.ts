@@ -170,7 +170,7 @@ export class AgentBridge {
             this.#emit({ kind: "activity", activity: { kind: "start", text: "" } });
         }));
 
-        track(pi.on("agent_settled", (event) => {
+        track(pi.on("agent_settled", () => {
             this.#status = { ...this.#status, busy: false };
             this.#activeTools.clear();
             this.#syncActiveTool();

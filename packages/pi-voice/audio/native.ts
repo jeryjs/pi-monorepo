@@ -18,7 +18,7 @@ import { createHash } from "node:crypto";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { VoiceConfig } from "../config.ts";
-import { log, warn, RingBuffer, float32ToPcm16 } from "../util.ts";
+import { log, RingBuffer, float32ToPcm16 } from "../util.ts";
 import { crashTrail } from "../crashlog.ts";
 import { AcousticEchoCanceller, PlaybackReference, floatToInt16, resample24kTo16k } from "./aec.ts";
 import { absorbPipeErrors, killTree, spawnManaged, STDIO_IGNORE, STDIO_IN_PIPE, STDIO_OUT_PIPE } from "./process.ts";
@@ -111,7 +111,7 @@ function hasBinary(command: string): boolean {
     }
 }
 
-function captureArgs(config: VoiceConfig, input: string): string[] {
+function captureArgs(input: string): string[] {
     const device = input.trim();
 
     if (process.platform === "win32") {
@@ -297,7 +297,7 @@ export async function probeMic(config: VoiceConfig, seconds = 3): Promise<MicPro
         "-hide_banner",
         "-loglevel",
         "error",
-        ...captureArgs(config, device),
+        ...captureArgs(device),
         "-ac",
         "1",
         "-ar",
@@ -466,7 +466,6 @@ export class NativeTransport implements AudioSink {
     /** Multiplier over the room noise floor used by the energy wake fallback. */
     #wakeMultiplier = 2.2;
     #playerMinimal = false;
-    #playerSpawnedAt = 0;
     /** Consecutive ffplay respawns, so an early death cannot wedge playback. */
     #playerAttempts = 0;
     #carry = Buffer.alloc(0);
@@ -881,7 +880,6 @@ export class NativeTransport implements AudioSink {
             windowsHide: true,
         });
 
-        this.#playerSpawnedAt = Date.now();
         this.#playerAttempts = 0;
         crashTrail("ffplay spawned");
 
@@ -973,7 +971,7 @@ export class NativeTransport implements AudioSink {
             "-hide_banner",
             "-loglevel",
             "error",
-            ...captureArgs(config, this.#input),
+            ...captureArgs(this.#input),
             "-ac",
             "1",
             "-ar",
