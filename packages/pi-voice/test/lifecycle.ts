@@ -1062,6 +1062,38 @@ live.swallowClose = 0;
 await unansweredSession.close();
 ok("a close the server never answers still re-dials once, after the bounded wait");
 
+// A server that accepts setup and then closes cleanly over and over used to redial
+// every 300 ms forever: a clean close did not count, so no cap could ever stop it.
+// It must park the session once the budget is spent, leaving the wake phrase as the
+// way back in.
+live.resetConcurrency();
+const cleanCloseSession = makeLiveSession();
+const cleanBase = live.connections.length;
+let cleanDormant = 0;
+
+cleanCloseSession.on("dormant", () => {
+    cleanDormant++;
+});
+cleanCloseSession.connect();
+await until(() => cleanCloseSession.state === "live", "clean close: live");
+
+for (let i = 0; i < 8 && cleanDormant === 0; i++) {
+    const connection = live.connections[live.connections.length - 1]!;
+
+    live.closeConnection(connection, 1000, "rotation");
+    await new Promise((resolve) => setTimeout(resolve, 700));
+}
+
+await until(() => cleanDormant > 0, "a clean-close loop parks the session");
+assert.equal(cleanCloseSession.state, "sleeping", "the session is asleep, not redialling");
+assert.ok(
+    live.connections.length <= cleanBase + 6,
+    `the clean-close loop stopped dialling (${live.connections.length - cleanBase} connections)`,
+);
+ok("a server that keeps closing cleanly parks the session instead of redialling forever");
+
+await cleanCloseSession.close();
+
 // A stop that lands while a resume-close is still in flight must wait for that close
 // too. close() is what lets the caller release the workspace, so resolving early would
 // hand the next session a client slot the server may still be holding — the 1008 that

@@ -80,6 +80,11 @@ interface WebSocketLike {
 
 const OPEN = 1;
 const MAX_RECONNECT_ATTEMPTS = 5;
+/**
+ * How long a connection must stay live before a later clean close is treated as a
+ * normal rotation rather than part of a clean-close loop.
+ */
+const STABLE_LIVE_MS = 30_000;
 
 /**
  * How long to wait for a socket's `close` event before concluding the socket is
@@ -222,6 +227,17 @@ export class LiveSession extends Emitter<LiveSessionEvents> {
     /** Pending proactive-resume timer from a GoAway, scoped to its connection. */
     #goAwayTimer: ReturnType<typeof setTimeout> | undefined;
     #attempt = 0;
+    /**
+     * Consecutive clean (1000 / no-code) closes since the last successful setup.
+     *
+     * A clean close used to reconnect promptly without counting, so a server that
+     * accepted setup and then closed cleanly over and over produced an endless
+     * 300 ms redial loop that no cap could ever stop. Counted separately from
+     * `#attempt` because a clean rotation is normal in small numbers.
+     */
+    #cleanCloses = 0;
+    /** When the current connection reached `live`; see `STABLE_LIVE_MS`. */
+    #liveSince = 0;
     #generation = 0;
     #closedByUser = false;
     #reconnectTimer: ReturnType<typeof setTimeout> | undefined;
@@ -681,10 +697,34 @@ export class LiveSession extends Emitter<LiveSessionEvents> {
             return;
         }
 
+        // 1000 = clean server-side rotation: reconnect promptly, but still count it.
+        // The counter is capped below, so a server that keeps closing cleanly parks
+        // the session instead of redialling forever.
+        const clean = code === 1000 || code === undefined;
+
+        if (clean) {
+            // A connection that was genuinely live for a while is not part of a loop,
+            // so a normal rotation starts the budget again. A rapid clean-close loop
+            // never reaches the window and accumulates until it parks.
+            if (Date.now() - this.#liveSince > STABLE_LIVE_MS) {
+                this.#cleanCloses = 0;
+            }
+
+            this.#cleanCloses++;
+        } else {
+            this.#cleanCloses = 0;
+            this.#attempt++;
+        }
+
         // Nothing here is worth retrying on a loop when a wake word can open a
         // fresh socket on demand: the user is not left with a dead voice, and an
         // idle session that the server closed does not burn quota reconnecting.
-        if (this.options.wakeAvailable && (isDormantClose(code, reason) || this.#attempt >= MAX_RECONNECT_ATTEMPTS)) {
+        if (
+            this.options.wakeAvailable
+            && (isDormantClose(code, reason)
+                || this.#attempt >= MAX_RECONNECT_ATTEMPTS
+                || this.#cleanCloses >= MAX_RECONNECT_ATTEMPTS)
+        ) {
             this.#setState("sleeping");
             this.emit("dormant", { reason: (reason ?? "").trim() || `closed ${code ?? "?"}` });
 
@@ -705,13 +745,7 @@ export class LiveSession extends Emitter<LiveSessionEvents> {
             return;
         }
 
-        // 1000 = clean server-side rotation: reconnect promptly, no failure count.
-        const clean = code === 1000 || code === undefined;
         const delay = clean ? 300 : backoffDelay(this.#attempt, 800, 30_000);
-
-        if (!clean) {
-            this.#attempt++;
-        }
 
         this.#setState("reconnecting");
 
@@ -759,6 +793,7 @@ export class LiveSession extends Emitter<LiveSessionEvents> {
         if (message.setupComplete) {
             this.#setupComplete = true;
             this.#attempt = 0;
+            this.#liveSince = Date.now();
             this.#concurrentRefusals = 0;
             this.#setState(this.#streaming ? "live" : "sleeping");
             log("live", "setup complete");
