@@ -754,6 +754,15 @@ export class NativeTransport implements AudioSink {
             }
         }
 
+        // Re-checked after the awaits above: a stop() that landed while a wake
+        // engine was being created must not be undone by spawning capture and
+        // marking the transport started (AUDIO-006).
+        if (generation !== this.#generation) {
+            this.#starting = false;
+
+            return;
+        }
+
         this.#spawnCapture();
         this.#started = true;
         this.#starting = false;
@@ -1042,11 +1051,13 @@ export class NativeTransport implements AudioSink {
             // Respawn on a ladder, not only when the player lived for a second: a
             // missing binary or a rejected option kills it immediately, and the old
             // guard then left the session silent forever (AUDIO-009).
-            const next = playerRespawn(this.#playerAttempts, NativeTransport.PLAYER_ATTEMPTS);
-
             if (!this.#started) {
                 return;
             }
+
+            // Only a session that is still running counts the attempt: an exit
+            // that arrives after stop() must not consume the ladder.
+            const next = playerRespawn(this.#playerAttempts, NativeTransport.PLAYER_ATTEMPTS);
 
             if (next.error) {
                 this.#error("ffplay could not be restarted; check ffplayPath in /voice → Audio");

@@ -1949,30 +1949,8 @@ test("a barge-in holds the first frames and sends them with the cut", () => {
     assert.equal(gate.push(loud, 0.5, 0.05), undefined, "and the count starts over");
 });
 
-test("an expired Windows input cache is re-enumerated", async () => {
-    // AUDIO-014: the cache had no TTL, so a device that had been unplugged was
-    // returned forever until the user deleted the file by hand.
-    if (process.platform !== "win32") {
-        return;
-    }
-
-    const { detectDefaultInput, inputCachePath } = await import("../audio/native.ts");
-    const path = inputCachePath("ffmpeg");
-
-    try {
-        writeFileSync(path, "audio=old-device", "utf8");
-
-        // Age it past the 24 h TTL. Re-enumeration runs ffmpeg, which is not
-        // present in the test environment, so the stale value must not survive.
-        const old = new Date(Date.now() - 48 * 60 * 60_000);
-
-        utimesSync(path, old, old);
-
-        assert.notEqual(detectDefaultInput("ffmpeg"), "audio=old-device", "the stale device is not reused");
-    } finally {
-        rmSync(path, { force: true });
-    }
-});
+// The Windows input-cache TTL is covered hermetically in test/fakebin.ts, which
+// uses a bogus ffmpeg path instead of the host's real binary and devices.
 
 test("inputGain 0 mutes the microphone instead of meaning 'unset'", () => {
     const samples = new Int16Array([16_384, -16_384, 0, 4_096]);
