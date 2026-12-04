@@ -125,7 +125,9 @@ await test("killTree still reaps a grandchild whose wrapper already exited", asy
         console.log(JSON.stringify({ grandchild: child.pid }));
         setTimeout(() => {}, 60000);
     `;
-    const parent = spawnManaged(process.execPath, ["-e", script], { stdio: "ignore" });
+    // stdout must be a pipe: the pid is read from it. With "ignore" the stream is
+    // null, so this test could only ever pass on Windows, where it is skipped.
+    const parent = spawnManaged(process.execPath, ["-e", script], { stdio: ["ignore", "pipe", "ignore"] });
     let buffer = "";
     const grandchildPid = await new Promise<number>((resolve, reject) => {
         const timer = setTimeout(() => reject(new Error(`no grandchild pid; saw ${JSON.stringify(buffer)}`)), 8000);
