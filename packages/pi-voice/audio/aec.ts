@@ -117,19 +117,31 @@ export class AcousticEchoCanceller {
     }
 }
 
+/** One queued chunk and where it has been released up to. */
+interface ReferenceChunk {
+    /** Wall time the chunk's first sample reaches the speaker. */
+    at: number;
+    samples: Float32Array;
+    /** Index of the next sample to release. */
+    next: number;
+}
+
 /**
  * Playback clock for the AEC reference.
  *
  * A chunk handed to the player is not emitted yet: `delayMs` of audio is already
  * queued ahead of it. Pushing the whole chunk into the canceller immediately made it
  * subtract a signal the speaker had not produced, which is worst exactly when a
- * backlog makes the answer long. Samples wait here until the clock says they are
- * being emitted, and are released in lockstep with the capture frames.
+ * backlog makes the answer long.
+ *
+ * Every chunk carries its OWN emission timestamp. A single shared anchor was wrong
+ * for a chunk queued behind audio that is still pending: it inherited the previous
+ * chunk's clock instead of starting `delayMs` after it was queued.
  */
 export class PlaybackReference {
     readonly #rate: number;
-    #pending = new Float32Array(0);
-    /** Wall time the head of `#pending` reaches the speaker; 0 = nothing queued. */
+    #chunks: ReferenceChunk[] = [];
+    /** Wall time the next sample is due; 0 = nothing is queued. */
     #advanceAt = 0;
 
     constructor(rate = 16_000) {
@@ -138,7 +150,13 @@ export class PlaybackReference {
 
     /** Samples waiting to be emitted. */
     get pendingSamples(): number {
-        return this.#pending.length;
+        let pending = 0;
+
+        for (const chunk of this.#chunks) {
+            pending += chunk.samples.length - chunk.next;
+        }
+
+        return pending;
     }
 
     /** Queue 16 kHz samples that start playing after `delayMs`. */
@@ -147,22 +165,21 @@ export class PlaybackReference {
             return;
         }
 
-        if (this.#pending.length === 0) {
-            this.#advanceAt = Date.now() + Math.max(0, delayMs);
+        const at = Date.now() + Math.max(0, delayMs);
+
+        this.#chunks.push({ at, samples, next: 0 });
+
+        if (this.#advanceAt === 0) {
+            this.#advanceAt = at;
         }
-
-        const merged = new Float32Array(this.#pending.length + samples.length);
-
-        merged.set(this.#pending, 0);
-        merged.set(samples, this.#pending.length);
-        this.#pending = merged;
     }
 
     /**
      * Release what the speaker has emitted by `now`.
      *
-     * Returns the released samples (silence-padded when the queue ran dry), or
-     * `undefined` when nothing has progressed yet.
+     * Returns exactly the elapsed number of samples (silence-padded when nothing is
+     * due), or `undefined` when nothing has progressed yet. Returning a fixed-length
+     * buffer is what keeps the canceller's ring aligned with the capture frames.
      */
     advance(now: number): Float32Array | undefined {
         if (this.#advanceAt === 0) {
@@ -179,14 +196,40 @@ export class PlaybackReference {
 
         // Cap the catch-up: a suspended process must not feed minutes of audio into
         // a ring that holds a few thousand samples.
-        const advance = Math.min(Math.round((elapsed / 1000) * this.#rate), this.#rate);
-        const take = Math.min(advance, this.#pending.length);
-        const out = new Float32Array(advance);
+        const total = Math.min(Math.round((elapsed / 1000) * this.#rate), this.#rate);
+        const out = new Float32Array(total);
+        let filled = 0;
 
-        out.set(this.#pending.subarray(0, take));
-        this.#pending = this.#pending.subarray(take);
+        while (filled < total) {
+            const chunk = this.#chunks[0];
 
-        if (this.#pending.length === 0) {
+            if (!chunk) {
+                break;
+            }
+
+            if (chunk.next >= chunk.samples.length) {
+                this.#chunks.shift();
+
+                continue;
+            }
+
+            // This chunk's own clock decides how much of it is due. A chunk that has
+            // not started emitting yet leaves the rest of the buffer as silence.
+            const due = Math.max(0, Math.round(((now - chunk.at) / 1000) * this.#rate));
+            const target = Math.min(chunk.samples.length, Math.max(chunk.next, due));
+
+            if (target <= chunk.next) {
+                break;
+            }
+
+            const take = Math.min(target - chunk.next, total - filled);
+
+            out.set(chunk.samples.subarray(chunk.next, chunk.next + take), filled);
+            chunk.next += take;
+            filled += take;
+        }
+
+        if (this.#chunks.length === 0) {
             this.#advanceAt = 0;
         }
 
@@ -195,7 +238,7 @@ export class PlaybackReference {
 
     /** Drop everything: the audio is gone, so the timeline is void. */
     clear(): void {
-        this.#pending = new Float32Array(0);
+        this.#chunks = [];
         this.#advanceAt = 0;
     }
 }

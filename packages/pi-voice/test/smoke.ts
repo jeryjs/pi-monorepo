@@ -1075,6 +1075,29 @@ test("the AEC reference is released on the playback clock, not on queue time", (
     clock.push(new Float32Array(320), 0);
     assert.equal(clock.pendingSamples, 320, "a new chunk re-arms the clock");
 
+    // Each chunk carries its OWN emission time: one queued behind audio that is
+    // still pending must not inherit the previous chunk's clock.
+    const second = new PlaybackReference();
+    const first = new Float32Array(1_600).fill(0.25);
+    const next = new Float32Array(1_600).fill(0.5);
+    const t1 = Date.now();
+
+    second.push(first, 0);
+    second.push(next, 1_000);
+
+    const firstRelease = second.advance(t1 + 400);
+
+    assert.ok(firstRelease, "the first chunk is emitting");
+    assert.equal(second.pendingSamples, 1_600, "the second chunk is still pending");
+
+    // The second chunk starts on ITS own clock (1000 ms after it was queued), not
+    // 1000 ms after the first one.
+    const later = second.advance(t1 + 1_100);
+
+    assert.ok(later, "the second chunk has started");
+    assert.ok(later!.length > 0, "and releases samples");
+    assert.ok(second.pendingSamples < 1_600, `the second chunk drains (${second.pendingSamples} left)`);
+
     clock.clear();
     assert.equal(clock.pendingSamples, 0, "clear drops everything");
     assert.equal(clock.advance(t0 + 100_000), undefined, "a cleared clock stays quiet");

@@ -617,7 +617,7 @@ export class NativeTransport implements AudioSink {
         this.#carry = Buffer.alloc(0);
         this.#captureAttempts = 0;
         this.#playingUntil = 0;
-        this.#ref.clear();
+        this.#resetReference();
 
         await Promise.all(children.map((child) => NativeTransport.#killAndWait(child)));
     }
@@ -774,7 +774,7 @@ export class NativeTransport implements AudioSink {
         this.#playingUntil = 0;
         // The queued audio is gone, so the reference timeline no longer matches the
         // speaker. Start a new one with the next chunk.
-        this.#ref.clear();
+        this.#resetReference();
         this.#spawnPlayer();
     }
 
@@ -785,7 +785,7 @@ export class NativeTransport implements AudioSink {
 
         // A fresh player has nothing queued, so the previous reference timeline is
         // void even if the old child had not been flushed first.
-        this.#ref.clear();
+        this.#resetReference();
 
         const child = spawnManaged(config.ffplayPath, playbackArgs(this.#playerMinimal), {
             stdio: STDIO_IN_PIPE,
@@ -1181,6 +1181,19 @@ export class NativeTransport implements AudioSink {
             const outgoing = aec && this.playing ? aec.process(pre) : pre;
             this.options.onMic(float32ToPcm16(outgoing));
         }
+    }
+
+    /**
+     * Drop the playback reference and the canceller state together.
+     *
+     * The clock and the filter must move as one: clearing the clock while the
+     * weights still hold the old echo path left the filter subtracting a stale
+     * estimate for up to one capture frame. Every path that discards queued audio
+     * (flush, respawn, stop) goes through here.
+     */
+    #resetReference(): void {
+        this.#ref.clear();
+        this.#aec?.reset();
     }
 
     #toFloat(samples: Int16Array): Float32Array {
