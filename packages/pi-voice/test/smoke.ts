@@ -1429,6 +1429,30 @@ test("an ordinary reply is not framed as an interruption", () => {
     assert.match(plain, /Say this back to the user/);
 });
 
+test("an opaque question id survives redaction so answers still match", () => {
+    // The model must echo the id back verbatim. A credential-shaped id used to be
+    // rewritten by the whole-notice redaction, so a valid answer stopped matching.
+    for (const id of ["token=abc", "sk-abc1234567890xyz", "q1", "toolu_01A2B3"]) {
+        const notice = questionNotice({
+            id,
+            title: "Deploy?",
+            questions: [{ id: "deploy", prompt: "Use the key or wait?", options: [{ value: "yes", label: "Yes" }] }],
+        });
+
+        assert.ok(notice.includes(id), `the id ${id} must survive in the notice`);
+    }
+
+    // The prose around it is still redacted.
+    const notice = questionNotice({
+        id: "req-4",
+        title: "token GITHUB_TOKEN=abcdefghijkl",
+        questions: [{ id: "deploy", prompt: "Use the key or wait?", options: [{ value: "sk-abc1234567890xyz", label: "Use it" }] }],
+    });
+
+    assert.doesNotMatch(notice, /abcdefghijkl/);
+    assert.ok(notice.includes("id=req-4"), "the request id is intact");
+});
+
 test("a credential in Pi's reply never reaches the spoken notice", () => {
     // The notice is the last egress before Gemini and the speakers. The unit tests
     // for redactSecrets passed while this path still leaked, so assert end to end.

@@ -504,11 +504,12 @@ export function resolveAnswers(
 function optionLine(options: VoiceQuestionOption[]): string {
     return options
         .map((option, index) => {
-            const detail = option.description ? ` — ${option.description}` : "";
+            const detail = option.description ? ` — ${redactSecrets(option.description)}` : "";
             const safeValue = redactSecrets(option.value);
             const shown = safeValue === option.value ? ` value=${JSON.stringify(option.value)}` : "";
 
-            return `${index + 1})${shown} ${option.label}${detail}`;
+            // The label is model-facing prose; the value is already handled above.
+            return `${index + 1})${shown} ${redactSecrets(option.label)}${detail}`;
         })
         .join("; ");
 }
@@ -525,16 +526,19 @@ function optionLine(options: VoiceQuestionOption[]): string {
  */
 export function questionNotice(request: VoiceQuestionRequest): string {
     const lines = [
+        // The id stays opaque (the model echoes it back); the title is prose.
         `[Pi is waiting for the user's answer] id=${request.id}`
-            + (request.title ? ` (${request.title})` : ""),
+            + (request.title ? ` (${redactSecrets(request.title)})` : ""),
     ];
     let anyFreeText = false;
 
     for (const question of request.questions) {
         const options = question.options ?? [];
-        const label = question.label ? `[${question.label}] ` : "";
+        // The id is an opaque identity the model must echo back verbatim, so it is
+        // never redacted: a credential-shaped id would stop matching the answer.
+        const label = question.label ? `[${redactSecrets(question.label)}] ` : "";
 
-        lines.push(`- questionId=${question.id}: ${label}${question.prompt}`);
+        lines.push(`- questionId=${question.id}: ${label}${redactSecrets(question.prompt)}`);
 
         if (options.length > 0) {
             lines.push(`  options: ${optionLine(options)}`);
@@ -574,12 +578,15 @@ export function questionNotice(request: VoiceQuestionRequest): string {
             : "Do not repeat the question once the user has answered.",
     );
 
-    return redactSecrets(lines.join("\n"));
+    // Every variable field was redacted above; redacting the whole notice again
+    // would rewrite the opaque ids and break answer matching.
+    return lines.join("\n");
 }
 
 /** The note that retires a prompt (answered on screen, or expired). */
 export function questionWithdrawnNotice(id: string): string {
-    return redactSecrets(`[Answer no longer needed] id=${id}: the user already answered on screen. Drop that question; do not ask it again.`);
+    return `[Answer no longer needed] id=${id}: the user already answered on screen. `
+        + "Drop that question; do not ask it again.";
 }
 
 /**
