@@ -171,6 +171,23 @@ test("a notice is delivered when the model is not speaking", () => {
     assert.deepEqual(sent, ["hello"]);
 });
 
+test("a notice is accepted while the session is still connecting", () => {
+    // A notice for a dormant session arrives after wake() opened the socket but
+    // before setupComplete. Refusing it here cancelled the only prompt that
+    // explains the wait.
+    const { queue, sent } = makeNotices({ state: "connecting" });
+
+    assert.equal(queue.deliver(() => "one moment", 0), true);
+    assert.deepEqual(sent, ["one moment"]);
+});
+
+test("a notice is refused in a state that cannot speak", () => {
+    const { queue, sent } = makeNotices({ state: "error" });
+
+    assert.equal(queue.deliver(() => "nope", 0), false);
+    assert.deepEqual(sent, []);
+});
+
 test("a notice is held while the turn is open and flushed when it ends", () => {
     const { queue, sent } = makeNotices();
 

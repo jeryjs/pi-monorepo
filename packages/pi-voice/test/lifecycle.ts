@@ -806,6 +806,18 @@ assert.match(binaryErrors[0]!.message, /binary frame/i, "the error names the wir
 assert.match(binaryErrors[0]!.message, /JSON/, "and says what this transport speaks");
 ok("a binary server frame fails loudly instead of hanging in connecting");
 
+// #fail() must release the dead socket. Leaving #ws set made connect() refuse to
+// dial - it saw a socket and returned - so the session could not recover without
+// a manual /voice restart.
+const afterBinary = live.connections.length;
+
+binarySession.connect();
+await until(
+    () => live.connections.length > afterBinary && Boolean(live.connections[afterBinary]?.setup),
+    "a binary frame is followed by a successful reconnect",
+);
+ok("a session that failed on a binary frame can dial again");
+
 await binarySession.close();
 
 // ---------------------------------------------------------------------------
