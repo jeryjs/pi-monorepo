@@ -1,5 +1,15 @@
 # Changelog
 
+## [0.9.5] - 2026-12-04
+
+### Added
+
+- Regression tests for two fixes that had none, both mutation-verified:
+  - a notice is accepted while the session is "connecting", and refused in a
+    state that cannot speak;
+  - a session that failed on a binary frame can dial again (#fail releases the
+    dead socket).
+
 ## [0.9.4] - 2026-12-04
 
 ### Fixed
