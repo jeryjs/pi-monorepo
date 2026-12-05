@@ -269,8 +269,18 @@ test("the status bar reports digital silence after a while", () => {
         bar.push(0);
     }
 
-    // Nothing above the silence threshold, so the verdict depends on the clock.
-    assert.equal(typeof bar.micSilent, "boolean");
+    assert.equal(bar.micSilent, false, "silence timer starts at the first frame, not epoch 0");
+
+    const realNow = Date.now;
+
+    try {
+        const later = realNow() + 8500;
+        Date.now = () => later;
+        assert.equal(bar.micSilent, true, "reports digital silence after 8s of silent frames");
+    } finally {
+        Date.now = realNow;
+    }
+
     bar.reset();
     assert.equal(bar.micSilent, false, "reset clears the history");
 });
@@ -430,6 +440,37 @@ test("a handle rejection clears the persisted state", () => {
 
     assert.ok(entry, "the persisted state is rewritten");
     assert.equal(JSON.parse(entry!.slice(6)).handle, undefined, "the rejected handle is dropped");
+});
+
+test("a background state transition without a pending wake does not flush or open the mic", () => {
+    const session = new FakeSession();
+    const { ctx, calls } = makeWiring(session);
+    let wakePending = false;
+
+    ctx.isDormant = () => true;
+    (ctx as { isWakePending?: () => boolean }).isWakePending = () => wakePending;
+
+    wireSession(session as never, ctx as never);
+    session.emit("state", "sleeping");
+    assert.equal(calls.includes("flush"), false, "no wake pending: stays asleep");
+
+    wakePending = true;
+    session.emit("state", "sleeping");
+    assert.equal(calls.includes("flush"), true, "wake pending: flushes buffered audio");
+});
+
+test("transient socket errors do not arm dormant; fatal errors do", () => {
+    const session = new FakeSession();
+    const { ctx, calls } = makeWiring(session);
+
+    session.state = "reconnecting";
+    wireSession(session as never, ctx as never);
+    session.emit("error", new Error("transient socket glitch"));
+    assert.equal(calls.some((call) => call.startsWith("dormant:")), false, "transient error lets reconnect run");
+
+    session.state = "error";
+    session.emit("error", new Error("fatal policy refusal"));
+    assert.equal(calls.some((call) => call.startsWith("dormant:")), true, "fatal error parks into dormant");
 });
 
 // ---------------------------------------------------------------------------

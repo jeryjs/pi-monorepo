@@ -129,27 +129,22 @@ export function loadPersistedHandle(cwd: string): PersistedVoiceState | undefine
     return entry;
 }
 
-export function savePersistedHandle(cwd: string, state: Omit<PersistedVoiceState, "cwd" | "updatedAt">): void {
-    const data = readAll();
-    const key = keyFor(cwd);
-    const previous = data[key];
-
-    // Never let an older connection's handle overwrite a newer one.
-    if (
-        typeof state.seq === "number"
-        && typeof previous?.seq === "number"
-        && state.seq < previous.seq
-    ) {
-        return;
+function pauseMs(ms: number): void {
+    try {
+        Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+    } catch {
+        // Fallback when SharedArrayBuffer is unavailable.
     }
+}
 
-    // Serialize the whole read-modify-write: the re-read narrowed the window but
-    // did not close it, so two workspaces could still lose each other's entry
-    // (STATE-001).
-    //
-    // Never throws: this runs inside teardown, before the transport, socket and
-    // lock are released. A throw here used to abort the rest of the cleanup and
-    // leak ffmpeg/ffplay, leaving "device busy" on the next start.
+/**
+ * Serialize state-file read-modify-write across workspaces/processes.
+ *
+ * Never throws: callers run inside teardown, before the transport, socket and
+ * lock are released. A throw here used to abort the rest of the cleanup and
+ * leak ffmpeg/ffplay, leaving "device busy" on the next start.
+ */
+function withStateLock(fn: () => void): void {
     const lock = `${statePath()}.lock`;
 
     try {
@@ -161,32 +156,43 @@ export function savePersistedHandle(cwd: string, state: Omit<PersistedVoiceState
 
     let guard: number | undefined;
 
-    try {
-        guard = openSync(lock, "wx");
-    } catch (error) {
-        if ((error as NodeJS.ErrnoException).code !== "EEXIST") {
-            warn("persist", `could not lock ${lock}: ${String(error)}`);
-
-            return;
-        }
-
-        // A crashed writer leaves the lock behind. Break one older than the
-        // heartbeat window rather than giving up forever.
+    for (let attempt = 0; attempt < 10; attempt++) {
         try {
-            if (Date.now() - statSync(lock).mtimeMs < LOCK_STALE_MS) {
+            guard = openSync(lock, "wx");
+            break;
+        } catch (error) {
+            if ((error as NodeJS.ErrnoException).code !== "EEXIST") {
+                warn("persist", `could not lock ${lock}: ${String(error)}`);
+
                 return;
             }
 
-            unlinkSync(lock);
-            guard = openSync(lock, "wx");
-        } catch {
-            return;
+            // A crashed writer leaves the lock behind. Break one older than the
+            // heartbeat window rather than giving up forever.
+            try {
+                if (Date.now() - statSync(lock).mtimeMs >= LOCK_STALE_MS) {
+                    unlinkSync(lock);
+                    continue;
+                }
+            } catch {
+                // Vanished while checking; retry acquiring immediately.
+                continue;
+            }
+
+            if (attempt < 9) {
+                pauseMs(5);
+            }
         }
     }
 
+    if (guard === undefined) {
+        return;
+    }
+
     try {
-        data[key] = { ...state, cwd, updatedAt: new Date().toISOString() };
-        writeAll({ ...readAll(), [key]: data[key] as PersistedVoiceState });
+        fn();
+    } catch (error) {
+        warn("persist", `state update failed: ${String(error)}`);
     } finally {
         closeSync(guard);
 
@@ -198,12 +204,38 @@ export function savePersistedHandle(cwd: string, state: Omit<PersistedVoiceState
     }
 }
 
-export function clearPersistedHandle(cwd: string): void {
-    const data = readAll();
+export function savePersistedHandle(cwd: string, state: Omit<PersistedVoiceState, "cwd" | "updatedAt">): void {
     const key = keyFor(cwd);
 
-    if (key in data) {
-        delete data[key];
+    // Serialize the whole read-modify-write: checking `seq` inside the lock
+    // prevents a stale writer from overwriting a newer handle written concurrently.
+    withStateLock(() => {
+        const data = readAll();
+        const previous = data[key];
+
+        // Never let an older connection's handle overwrite a newer one.
+        if (
+            typeof state.seq === "number"
+            && typeof previous?.seq === "number"
+            && state.seq < previous.seq
+        ) {
+            return;
+        }
+
+        data[key] = { ...state, cwd, updatedAt: new Date().toISOString() };
         writeAll(data);
-    }
+    });
+}
+
+export function clearPersistedHandle(cwd: string): void {
+    const key = keyFor(cwd);
+
+    withStateLock(() => {
+        const data = readAll();
+
+        if (key in data) {
+            delete data[key];
+            writeAll(data);
+        }
+    });
 }

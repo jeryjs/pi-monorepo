@@ -1225,7 +1225,7 @@ process.env.PI_VOICE_STATE = join(continuityDir, "voice-state.json");
 const workspace = join(continuityDir, "ws");
 
 const { acquireLock, readLock, releaseLock } = await import("../lock.ts");
-const { loadPersistedHandle, persistedSeq, savePersistedHandle } = await import("../persist.ts");
+const { clearPersistedHandle, loadPersistedHandle, persistedSeq, savePersistedHandle } = await import("../persist.ts");
 
 function lockFileFor(cwd: string): string {
     const hash = createHash("sha1").update(cwd).digest("hex").slice(0, 16);
@@ -1304,6 +1304,11 @@ test("resumption handles never move backwards", () => {
     const other = join(continuityDir, "ws2");
     savePersistedHandle(other, { handle: "x-1", seq: 1, model: "m", voice: "v" });
     assert.equal(loadPersistedHandle(workspace)?.handle, "h-3");
+    assert.equal(loadPersistedHandle(other)?.handle, "x-1");
+
+    // Clearing one workspace must preserve sibling workspaces and honor the lock.
+    clearPersistedHandle(workspace);
+    assert.equal(loadPersistedHandle(workspace), undefined);
     assert.equal(loadPersistedHandle(other)?.handle, "x-1");
 });
 
@@ -2458,6 +2463,22 @@ test("an aborted run does not announce the previous answer", () => {
 
     assert.deepEqual(settled, ["first answer", ""], "the aborted run announces nothing");
     bridge.dispose();
+});
+
+test("rapid consecutive saveVoiceConfig calls in the same millisecond never collide on temp files", () => {
+    const dir = mkdtempSync(join(tmpdir(), "pi-voice-rapid-cfg-"));
+    const path = join(dir, "pi-voice.json");
+
+    try {
+        for (let i = 0; i < 20; i++) {
+            saveVoiceConfig({ ...DEFAULT_VOICE_CONFIG, temperature: 0.5 + i * 0.01 }, path);
+        }
+
+        const loaded = loadVoiceConfig(path);
+        assert.ok(Math.abs(loaded.temperature - 0.69) < 0.001);
+    } finally {
+        rmSync(dir, { recursive: true, force: true });
+    }
 });
 
 console.log(`\n${passed} checks passed`);

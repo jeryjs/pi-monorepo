@@ -650,6 +650,8 @@ export class VoiceController implements VoiceControl {
             Object.assign(this.#setupConfig, config);
         }
 
+        this.#session?.setWakeAvailable(config.alwaysOn);
+
         // A resumption handle belongs to the model that issued it. Sending it after a
         // model switch produced a setup the new model rejected (or a session that
         // resumed with the wrong capabilities), so drop it and start clean.
@@ -698,11 +700,24 @@ export class VoiceController implements VoiceControl {
             reconnected = true;
         }
 
-        // Turning the wake word off while asleep would leave a session nobody can
-        // wake and no way to talk; be live instead.
-        if (this.#running && this.#dormant && !config.alwaysOn) {
-            log("controller", "always-on disabled while asleep; connecting now");
-            this.wake();
+        // Turning the wake word off while asleep (or sleeping without a wake phrase)
+        // would leave a session nobody can wake and no way to talk; be live
+        // instead. Only on the true -> false transition: this runs for every config
+        // change, and reopening the mic unconditionally would defeat idle gating.
+        if (this.#running && previous.alwaysOn && !config.alwaysOn) {
+            if (this.#dormant) {
+                log("controller", "always-on disabled while asleep; connecting now");
+                this.wake();
+            } else if (this.#session && (this.#session.state === "sleeping" || !this.#session.streaming)) {
+                log("controller", "always-on disabled while sleeping; opening mic now");
+                this.#session.setStreaming(true);
+
+                if (!this.#session.dialling) {
+                    this.#dialForWake(this.#session);
+                }
+
+                this.#native?.setStreaming(true);
+            }
         }
 
         if (this.#running && !this.#dormant) {
@@ -937,9 +952,22 @@ export class VoiceController implements VoiceControl {
             this.#setupConfig.alwaysOn = value;
         }
 
-        if (this.#running && this.#dormant && !value) {
-            log("controller", "always-on disabled while asleep; connecting now");
-            this.wake();
+        this.#session?.setWakeAvailable(value);
+
+        if (this.#running && !value) {
+            if (this.#dormant) {
+                log("controller", "always-on disabled while asleep; connecting now");
+                this.wake();
+            } else if (this.#session && (this.#session.state === "sleeping" || !this.#session.streaming)) {
+                log("controller", "always-on disabled while sleeping; opening mic now");
+                this.#session.setStreaming(true);
+
+                if (!this.#session.dialling) {
+                    this.#dialForWake(this.#session);
+                }
+
+                this.#native?.setStreaming(true);
+            }
         }
 
         this.#onConfigChange?.(this.#config);
@@ -1057,6 +1085,7 @@ export class VoiceController implements VoiceControl {
             },
             flushWakeAudio: () => this.#flushWakeAudio(),
             isDormant: () => this.#dormant,
+            isWakePending: () => this.#wakePending,
             renderStatus: (force) => this.#renderStatus(force),
             onError: (message) => {
                 this.#lastError = message;

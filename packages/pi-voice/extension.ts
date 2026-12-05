@@ -87,8 +87,9 @@ function riskOf(toolName: string, input: unknown): string | undefined {
             // This summary is handed to the voice model with "ask the user to allow or
             // deny" — the model reads it back out loud and the whole prompt goes to
             // Gemini. A command line carrying a token was therefore transmitted and
-            // spoken; redact before it leaves the process.
-            return `${rule.label}: ${redactSecrets(command.slice(0, 160))}`;
+            // spoken; redact before slicing so a token crossing index 160 cannot leak
+            // unredacted.
+            return `${rule.label}: ${redactSecrets(command).slice(0, 160)}`;
         }
     }
 

@@ -27,7 +27,7 @@ import { VoiceBusyError, VoiceController } from "../controller.ts";
 import type { VoiceControllerOptions } from "../controller.ts";
 import { LiveSession, MAX_RECONNECT_ATTEMPTS } from "../live/session.ts";
 import type { VoiceAnswerResult } from "../question.ts";
-import { DEFAULT_VOICE_CONFIG, patchVoiceConfig } from "../config.ts";
+import { DEFAULT_VOICE_CONFIG, loadVoiceConfig, patchVoiceConfig } from "../config.ts";
 import type { VoiceConfig } from "../config.ts";
 import { clearTakeoverRequest, lockPath, readLock, releaseLock } from "../lock.ts";
 import voiceExtension from "../extension.ts";
@@ -2183,6 +2183,27 @@ ok("a settings change plus an explicit restart coalesce into one cycle");
 ext.pi.emit("session_shutdown", { reason: "quit" });
 await until(() => readLock(cwd) === undefined, "extension: shutdown released the lock");
 ok("session_shutdown stops voice and releases the lock");
+
+// Runtime alwaysOn toggle ON -> OFF must sync LiveSession.wakeAvailable so a
+// subsequent 1008 "Session closed" reconnects rather than parking forever in
+// "sleeping" without a socket.
+const toggled = makeController(makePi().api, makeCtx(), makeConfig({ alwaysOn: true, connectOnWake: false }));
+const toggledStart = live.connections.length;
+
+await toggled.start();
+await until(() => Boolean(live.connections[toggledStart]?.setup), "toggled: initial setup");
+toggled.setAlwaysOn(false);
+live.closeConnection(live.connections[toggledStart]!, 1008, "Session closed");
+await until(() => live.connections.length > toggledStart + 1, "toggled off: reconnects on 1008 instead of parking");
+await until(() => toggled.liveState === "live", "toggled off: back to live");
+ok("toggling alwaysOn off at runtime keeps LiveSession reconnecting on 1008");
+await toggled.stop();
+
+// /voice voice-name canonicalizes casing for TUI dropdown matching.
+await voiceCommand("voice-name aoede", extCtx);
+const persistedCfg = loadVoiceConfig();
+assert.equal(persistedCfg.voice, "Aoede", "/voice voice-name stores canonical case");
+ok("/voice voice-name canonicalizes prebuilt voice casing");
 
 await live.close();
 rmSync(sandbox, { recursive: true, force: true });

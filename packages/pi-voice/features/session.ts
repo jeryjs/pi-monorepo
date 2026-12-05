@@ -56,6 +56,8 @@ export interface SessionWiringContext {
     flushWakeAudio: () => void;
     /** Is the controller asleep? */
     isDormant: () => boolean;
+    /** Did the user speak the wake phrase while dormant? */
+    isWakePending?: () => boolean;
     /** Re-render the status bar. */
     renderStatus: (force?: boolean) => void;
     /** Record the last stream error (shown by /voice status). */
@@ -155,8 +157,10 @@ export function wireSession(session: LiveSession, ctx: SessionWiringContext): vo
 
     session.on("state", (state) => {
         // `sleeping` counts too: the session was built with startSleeping, so a
-        // socket opened while gated reports setup-complete as sleeping.
-        if (ctx.isDormant() && (state === "live" || state === "sleeping")) {
+        // socket opened while gated reports setup-complete as sleeping. Only flush
+        // and open the mic when a wake phrase actually asked for it; a background
+        // reconnect while idle-sleeping or dormant must stay quiet.
+        if (ctx.isDormant() && (ctx.isWakePending?.() ?? true) && (state === "live" || state === "sleeping")) {
             ctx.flushWakeAudio();
         }
 
@@ -221,9 +225,13 @@ export function wireSession(session: LiveSession, ctx: SessionWiringContext): vo
             return;
         }
 
-        // Whatever killed the session, do not leave the voice unusable: arm the
-        // wake path so the phrase can bring it back without a restart.
-        ctx.armDormant(error.message);
+        // Only park when the session is actually dead/fatal: a transient socket
+        // error is followed by "close" -> reconnect, and arming dormant here used
+        // to make that background reconnect wake a sleeping session without the
+        // wake phrase.
+        if (session.fatal || session.state === "error") {
+            ctx.armDormant(error.message);
+        }
         ctx.tellUser(error.message, "error");
     });
 }

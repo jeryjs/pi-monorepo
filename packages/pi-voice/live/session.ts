@@ -277,11 +277,18 @@ export class LiveSession extends Emitter<LiveSessionEvents> {
     #fatal = false;
 
     readonly #options: LiveSessionOptions;
+    #wakeAvailable: boolean;
 
     constructor(options: LiveSessionOptions) {
         super();
         this.#options = options;
         this.#streaming = !options.startSleeping;
+        this.#wakeAvailable = Boolean(options.wakeAvailable);
+    }
+
+    /** Keep wake-word availability in sync when `alwaysOn` changes at runtime. */
+    setWakeAvailable(available: boolean): void {
+        this.#wakeAvailable = available;
     }
 
     private get options(): LiveSessionOptions {
@@ -381,7 +388,22 @@ export class LiveSession extends Emitter<LiveSessionEvents> {
                 // 300 ms. Drop the reference too, or connect() refuses to dial and
                 // the session stays wedged in "connecting".
                 this.#ws = undefined;
-                void this.#closeSocket(socket, 1011, "setup timeout");
+                this.#setupComplete = false;
+                const closing = this.#closeSocket(socket, 1011, "setup timeout");
+                this.#closing = closing;
+
+                void closing.then((observed) => {
+                    if (this.#closing === closing) {
+                        this.#closing = undefined;
+                    }
+
+                    // If the hung socket never emitted "close", its close listener
+                    // never ran, so schedule the reconnect here instead of leaving
+                    // non-wake sessions stranded in "error".
+                    if (!observed && generation === this.#generation && !this.#closedByUser) {
+                        this.#scheduleReconnect(1011, "setup timeout");
+                    }
+                });
             }, LiveSession.SETUP_TIMEOUT_MS);
             (this.#setupTimer as { unref?: () => void }).unref?.();
 
@@ -770,7 +792,7 @@ export class LiveSession extends Emitter<LiveSessionEvents> {
      * fail. Without this the cap was a dead end for the default no-wake setup.
      */
     #stopRetrying(code: number | undefined, reason: string | undefined): void {
-        if (this.options.wakeAvailable) {
+        if (this.#wakeAvailable) {
             this.#park(code, reason);
         } else {
             this.#terminate(code, reason);
@@ -879,7 +901,7 @@ export class LiveSession extends Emitter<LiveSessionEvents> {
         // A dormant close is the server telling us the session is over, not a retry
         // that should be counted against the budget — but only a session with a wake
         // phrase can be brought back that way. Without one it must retry as before.
-        if (this.options.wakeAvailable && isDormantClose(code, reason)) {
+        if (this.#wakeAvailable && isDormantClose(code, reason)) {
             this.#park(code, reason);
 
             return;

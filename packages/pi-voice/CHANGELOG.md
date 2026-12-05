@@ -1,5 +1,43 @@
 # Changelog
 
+## [Unreleased]
+
+### Fixed
+
+- **Runtime `alwaysOn` toggles now reach `LiveSession`.** `wakeAvailable` was
+  captured once at construction, so turning always-on off left the session
+  parking into `sleeping` (no socket, no reconnect) on the next server close, and
+  turning it on spun up retries instead of parking. `setWakeAvailable()` is now
+  called from `updateConfig()` and `setAlwaysOn()`, and a session parked in
+  `sleeping` without a wake phrase is opened instead of left deaf.
+- **Transient socket errors no longer wake a dormant session.** A socket `error`
+  armed dormant while `LiveSession` still reconnected, and the following `state`
+  transition flushed buffered audio and opened the mic without the wake phrase.
+  Dormant is now armed only for fatal/terminal errors, and the flush is gated on
+  a pending wake.
+- **Setup timeout schedules a reconnect.** A socket that hung before
+  `setupComplete` and never emitted `close` left non-wake sessions in `error`
+  forever; the timeout now retries when the close is not observed.
+- `StatusBar.micSilent` reported silence after ~100 ms instead of 8 s because the
+  baseline was epoch 0; the timer now starts at the first captured frame.
+- `riskOf()` redacts secrets before clipping the command to 160 chars, so a token
+  crossing that boundary cannot be transmitted or spoken unredacted.
+- `clearPersistedHandle()` now takes the state-file lock, `savePersistedHandle()`
+  re-checks `seq` inside the lock and retries a fresh `EEXIST` instead of
+  dropping the write.
+- The wake pre-roll is echo-cancelled in lockstep with the reference clock, so
+  `#emitWake()` no longer pushes an 8000-sample tail through the 5504-sample AEC
+  ring buffer.
+- The `ffplay` respawn timer is tracked/cleared on `stop()`/respawn/`error`, and
+  an `error` before any `exit` no longer leaves `#player` stale.
+- ASR wake hits are labelled `asr:` rather than `sherpa:` in `/voice status`.
+- `/voice voice-name` canonicalizes the casing of a prebuilt voice, so the TUI
+  dropdown matches it.
+- `saveVoiceConfig()` uses a random temp suffix instead of `Date.now()`, so two
+  writes in the same millisecond cannot collide on `wx`.
+- The half-duplex barge-in test waits on frame arrival instead of polling, and
+  `voice-micSilent` asserts the real 8 s threshold rather than a vacuous type.
+
 ## [0.9.6] - 2026-12-04
 
 ### Fixed

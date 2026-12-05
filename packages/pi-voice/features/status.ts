@@ -49,7 +49,7 @@ export class StatusBar {
             this.#levels.shift();
         }
 
-        if (level > SILENCE_LEVEL) {
+        if (this.#lastLevelAt === 0 || level > SILENCE_LEVEL) {
             this.#lastLevelAt = Date.now();
         }
 

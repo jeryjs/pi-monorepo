@@ -179,6 +179,10 @@ await test("a half-duplex barge-in forwards the frames it held", async () => {
     }
 
     const micFrames: Uint8Array[] = [];
+    let onThreeFrames: (() => void) | undefined;
+    const threeFrames = new Promise<void>((resolve) => {
+        onThreeFrames = resolve;
+    });
 
     process.env.FAKE_FRAMES = "40";
     process.env.FAKE_FRAME_MS = "20";
@@ -191,7 +195,13 @@ await test("a half-duplex barge-in forwards the frames it held", async () => {
 
     const transport = new NativeTransport({
         config: config({ nativeAec: "half-duplex" }),
-        onMic: (bytes) => micFrames.push(bytes),
+        onMic: (bytes) => {
+            micFrames.push(bytes);
+
+            if (micFrames.length >= 3) {
+                onThreeFrames?.();
+            }
+        },
         onWake: () => {},
     });
 
@@ -202,11 +212,10 @@ await test("a half-duplex barge-in forwards the frames it held", async () => {
         // to cover the frames, so the half-duplex branch is taken.
         transport.play(new Uint8Array(24_000));
 
-        const deadline = Date.now() + 4000;
-
-        while (Date.now() < deadline && micFrames.length < 3) {
-            await new Promise((resolve) => setTimeout(resolve, 50));
-        }
+        await Promise.race([
+            threeFrames,
+            new Promise<void>((resolve) => setTimeout(resolve, 4000)),
+        ]);
 
         // At most three: the two the gate held plus the one that fired. Without
         // the gate the count runs past that, because nothing is held back.

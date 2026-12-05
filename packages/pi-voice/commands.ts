@@ -306,13 +306,16 @@ export function registerVoiceCommands(pi: ExtensionAPI, runtime: VoiceRuntime): 
 
                     // The name goes straight into the setup frame: a typo used to survive
                     // until the server closed the socket with a validation error.
-                    if (!PREBUILT_VOICES.some((voice) => voice.toLowerCase() === value.toLowerCase())) {
+                    // Canonicalize casing so exact lookups in the TUI dropdown match.
+                    const canonical = PREBUILT_VOICES.find((voice) => voice.toLowerCase() === value.toLowerCase());
+
+                    if (!canonical) {
                         say(ctx, `unknown voice "${value}" — prebuilt: ${PREBUILT_VOICES.join(", ")}`, "warning");
                         return;
                     }
 
-                    runtime.patch({ voice: value });
-                    say(ctx, `voice name set to ${value}. Restart to apply.`, "info");
+                    runtime.patch({ voice: canonical });
+                    say(ctx, `voice name set to ${canonical}. Restart to apply.`, "info");
                     return;
 
                 case "autonomy": {

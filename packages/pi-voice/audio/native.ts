@@ -573,6 +573,7 @@ export class NativeTransport implements AudioSink {
     #playerSpawnedAt = 0;
     /** Set once the ladder is exhausted; only a healthy player clears it. */
     #playerExhausted = false;
+    #playerTimer: ReturnType<typeof setTimeout> | undefined;
     #carry = Buffer.alloc(0);
     #captureAttempts = 0;
     #captureTimer: ReturnType<typeof setTimeout> | undefined;
@@ -799,6 +800,11 @@ export class NativeTransport implements AudioSink {
             this.#captureTimer = undefined;
         }
 
+        if (this.#playerTimer) {
+            clearTimeout(this.#playerTimer);
+            this.#playerTimer = undefined;
+        }
+
         const children = [this.#capture, this.#player].filter((child): child is NonNullable<typeof child> => Boolean(child));
 
         this.#capture = undefined;
@@ -991,6 +997,11 @@ export class NativeTransport implements AudioSink {
             return;
         }
 
+        if (this.#playerTimer) {
+            clearTimeout(this.#playerTimer);
+            this.#playerTimer = undefined;
+        }
+
         // A fresh player has nothing queued, so the previous reference timeline is
         // void even if the old child had not been flushed first.
         this.#resetReference();
@@ -1007,7 +1018,10 @@ export class NativeTransport implements AudioSink {
         this.#playerSpawnedAt = Date.now();
         crashTrail("ffplay spawned");
 
-        child.on("error", (error) => this.#error(`ffplay: ${error.message}`));
+        child.on("error", (error) => {
+            this.#error(`ffplay: ${error.message}`);
+            this.#schedulePlayerRespawn(child);
+        });
 
         // The player's stdin is the one stream nothing listened to, and an EPIPE on
         // it is fatal for the whole Pi process: it surfaces as an uncaught error with
@@ -1059,54 +1073,64 @@ export class NativeTransport implements AudioSink {
         });
         child.on("exit", (code) => {
             log("native", "ffplay exited", code);
-
-            if (this.#player !== child) {
-                return;
-            }
-
-            this.#player = undefined;
-
-            // Respawn whenever it was healthy for a while. Requiring a non-zero exit
-            // meant a clean exit (a device disappearing, a pipe closed by the OS) left
-            // the session with no player at all: play() returned early forever, so the
-            // model went silent with no error anywhere.
-            // Respawn on a ladder, not only when the player lived for a second: a
-            // missing binary or a rejected option kills it immediately, and the old
-            // guard then left the session silent forever (AUDIO-009).
-            if (!this.#started) {
-                return;
-            }
-
-            // A player that stayed up long enough to be healthy starts a fresh
-            // ladder; one that died at once keeps consuming it.
-            if (Date.now() - this.#playerSpawnedAt >= NativeTransport.PLAYER_HEALTHY_MS) {
-                this.#playerAttempts = 0;
-                this.#playerExhausted = false;
-            }
-
-            // Only a session that is still running counts the attempt: an exit
-            // that arrives after stop() must not consume the ladder.
-            const next = playerRespawn(this.#playerAttempts, NativeTransport.PLAYER_ATTEMPTS);
-
-            if (next.error) {
-                // Latch it: without this, any later flush() would spawn a fresh
-                // player and the "cap" would never actually hold.
-                this.#playerExhausted = true;
-                this.#error("ffplay could not be restarted; check ffplayPath in /voice → Audio");
-
-                return;
-            }
-
-            this.#playerAttempts = next.attempt;
-
-            setTimeout(() => {
-                if (this.#started && !this.#player) {
-                    this.#spawnPlayer();
-                }
-            }, next.delayMs);
+            this.#schedulePlayerRespawn(child);
         });
 
         this.#player = child;
+    }
+
+    #schedulePlayerRespawn(child: ChildProcess): void {
+        if (this.#player !== child) {
+            return;
+        }
+
+        this.#player = undefined;
+
+        // Respawn whenever it was healthy for a while. Requiring a non-zero exit
+        // meant a clean exit (a device disappearing, a pipe closed by the OS) left
+        // the session with no player at all: play() returned early forever, so the
+        // model went silent with no error anywhere.
+        // Respawn on a ladder, not only when the player lived for a second: a
+        // missing binary or a rejected option kills it immediately, and the old
+        // guard then left the session silent forever (AUDIO-009).
+        if (!this.#started) {
+            return;
+        }
+
+        // A player that stayed up long enough to be healthy starts a fresh
+        // ladder; one that died at once keeps consuming it.
+        if (Date.now() - this.#playerSpawnedAt >= NativeTransport.PLAYER_HEALTHY_MS) {
+            this.#playerAttempts = 0;
+            this.#playerExhausted = false;
+        }
+
+        // Only a session that is still running counts the attempt: an exit
+        // that arrives after stop() must not consume the ladder.
+        const next = playerRespawn(this.#playerAttempts, NativeTransport.PLAYER_ATTEMPTS);
+
+        if (next.error) {
+            // Latch it: without this, any later flush() would spawn a fresh
+            // player and the "cap" would never actually hold.
+            this.#playerExhausted = true;
+            this.#error("ffplay could not be restarted; check ffplayPath in /voice → Audio");
+
+            return;
+        }
+
+        this.#playerAttempts = next.attempt;
+
+        if (this.#playerTimer) {
+            clearTimeout(this.#playerTimer);
+        }
+
+        this.#playerTimer = setTimeout(() => {
+            this.#playerTimer = undefined;
+
+            if (this.#started && !this.#player) {
+                this.#spawnPlayer();
+            }
+        }, next.delayMs);
+        (this.#playerTimer as { unref?: () => void }).unref?.();
     }
 
     #spawnCapture(): void {
@@ -1262,28 +1286,27 @@ export class NativeTransport implements AudioSink {
         const bargeThreshold = 0.05;
 
         if (!this.#streaming) {
-            // Sleep: keep a pre-roll and look for the wake phrase.
-            this.#preRoll.push(rawFloat);
+            // Never detect a wake through our own playback. With AEC the echo is
+            // cancelled first, so a real "hey pi" spoken over the goodbye still lands;
+            // with AEC off there is no way to tell the two apart, so stay deaf until the
+            // speakers are quiet rather than open a session on our own voice.
+            if (this.playing && !this.#aec) {
+                this.#preRoll.push(rawFloat);
+
+                return;
+            }
+
+            // Cancel frame-by-frame in lockstep with `#ref.advance()` and store the
+            // clean frame in `#preRoll`, rather than running an 8000-sample tail
+            // through the 5504-sample AEC ring buffer on wake.
+            const detect = this.playing && this.#aec ? this.#aec.process(rawFloat) : rawFloat;
+            this.#preRoll.push(detect);
 
             // Settle window: see setStreaming(false). The tail of the utterance that put
             // us to sleep must not be decoded as the phrase, and the goodbye must not
             // wake the session it is closing.
             if (Date.now() < this.#wakeCooldownUntil) {
                 return;
-            }
-
-            // Never detect a wake through our own playback. With AEC the echo is
-            // cancelled first, so a real "hey pi" spoken over the goodbye still lands;
-            // with AEC off there is no way to tell the two apart, so stay deaf until the
-            // speakers are quiet rather than open a session on our own voice.
-            let detect = rawFloat;
-
-            if (this.playing) {
-                if (!this.#aec) {
-                    return;
-                }
-
-                detect = this.#aec.process(rawFloat);
             }
 
             let wakeRms = rms;
@@ -1316,13 +1339,13 @@ export class NativeTransport implements AudioSink {
             }
 
             if (this.#asr && !this.#asr.failed) {
-                this.#asr.feed(detect, (keyword) => this.#onKeyword(keyword));
+                this.#asr.feed(detect, (keyword) => this.#onKeyword(keyword, "asr"));
 
                 return;
             }
 
             if (this.#kws && !this.#kws.failed) {
-                this.#kws.feed(detect, (keyword) => this.#onKeyword(keyword));
+                this.#kws.feed(detect, (keyword) => this.#onKeyword(keyword, "sherpa"));
 
                 return;
             }
@@ -1398,7 +1421,7 @@ export class NativeTransport implements AudioSink {
         return new Uint8Array(frame);
     }
 
-    #onKeyword(keyword: string): void {
+    #onKeyword(keyword: string, engine: "asr" | "sherpa" = "sherpa"): void {
         if (this.#streaming) {
             return;
         }
@@ -1410,7 +1433,7 @@ export class NativeTransport implements AudioSink {
         }
 
         this.#lastKeywordAt = now;
-        this.#emitWake(`sherpa:${keyword}`);
+        this.#emitWake(`${engine}:${keyword}`);
     }
 
     /** Replay the phrase (and a little before it) so the model hears the request. */
@@ -1420,9 +1443,7 @@ export class NativeTransport implements AudioSink {
         this.options.onWake(source);
 
         if (pre.length > 0) {
-            const aec = this.#aec;
-            const outgoing = aec && this.playing ? aec.process(pre) : pre;
-            this.options.onMic(float32ToPcm16(outgoing));
+            this.options.onMic(float32ToPcm16(pre));
         }
     }
 

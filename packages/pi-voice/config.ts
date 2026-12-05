@@ -4,6 +4,7 @@
  * is easy to hand-edit. Unknown/garbage values fall back to defaults.
  */
 
+import { randomBytes } from "node:crypto";
 import { mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
@@ -312,7 +313,7 @@ export function saveVoiceConfig(config: VoiceConfig, path = voiceConfigPath()): 
     // Unique temp name: `/voice key <secret>` and a TUI edit could otherwise share one
     // `path.tmp` and rename a half-written file over the good one. `wx` then claims the
     // name so a concurrent writer cannot take it either.
-    const temporary = `${path}.${process.pid}.${Date.now().toString(36)}.tmp`;
+    const temporary = `${path}.${process.pid}.${randomBytes(4).toString("hex")}.tmp`;
 
     try {
         writeFileSync(temporary, `${JSON.stringify(data, null, 2)}\n`, { encoding: "utf8", mode: 0o600, flag: "wx" });
