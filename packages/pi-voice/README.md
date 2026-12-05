@@ -658,7 +658,7 @@ function calling incl. `behavior: NON_BLOCKING` for async tools · `voiceActivit
 
 ## Version
 
-Current: **0.9.6** — pre-1.0 while the Gemini Live API is in preview. See
+Current: **0.9.7** — pre-1.0 while the Gemini Live API is in preview. See
 [CHANGELOG.md](CHANGELOG.md) for the history and the versioning policy.
 
 ## Layout
