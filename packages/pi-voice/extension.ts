@@ -347,6 +347,10 @@ export default function voiceExtension(
             } catch (error) {
                 warn("extension", `restart after a settings change failed: ${String(error)}`);
                 notify("error", `Voice did not restart: ${String(error)}. Run /voice restart.`);
+                // Rethrow: callers awaited this to know whether the restart worked.
+                // Swallowing it printed "Voice did not restart" and then
+                // "voice restarted" from the command that was waiting.
+                throw error;
             } finally {
                 restartPromise = undefined;
             }
@@ -406,7 +410,9 @@ export default function voiceExtension(
         // That result used to be discarded, so those settings silently did nothing
         // until the next manual restart.
         if (result?.restart && controller?.running) {
-            void queueRestart("transport settings changed");
+            // queueRestart rethrows so an awaiting caller learns the restart failed;
+            // this caller is fire-and-forget, so it has to absorb it deliberately.
+            void queueRestart("transport settings changed").catch(() => {});
         }
 
         return config;

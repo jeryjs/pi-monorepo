@@ -355,7 +355,7 @@ function makeWiring(session: FakeSession) {
         saveHandle: (handle: string) => calls.push(`handle:${handle}`),
         lastPersistAt: () => 0,
         setLastPersistAt: (at: number) => calls.push(`persistAt:${at}`),
-        pi: () => ({ appendEntry: () => {} }) as never,
+        pi: () => ({ appendEntry: (_type: string, payload: unknown) => calls.push(`entry:${JSON.stringify(payload)}`) }) as never,
         cwd: () => "/work",
         setAwaitingReply: (until: number) => calls.push(`awaiting:${until}`),
     };
@@ -378,13 +378,16 @@ test("a socket audio frame starts the turn and counts as voice", () => {
 
 test("a muted socket drops audio frames", () => {
     const session = new FakeSession();
-    const { ctx, notices } = makeWiring(session);
+    const { ctx, calls, notices } = makeWiring(session);
 
     wireSession(session as never, ctx as never);
     notices.isMuted = true;
     session.emit("audio", new Uint8Array(64));
 
+    // Assert what did NOT happen: the old form only re-read the flag it had just
+    // set, so deleting the mute guard still passed.
     assert.equal(notices.isMuted, true);
+    assert.deepEqual(calls, [], "a muted frame is neither played nor counted");
 });
 
 test("a turn ending releases the notice queue", () => {
@@ -421,6 +424,12 @@ test("a handle rejection clears the persisted state", () => {
     session.emit("handleInvalid");
 
     assert.ok(calls.some((call) => call.startsWith("tell:")), "the user is told");
+    // The persisted entry has to be rewritten without a handle, or the next
+    // connect resumes the one the server just rejected.
+    const entry = calls.find((call) => call.startsWith("entry:"));
+
+    assert.ok(entry, "the persisted state is rewritten");
+    assert.equal(JSON.parse(entry!.slice(6)).handle, undefined, "the rejected handle is dropped");
 });
 
 // ---------------------------------------------------------------------------

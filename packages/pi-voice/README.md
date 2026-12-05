@@ -38,10 +38,9 @@ work is needed. It is not a second coding agent — it is the go-between.
 
 1. `/voice mic 3` — does the microphone deliver signal at all? `DIGITAL SILENCE`
    means Windows privacy/mute, not the detector.
-2. The lab in `C:/tmp/pv-kws-demo` (`node lab.mjs`) — record six takes, press
-   *Analyze*: it reports, per take, the peak/RMS, whether the level is clipping, the
-   **lowest threshold at which that take fires** (or `never`), and what a general ASR
-   hears in it.
+2. `/voice mic 3` again with the intended `wakeEngine` set — the verdict names
+   whether the level is clipping, silent, or too quiet for the wake threshold.
+   A `never` at every threshold is not a tuning problem.
 3. `never` at every threshold is not a tuning problem. Switch engines:
    `/voice asr` installs the recognizer and sets `wakeEngine: "asr"`; the phrase is
    matched as words, so it tolerates accents and delivery in a way acoustic keyword
@@ -225,7 +224,8 @@ harmless, and now not requested by default. The published `sherpa-onnx-node`
 package ships `onnxruntime.dll` and `onnxruntime_providers_shared.dll` but no
 `DirectML.dll`, so any accelerator name makes sherpa print that line once per
 onnx session (encoder, decoder, joiner) and use the CPU anyway. `sherpaProvider`
-defaults to `cpu`; set an accelerator only with a self-built sherpa runtime.
+defaults to `auto` (which means `cpu`); set an accelerator only with a
+self-built sherpa runtime.
 
 **Every native log line appears twice** — fixed: the transport logged through its
 own `log()` *and* the controller's `onLog`, which both wrote the same prefixed
@@ -286,10 +286,9 @@ keeps you audible.
 **Wake word never fires in native mode** — run `/voice sherpa` (or pick
 `wakeEngine = sherpa` in `/voice`) to install the offline spotter; that is what
 makes the wake word phrase-specific. Without it, the energy fallback needs the
-room noise floor to be measured first: it logs
-`native wake: energy floor ... threshold ... level ...` every five seconds in
-`native wake (...): level ... floor ... threshold ...` every five seconds in
-debug mode, and if `level` stays below `threshold` while you speak, raise the mic
+room noise floor to be measured first: in debug mode it logs
+`native wake (...): level ... floor ... threshold ...` every five seconds, and if
+`level` stays below `threshold` while you speak, raise the mic
 gain (Windows: Sound settings → Input → device properties). Turn `debug` on to
 see those numbers while you tune `wakeSensitivity` — with it off, nothing is
 written to the console at all (`/voice status` keeps the last warnings and shows
@@ -560,7 +559,7 @@ voice({ action: "listen" | "sleep" | "status" | "always_on", enabled?: boolean }
 Saying you are done (“that's all”, “we can stop”, “goodnight”, “stop listening”)
 makes the model give one short goodbye and call `voice_sleep`, which mutes the mic
 until the wake phrase brings it back. Pi itself keeps working. `/voice status` and the
-`pi_voice` tool report `mic: muted` for as long as that lasts, because the socket
+`voice` tool report `mic: muted` for as long as that lasts, because the socket
 staying open made them claim the model could still hear you.
 
 ### Barge-in
@@ -568,8 +567,8 @@ staying open made them claim the model could still hear you.
 `bargeIn` is **on**: speech interrupts the model. That needs echo control — an
 NLMS acoustic echo canceller runs in front of the mic (full duplex, double-talk
 aware). If the model still gets cut off on speakers, turn barge-in off in
-`/voice`: the transport then goes half-duplex while it speaks and playback
-prebuffers ~90 ms.
+`/voice`: set `nativeAec` to `half-duplex` and the transport mutes the mic while
+it speaks. (`bargeIn` and `nativeAec` are separate settings.)
 
 ## Autonomy and approvals
 
@@ -602,8 +601,10 @@ Setup details, like the resumption handle and the workspace lock, live in
   and are rejected under automatic VAD. The session (and its context) stays alive.
 - **Start asleep**: with `connectOnWake` (default) there is no session at all
   until the wake phrase, so an idle day costs nothing and holds no context.
-- **No transcript seeding**: the model pulls context via `pi_status` /
-  `pi_recent`, which is cheaper than streaming Pi's history.
+- **Transcript seeding**: on connect — including after `/resume`, `/switch` or
+  `/tree` — the bridge seeds itself from Pi's own transcript, so "what has the
+  agent done?" is answerable immediately. The model can also pull live context
+  via `pi_status` / `pi_recent`.
 - **Low latency**: raw PCM passthrough (no re-encode), 20 ms frames, VAD tuned
   for fast turn ends, `responseModalities: ["AUDIO"]`, thinking off by default.
 
@@ -614,8 +615,7 @@ sensitivities) · `activityHandling` (barge-in) · `turnCoverage` ·
 `inputAudioTranscription` + custom vocabulary · `outputAudioTranscription` ·
 `proactivity` (proactive audio/video) · affective dialog · thinking level/budget ·
 Google Search grounding (**billed projects only** — auto-dropped otherwise) ·
-function calling incl. `behavior: NON_BLOCKING` and `INTERRUPT`/`WHEN_IDLE`/`SILENT`
-scheduling · `voiceActivity` / `interactionStatus` signals · usage metadata · GoAway.
+function calling incl. `behavior: NON_BLOCKING` for async tools · `voiceActivity` / `interactionStatus` signals · usage metadata · GoAway.
 
 ## Security
 
@@ -650,7 +650,7 @@ scheduling · `voiceActivity` / `interactionStatus` signals · usage metadata ·
   random ownership token, and is created exclusively so two processes starting at
   the same instant cannot both win. A second Pi process in the same project
   refuses to start a duplicate and points at the running instance instead. Locks
-  are advisory: a lock held by a dead PID (or older than 12 hours, in case the PID
+  are advisory: a lock held by a dead PID (or not refreshed within 30 s, in case the PID
   was reused) is taken over rather than blocking voice forever — the takeover goes
   through an exclusive claim file and is verified after writing, so two processes
   starting together against the *same stale lock* cannot both end up believing
@@ -658,7 +658,7 @@ scheduling · `voiceActivity` / `interactionStatus` signals · usage metadata ·
 
 ## Version
 
-Current: **0.9.3** — pre-1.0 while the Gemini Live API is in preview. See
+Current: **0.9.5** — pre-1.0 while the Gemini Live API is in preview. See
 [CHANGELOG.md](CHANGELOG.md) for the history and the versioning policy.
 
 ## Layout
@@ -676,7 +676,7 @@ test/                     smoke + lifecycle + installer suites
 ## Tests
 
 ```bash
-npm test   # smoke (131) + lifecycle (71) + process (6) + crashlog (4) + sherpa (13) + features (24) + fakebin (4)
+npm test   # smoke (132) + lifecycle (73) + process (6) + crashlog (4) + sherpa (13) + features (26) + fakebin (4)
 npm run typecheck   # tsc --noEmit (manual check, not enforced by anything yet)
 ```
 

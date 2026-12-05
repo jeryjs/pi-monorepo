@@ -1401,15 +1401,16 @@ test("nothing reaches stderr with debug off, including warnings", () => {
 
 test("PI_VOICE_DEBUG=false / 0 / off do not enable logging", () => {
     // Boolean("false") === true was the bug that leaked log lines into the editor.
+    // Call the real parser: the old form re-implemented the rule inline, so
+    // reverting envDebug() to Boolean(...) still passed.
     for (const value of ["false", "0", "off", "no", "", " none "]) {
         process.env.PI_VOICE_DEBUG = value;
-        // The module reads the env once at import; assert the parser's rule instead.
-        const enabled = !(!value.trim() || ["0", "false", "off", "no", "none"].includes(value.trim().toLowerCase()));
-        assert.equal(enabled, false, `PI_VOICE_DEBUG=${JSON.stringify(value)} must stay quiet`);
+
+        assert.equal(debugFromEnv(), false, `PI_VOICE_DEBUG=${JSON.stringify(value)} must stay quiet`);
     }
 
     process.env.PI_VOICE_DEBUG = "1";
-    assert.equal(Boolean("1"), true, "explicit 1 still enables it");
+    assert.equal(debugFromEnv(), true, "explicit 1 still enables it");
     delete process.env.PI_VOICE_DEBUG;
 });
 

@@ -1,5 +1,35 @@
 # Changelog
 
+## [0.9.6] - 2026-12-04
+
+### Fixed
+
+- **Audio output was dead.** The `features/session` refactor changed
+  `session.on("audio", (bytes) => ...)` to a handler that ignored the payload and
+  left `noteAudioOut` empty, so model PCM never reached `play()`. The mic
+  streamed, tools ran, `ffplay` was spawned, and nothing was audible. Restored,
+  with a test that asserts the sink (mutation-verified).
+- A persistence failure can no longer abort teardown: `savePersistedHandle()`
+  created its lock outside any `try/catch`, so `ENOENT`/`EEXIST`/`EACCES` threw
+  before the transport, socket and workspace lock were released. It now creates
+  the parent directory, breaks a stale lock, and never throws.
+- `ffplay` is spawned after the wake-engine awaits, so an early exit during
+  startup can no longer leave `#player` undefined for the whole session.
+- A setup timeout closes with a retryable code and releases `#ws`, and
+  `#fail()` clears the setup timer and `setupComplete`; a reconnect after an
+  idle-gated error re-opens the capture process too.
+- `requestTakeover()` no longer unlinks a rival's request when the inode does
+  not match.
+- `queueRestart` rethrows, so a failed `/voice restart` no longer reports
+  "voice restarted" after an error notification.
+
+### Corrected
+
+- README: version, check counts, the stale-lock threshold (30 s heartbeat, not
+  12 h), transcript seeding, the `bargeIn`/`nativeAec` relationship, the
+  removed `INTERRUPT`/`WHEN_IDLE`/`SILENT` claim, `sherpaProvider` default, the
+  tool name, a dead lab path, and a duplicated log line.
+
 ## [0.9.5] - 2026-12-04
 
 ### Added
