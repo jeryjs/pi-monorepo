@@ -344,6 +344,7 @@ function makeWiring(session: FakeSession) {
         degradeSetup: () => ({ searchGrounding: true }),
         noteVoice: () => calls.push("voice"),
         noteAudioOut: () => calls.push("audio"),
+        playAudio: (bytes: Uint8Array) => calls.push(`play:${bytes.length}`),
         notices,
         flushWakeAudio: () => calls.push("flush"),
         isDormant: () => false,
@@ -369,7 +370,10 @@ test("a socket audio frame starts the turn and counts as voice", () => {
     wireSession(session as never, ctx as never);
     session.emit("audio", new Uint8Array(64));
 
-    assert.deepEqual(calls, ["audio", "voice"], "the turn opens and the user is heard");
+    // playAudio is asserted, not just the bookkeeping: the refactor dropped the
+    // payload and the play() call, and a test that only checked "audio"/"voice"
+    // still passed with the speakers silent.
+    assert.deepEqual(calls, ["play:64", "audio", "voice"], "the frame is played, the turn opens, the user is heard");
 });
 
 test("a muted socket drops audio frames", () => {

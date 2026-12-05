@@ -571,7 +571,13 @@ export class VoiceController implements VoiceControl {
                 model: this.#config.model,
                 voice: this.#config.voice,
             });
-            this.#saveHandle(session.resumptionHandle);
+            // Wrapped: persistence runs before the transport, socket and lock are
+            // released, so a throw here must not abort the rest of the cleanup.
+            try {
+                this.#saveHandle(session.resumptionHandle);
+            } catch (error) {
+                log("controller", "could not persist the resumption handle", error);
+            }
         }
 
         // Resolves any pending approval instead of leaving a tool call hanging.
@@ -899,6 +905,10 @@ export class VoiceController implements VoiceControl {
         }
 
         session.setStreaming(true);
+        // The session is live again, so the capture process has to be too. Only
+        // the session was re-opened here, which left the mic muted while the
+        // status bar said "mic: open" after a transient error while idle-sleeping.
+        this.#native?.setStreaming(true);
 
         if (pending.length > 0) {
             log("controller", `flushing ${pending.length} buffered frame(s) from before setup`);
@@ -1035,8 +1045,8 @@ export class VoiceController implements VoiceControl {
             noteVoice: () => {
                 this.#lastVoiceAt = Date.now();
             },
-            noteAudioOut: () => {
-                },
+            noteAudioOut: () => {},
+            playAudio: (bytes) => this.#native?.play(bytes),
             notices: {
                 get isMuted() {
                     return notices.isMuted;

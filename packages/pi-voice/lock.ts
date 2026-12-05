@@ -448,13 +448,10 @@ export function requestTakeover(cwd: string): boolean {
 
         const landed = statSync(path);
 
+        // A mismatch means a rival won the rename: the pathname is theirs now.
+        // Unlinking it here deleted the winner's request, so neither process was
+        // handed voice and both timed out.
         if (landed.dev !== ourInode.dev || landed.ino !== ourInode.ino) {
-            try {
-                unlinkSync(path);
-            } catch {
-                // ignore
-            }
-
             return false;
         }
 

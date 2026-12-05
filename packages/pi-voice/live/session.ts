@@ -377,7 +377,11 @@ export class LiveSession extends Emitter<LiveSessionEvents> {
 
                 log("live", "setup timed out; dropping the socket");
                 this.emit("error", new Error("Live setup timed out"));
-                void this.#closeSocket(socket, 1000, "setup timeout");
+                // Not 1000: a clean close bypasses the backoff and re-dials every
+                // 300 ms. Drop the reference too, or connect() refuses to dial and
+                // the session stays wedged in "connecting".
+                this.#ws = undefined;
+                void this.#closeSocket(socket, 1011, "setup timeout");
             }, LiveSession.SETUP_TIMEOUT_MS);
             (this.#setupTimer as { unref?: () => void }).unref?.();
 
@@ -709,6 +713,13 @@ export class LiveSession extends Emitter<LiveSessionEvents> {
         // refuse to dial - it saw #ws and returned - so the scheduled reconnect
         // never opened a replacement and voice stayed "reconnecting" until a
         // manual /voice restart.
+        if (this.#setupTimer) {
+            clearTimeout(this.#setupTimer);
+            this.#setupTimer = undefined;
+        }
+
+        this.#setupComplete = false;
+
         const dead = this.#ws;
         this.#ws = undefined;
 

@@ -7,7 +7,7 @@
  */
 
 import { createHash, randomBytes } from "node:crypto";
-import { closeSync, mkdirSync, openSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
+import { closeSync, mkdirSync, openSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { agentDir } from "./keychain.ts";
 import { warn } from "./util.ts";
@@ -64,6 +64,9 @@ function readAll(): Record<string, PersistedVoiceState> {
         return {};
     }
 }
+
+/** A lock older than this belongs to a crashed writer and may be broken. */
+const LOCK_STALE_MS = 30_000;
 
 function writeAll(data: Record<string, PersistedVoiceState>): void {
     const path = statePath();
@@ -143,15 +146,52 @@ export function savePersistedHandle(cwd: string, state: Omit<PersistedVoiceState
     // Serialize the whole read-modify-write: the re-read narrowed the window but
     // did not close it, so two workspaces could still lose each other's entry
     // (STATE-001).
-    const guard = openSync(`${statePath()}.lock`, "wx");
+    //
+    // Never throws: this runs inside teardown, before the transport, socket and
+    // lock are released. A throw here used to abort the rest of the cleanup and
+    // leak ffmpeg/ffplay, leaving "device busy" on the next start.
+    const lock = `${statePath()}.lock`;
+
+    try {
+        mkdirSync(dirname(lock), { recursive: true });
+    } catch {
+        // A read-only agent directory must not break voice.
+        return;
+    }
+
+    let guard: number | undefined;
+
+    try {
+        guard = openSync(lock, "wx");
+    } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== "EEXIST") {
+            warn("persist", `could not lock ${lock}: ${String(error)}`);
+
+            return;
+        }
+
+        // A crashed writer leaves the lock behind. Break one older than the
+        // heartbeat window rather than giving up forever.
+        try {
+            if (Date.now() - statSync(lock).mtimeMs < LOCK_STALE_MS) {
+                return;
+            }
+
+            unlinkSync(lock);
+            guard = openSync(lock, "wx");
+        } catch {
+            return;
+        }
+    }
 
     try {
         data[key] = { ...state, cwd, updatedAt: new Date().toISOString() };
         writeAll({ ...readAll(), [key]: data[key] as PersistedVoiceState });
     } finally {
         closeSync(guard);
+
         try {
-            unlinkSync(`${statePath()}.lock`);
+            unlinkSync(lock);
         } catch {
             // already gone
         }

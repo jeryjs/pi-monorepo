@@ -37,6 +37,14 @@ export interface SessionWiringContext {
     noteVoice: () => void;
     /** The controller's "the model produced audio" timestamp. */
     noteAudioOut: () => void;
+    /**
+     * Hand model PCM to the speakers.
+     *
+     * This used to be `this.#native?.play(bytes)` inline. The refactor dropped both
+     * the payload and the call, so the session connected, the mic streamed and the
+     * tools ran, but nothing was ever played.
+     */
+    playAudio: (bytes: Uint8Array) => void;
     /** Held notices and the cut-sentence mute. */
     notices: {
         isMuted: boolean;
@@ -75,13 +83,14 @@ export interface SessionWiringContext {
  * teardown, and each handler is scoped to its own generation by the session.
  */
 export function wireSession(session: LiveSession, ctx: SessionWiringContext): void {
-    session.on("audio", () => {
+    session.on("audio", (bytes) => {
         // The tail of a sentence we deliberately cut: playing it would put two
         // voices on top of each other, which is exactly what the user heard.
         if (ctx.notices.isMuted) {
             return;
         }
 
+        ctx.playAudio(bytes);
         ctx.noteAudioOut();
         // A turn is open from its first audio frame until the server ends it.
         ctx.notices.turnStarted();

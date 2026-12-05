@@ -836,8 +836,35 @@ ok("idle time gates the mic upstream instead of dropping the session");
 
 idleController.wake();
 assert.equal(idleController.liveState, "live", "wake restores the live state");
-await idleController.stop();
 ok("wake after an idle gate resumes listening on the same session");
+
+await idleController.stop();
+
+// Audio output is the whole point, and it was silently dropped when the session
+// wiring moved into features/: the handler stopped taking the payload and
+// play() was never called. Assert on the sink, not on the bookkeeping.
+const audioSinks: SilentAudio[] = [];
+const audioController = makeController(makePi().api, makeCtx(), makeConfig(), (options) => {
+    const sink = new SilentAudio(options);
+
+    audioSinks.push(sink);
+
+    return sink;
+});
+
+await audioController.start();
+await until(() => audioController.liveState === "live", "audio test: session live");
+
+const audioConn = live.connections.length - 1;
+
+live.sendRaw(
+    live.connections[audioConn]!,
+    JSON.stringify({ serverContent: { modelTurn: { parts: [{ inlineData: { data: "AAAA", mimeType: "audio/pcm;rate=24000" } }] } } }),
+);
+await until(() => audioSinks.some((sink) => sink.played > 0), "model audio reaches the speakers");
+ok("model audio frames are played through the audio sink");
+
+await audioController.stop();
 
 // Voice activity has to keep it awake: the gate keys on the mic level, not on the
 // constant frame flow that made it never fire in native mode.

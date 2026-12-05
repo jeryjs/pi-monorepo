@@ -695,7 +695,10 @@ export class NativeTransport implements AudioSink {
             return;
         }
 
-        this.#spawnPlayer();
+        // Spawned after the wake-engine awaits below, not here: an ffplay that
+        // exited during those awaits used to find #started still false, so the
+        // exit handler neither retried with minimal args nor scheduled a respawn,
+        // and #player stayed undefined for the rest of the session.
         this.#input = config.nativeInput.trim() || detectDefaultInput(config.ffmpegPath);
         this.#log(`native input device: ${this.#input || "none detected"}`);
 
@@ -769,6 +772,7 @@ export class NativeTransport implements AudioSink {
             return;
         }
 
+        this.#spawnPlayer();
         this.#spawnCapture();
         this.#started = true;
         this.#starting = false;
