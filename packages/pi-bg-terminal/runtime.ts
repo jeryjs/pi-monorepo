@@ -67,6 +67,10 @@ const defaultWindowsProcessTreeKiller: WindowsProcessTreeKiller = (
 
 let killWindowsProcessTree: WindowsProcessTreeKiller = defaultWindowsProcessTreeKiller;
 
+// Mirrors SHELL_COMMAND_ENV_VAR from @earendil-works/pi-coding-agent. Declared
+// locally because peer versions before the "env" transport don't export it.
+const SHELL_COMMAND_ENV_VAR = "PI_BASH_COMMAND";
+
 function defaultShellResolver(
   command: string,
   interactive: boolean,
@@ -79,7 +83,11 @@ function defaultShellResolver(
   const resolvedCommand = prefix ? `${prefix}\n${command}` : command;
   const shell = getShellConfig(settings?.getShellPath());
 
-  if (shell.commandTransport === "stdin") {
+  // Widened to string: the "env" transport only exists in newer peer versions,
+  // whose ShellConfig type this package does not always compile against.
+  const transport: string = shell.commandTransport ?? "argv";
+
+  if (transport === "stdin") {
     if (interactive) {
       throw new Error(
         "The configured legacy WSL bash transport cannot start PTY background tasks. " +
@@ -91,6 +99,16 @@ function defaultShellResolver(
       args: [...shell.args],
       env: { ...process.env },
       initialStdin: resolvedCommand,
+    };
+  }
+
+  if (transport === "env") {
+    // Modern Git Bash on Windows receives the command through PI_BASH_COMMAND
+    // instead of argv; `shell.args` already holds the runner that reads it.
+    return {
+      file: shell.shell,
+      args: [...shell.args],
+      env: { ...process.env, [SHELL_COMMAND_ENV_VAR]: resolvedCommand },
     };
   }
 
