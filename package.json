@@ -22,7 +22,8 @@
       "./extensions/cx-providers.ts",
       "./extensions/pi-reverse-gateway.ts",
       "./extensions/screen.ts",
-      "./extensions/skills.ts"
+      "./extensions/skills.ts",
+      "./extensions/zpi-tps-footer/zpi-tps-footer.ts"
     ]
   },
   "peerDependencies": {

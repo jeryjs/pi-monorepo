@@ -4,6 +4,10 @@ Monorepo for my [Pi](https://pi.dev/) extensions. Packages that get released to
 npm live in `packages/`; small single-feature extensions that are never published
 live in `extensions/`.
 
+`extensions/zpi-tps-footer/` is the one exception: a **vendored copy** of someone
+else's package (`@semanaut/zpi-tps-footer`) that was deleted from npm and could no
+longer be found on GitHub, kept here verbatim so it isn't lost.
+
 | Name | Directory |
 | --- | --- |
 | keyrouter | [`packages/pi-keyrouter`](./packages/pi-keyrouter) — credential pools, automatic key/OAuth rotation on 429 failovers |
@@ -15,6 +19,7 @@ live in `extensions/`.
 | reverse_gateway | [`extensions/pi-reverse-gateway.ts`](./extensions/pi-reverse-gateway.ts) — OpenAI/Anthropic-compatible API over pi's live registry — **requires the `hook-stream` patch** |
 | screen | [`extensions/screen.ts`](./extensions/screen.ts) — screen and window capture tool |
 | skills | [`extensions/skills.ts`](./extensions/skills.ts) — browse, inspect and load agent skills |
+| zpi_tps_footer | [`extensions/zpi-tps-footer`](./extensions/zpi-tps-footer) — live tokens/s + session id in the footer — **vendored copy** of `@semanaut/zpi-tps-footer`, deleted upstream; see its [README](./extensions/zpi-tps-footer/README.md) |
 
 ## Install
 
@@ -36,6 +41,8 @@ packages/               # released npm packages, workspaces
   pi-unify-provider/
 extensions/             # single-feature extensions, never published
   opencode-429-proxy/   # index.ts only; config lives beside the folder
+  zpi-tps-footer/       # vendored third-party package (deleted upstream) — the
+                        # only extensions/ entry that ships a package.json
   *.ts                  # single-file extensions (skills, screen, ...)
 patches/                # pi-patches runner + patch modules for pi internals
   all-patches/          # image-resize, refresh-coalesce, hermes-*, hook-stream
@@ -44,7 +51,9 @@ patches/                # pi-patches runner + patch modules for pi internals
 Each package in `packages/` keeps its own `package.json`, lockfile, tests, docs,
 and README. The root `package.json` only declares the workspace (`packages/*`)
 and is never published. Entries under `extensions/` are deliberately outside the
-workspace: no `package.json`, no dependency graph, nothing to keep in sync.
+workspace: no `package.json`, no dependency graph, nothing to keep in sync. The
+vendored `zpi-tps-footer/` is the single exception, since it arrived as a real
+published npm package before it disappeared.
 
 `patches/` is the [pi-patches](./patches/README.md) runner vendored here so the
 patches that extensions depend on are versioned next to them. `~/.pi/agent/patches`
