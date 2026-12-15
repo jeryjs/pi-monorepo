@@ -20,7 +20,14 @@
 // user's request actually dies, so it shows at every level.
 
 import type { ExtensionUIContext } from "@earendil-works/pi-coding-agent";
-import type { NotificationLevel, RotationEvent, RotationReason } from "./types.ts";
+import { formatAmount, formatRemaining, primaryBucket } from "./quota.ts";
+import type {
+	NotificationLevel,
+	QuotaSnapshot,
+	RotationEvent,
+	RotationReason,
+	RotationStrategy,
+} from "./types.ts";
 
 /**
  * Whether a rotation deserves a visible line at this notification level.
@@ -143,4 +150,74 @@ export function notifyOAuthUnsupported(ui: ExtensionUIContext, detail: string): 
 	} catch {
 		// silent
 	}
+}
+
+/** A strategy swap: the pool moved to a different entry although nothing failed. */
+export interface AdvanceEvent {
+	provider: string;
+	fromKey: string;
+	toKey: string;
+	strategy: RotationStrategy;
+	/** One-line reading of the entry just promoted. Absent when it has none. */
+	detail?: string | undefined;
+}
+
+/**
+ * Whether a strategy swap deserves a visible line at this level.
+ *
+ * Only the default "all". A swap is routine by nature — nothing failed and
+ * nothing needs doing — so "quiet" hides it the way it hides a rate-limited
+ * rotation, and "silent" hides everything but exhaustion. `undefined` means the
+ * setting was absent, the historical "all".
+ */
+export function advanceIsNotifiable(level: NotificationLevel | undefined): boolean {
+	return (level ?? "all") === "all";
+}
+
+/**
+ * Show a one-line notification for a strategy swap (`quota-first`,
+ * `round-robin`, ...) at a turn boundary.
+ *
+ * Separate from `notifyRotation` on purpose: that one describes a FAILURE
+ * (`RotationEvent` carries an HTTP status and a reason), and a swap has neither —
+ * faking a status to reuse it would print a lie. Severity is "info" for the same
+ * reason: nothing went wrong.
+ *
+ * Format: "🔑 keyrouter: <provider> <fromKey> → <toKey> (<strategy>[, <detail>])"
+ */
+export function notifyAdvance(
+	ui: ExtensionUIContext,
+	event: AdvanceEvent,
+	level: NotificationLevel | undefined = "all",
+): void {
+	if (!advanceIsNotifiable(level)) return;
+	const text =
+		`🔑 keyrouter: ${event.provider} ${event.fromKey} → ${event.toKey} ` +
+		`(${event.strategy}${event.detail ? `, ${event.detail}` : ""})`;
+	try {
+		ui.notify(text, "info");
+	} catch {
+		// no UI available (print mode, headless) — silent
+	}
+}
+
+/**
+ * A short description of the entry a swap landed on, from its primary bucket:
+ * "free 13% · resets in 8h19m". Built only from what the reading says — a bucket
+ * with no percentage and no remaining amount contributes nothing, and no reading
+ * at all returns `undefined`, so the line never carries an invented number.
+ */
+export function advanceDetail(snapshot: QuotaSnapshot | undefined, now: number): string | undefined {
+	const bucket = primaryBucket(snapshot);
+	if (!bucket) return undefined;
+	const parts: string[] = [];
+	if (bucket.usedPct !== undefined) {
+		parts.push(`${bucket.id} ${Math.round(bucket.usedPct)}%`);
+	} else if (bucket.remaining !== undefined) {
+		parts.push(`${bucket.id} ${formatAmount(bucket.remaining, bucket.unit)} left`);
+	}
+	if (bucket.resetAt !== undefined && bucket.resetAt > now) {
+		parts.push(`resets in ${formatRemaining(bucket.resetAt - now)}`);
+	}
+	return parts.length > 0 ? parts.join(" · ") : undefined;
 }

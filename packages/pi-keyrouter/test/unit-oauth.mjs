@@ -40,6 +40,9 @@ const {
 	notifyExhausted,
 	rotationIsNotifiable,
 	overloadIsNotifiable,
+	advanceIsNotifiable,
+	notifyAdvance,
+	advanceDetail,
 } = await import("../notification.ts");
 // Importing index.ts binds no pi APIs at module scope (the extension only
 // registers handlers inside its default export), so the pure command parser is
@@ -501,6 +504,40 @@ try {
 	check("notifyRotation is silent in silent mode", notified.length === 1);
 	notifyOverloaded(fakeUi, "google", 30_000, "quiet");
 	check("notifyOverloaded is silent in quiet", notified.length === 1);
+	// A strategy swap is routine: nothing failed, so only the default level shows it.
+	check("advanceIsNotifiable: only the all level shows it", advanceIsNotifiable("all") && !advanceIsNotifiable("quiet") && !advanceIsNotifiable("silent"));
+	check("advanceIsNotifiable: an absent level means all", advanceIsNotifiable(undefined));
+	{
+		const advanced = [];
+		const advanceUi = { notify: (message, kind) => advanced.push([message, kind]) };
+		const swap = { provider: "tokenharbor", fromKey: "k1", toKey: "k2", strategy: "quota-first", detail: "free 13% · resets in 8h19m" };
+		notifyAdvance(advanceUi, swap, "all");
+		check(
+			"notifyAdvance: all shows the swap as info, with strategy and detail",
+			advanced.length === 1 && advanced[0][1] === "info" && advanced[0][0] === "🔑 keyrouter: tokenharbor k1 → k2 (quota-first, free 13% · resets in 8h19m)",
+			JSON.stringify(advanced),
+		);
+		notifyAdvance(advanceUi, { ...swap, strategy: "round-robin", detail: undefined }, undefined);
+		check(
+			"notifyAdvance: no detail prints none, and an absent level shows the line",
+			advanced.length === 2 && advanced[1][0] === "🔑 keyrouter: tokenharbor k1 → k2 (round-robin)",
+			JSON.stringify(advanced),
+		);
+		notifyAdvance(advanceUi, swap, "quiet");
+		notifyAdvance(advanceUi, swap, "silent");
+		check("notifyAdvance: quiet and silent show nothing", advanced.length === 2);
+		check(
+			"notifyAdvance: a UI that throws never breaks the turn",
+			(() => { try { notifyAdvance({ notify() { throw new Error("no ui"); } }, swap, "all"); return true; } catch { return false; } })(),
+		);
+		const t0 = 1_800_000_000_000;
+		const snap = (bucket) => ({ buckets: [{ kind: "window", unit: "percent", ...bucket }], primary: bucket.id, source: "endpoint", fetchedAt: t0 });
+		check("advanceDetail: window shows its percentage and the time to reset", advanceDetail(snap({ id: "free", usedPct: 13, resetAt: t0 + (8 * 60 + 19) * 60_000 }), t0) === "free 13% · resets in 8h19m", String(advanceDetail(snap({ id: "free", usedPct: 13, resetAt: t0 + (8 * 60 + 19) * 60_000 }), t0)));
+		check("advanceDetail: no reading means no detail, never an invented number", advanceDetail(undefined, t0) === undefined);
+		check("advanceDetail: a balance reports what is left", advanceDetail(snap({ id: "budget", kind: "balance", unit: "usd", remaining: 12.4 }), t0) === "budget $12.40 left", String(advanceDetail(snap({ id: "budget", kind: "balance", unit: "usd", remaining: 12.4 }), t0)));
+		check("advanceDetail: a reset already in the past is not shown", advanceDetail(snap({ id: "free", usedPct: 40, resetAt: t0 - 1000 }), t0) === "free 40%");
+		check("advanceDetail: a bucket with nothing to say yields nothing", advanceDetail(snap({ id: "x" }), t0) === undefined);
+	}
 	notifyExhausted(fakeUi, "google", ["A", "B"], "keys");
 	check(
 		"notifyExhausted always notifies — no level can gate it",

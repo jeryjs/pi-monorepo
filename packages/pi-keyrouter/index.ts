@@ -56,6 +56,8 @@ import {
 	notifyExhausted,
 	notifyOAuthUnsupported,
 	rotationIsNotifiable,
+	notifyAdvance,
+	advanceDetail,
 } from "./notification.ts";
 import {
 	captureCredential,
@@ -1220,8 +1222,10 @@ export default function keyRouterExtension(pi: ExtensionAPI): void {
 	 * while their parent is blocked in a tool call — so a turn boundary never
 	 * coincides with an in-flight request of the same session.)
 	 *
-	 * Not a rotation: nothing failed, so there is no notification and no retry
-	 * turn to request. The swap itself is exactly the failure path's, via
+	 * Not a rotation: nothing failed, so there is no retry
+	 * turn to request, and the line shown is `notifyAdvance`'s (level "all" only), not
+	 * `notifyRotation`'s, which describes a failure. The swap itself is exactly the
+	 * failure path's, via
 	 * `swapToEntry`. Cooldowns still bind — a strategy spreads load; it never
 	 * walks the pool onto an entry known to be bad.
 	 *
@@ -1264,6 +1268,18 @@ export default function keyRouterExtension(pi: ExtensionAPI): void {
 		// that advanced while another provider is serving costs nothing beyond the
 		// TTL-gated probe this would have made anyway; a turn boundary must not wait
 		// on the network, which is why this is fire-and-forget.
+			// `ctx.ui` may be absent (print mode); `notifyAdvance` swallows that.
+			notifyAdvance(
+				ctx.ui,
+				{
+					provider: rt.providerId,
+					fromKey: previousName,
+					toKey: swapped.name,
+					strategy: rt.strategy,
+					detail: advanceDetail(swapped.quota, Date.now()),
+				},
+				config.notifications,
+			);
 		if (promoted) refreshQuotaInBackground(ctx);
 	}
 

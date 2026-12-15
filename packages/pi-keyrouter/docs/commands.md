@@ -164,7 +164,7 @@ decision rather than a cached number. Naming a pool filters the output; a pool w
 or a name that matches none, is reported instead of
 shown empty.
 
-Rotations, overloads and exhaustion each notify one themeable line. **`notifications`** sets how much of
+Rotations, overloads, exhaustion and strategy swaps each notify one themeable line. **`notifications`** sets how much of
 that reaches you — `"all"` (default), `"quiet"`, or `"silent"`:
 
 | Event | `all` | `quiet` | `silent` |
@@ -172,6 +172,7 @@ that reaches you — `"all"` (default), `"quiet"`, or `"silent"`:
 | rotation for `rate-limited` — the entry cools down and rejoins on its own | shown | silent | silent |
 | provider `overloaded` — no key change, pi retries on its own | shown | silent | silent |
 | rotation for `unauthorized` / `quota` / `refresh-failed` — the credential needs you (replace the key, top up the account, re-login) | shown | shown | silent |
+| strategy swap — a `quota-first` / `round-robin` / other strategy moved the pool to a different entry at a turn boundary; nothing failed (a `round-robin` pool swaps every turn) | shown | silent | silent |
 | pool exhausted — the request you are waiting on actually fails | shown | shown | shown |
 
 Pool exhaustion is never silenced: hiding the one event where the request dies would only make the
