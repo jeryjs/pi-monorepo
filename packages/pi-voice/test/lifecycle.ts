@@ -834,6 +834,21 @@ ok("a session that failed on a binary frame can dial again");
 
 await binarySession.close();
 
+// P2-2: the quota-retry timer calls reconnectNow() 200 ms later. A /voice stop in
+// that window must not reopen the socket.
+const closedSession = makeLiveSession();
+
+closedSession.connect();
+await until(() => closedSession.state === "live", "closed-session test: live");
+await closedSession.close();
+
+const beforeStray = live.connections.length;
+
+closedSession.reconnectNow();
+await new Promise((resolve) => setTimeout(resolve, 800));
+assert.equal(live.connections.length, beforeStray, "no socket is dialled after close()");
+ok("a reconnect request after close() does not reopen the socket");
+
 // ---------------------------------------------------------------------------
 // 5b. idle gate: quiet time gates the mic but keeps the session
 // ---------------------------------------------------------------------------

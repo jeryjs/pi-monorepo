@@ -303,10 +303,11 @@ export default function voiceExtension(
     /**
      * Stop, then start again if voice is still enabled.
      *
-     * The start is unconditional on `enabled` rather than on "was running", so an
-     * explicit `/voice restart` on a stopped-but-enabled session starts it again the
-     * way it always did. When voice is disabled the start fails and the caller
-     * reports that, instead of the restart silently doing nothing.
+     * The start is decided by `enabled`, not by "was running", so an explicit
+     * `/voice restart` on a stopped-but-enabled session starts it again the way it
+     * always did. When voice is disabled this is a stop and nothing else: it returns
+     * normally, and the command reports "voice is disabled" rather than claiming a
+     * restart that did not happen.
      */
     const restartNow = async (reason?: string): Promise<void> => {
         await stop();

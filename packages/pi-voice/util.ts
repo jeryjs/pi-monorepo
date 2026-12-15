@@ -2,9 +2,37 @@
  * Small shared helpers for pi-voice. No dependencies, no I/O beyond logging.
  */
 
+import { realpathSync } from "node:fs";
+import { resolve } from "node:path";
 import { crashTrail } from "./crashlog.ts";
 
 export type Unsubscribe = () => void;
+
+/**
+ * One canonical identity for a workspace, used for the lock file and the persisted
+ * state key.
+ *
+ * The raw `cwd` string was hashed directly, so the same folder opened as `y:\...`
+ * versus `Y:\...` (VS Code vs Windows Terminal), or through a symlink on POSIX,
+ * produced two different locks: two always-on sessions, two open mics, two billing
+ * sockets, and a resumption handle stored where the other instance never looks.
+ *
+ * `realpathSync.native` also normalises the drive-letter casing and 8.3 short
+ * names on Windows; lower-casing covers the rest of the path.
+ */
+export function workspaceKey(cwd: string): string {
+    const absolute = resolve(cwd || ".");
+
+    let real = absolute;
+
+    try {
+        real = realpathSync.native(absolute);
+    } catch {
+        // Missing or unreadable path: the absolute form is the best identity there is.
+    }
+
+    return process.platform === "win32" ? real.toLowerCase() : real;
+}
 
 /** Minimal typed event emitter used across the voice stack. */
 export class Emitter<Events extends object> {

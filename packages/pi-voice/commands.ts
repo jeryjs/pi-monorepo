@@ -144,7 +144,9 @@ export function registerVoiceCommands(pi: ExtensionAPI, runtime: VoiceRuntime): 
                         case "restart":
                             try {
                                 await runtime.restart("settings screen");
-                                say(ctx, "voice restarted", "info");
+                                // A restart with voice disabled is only a stop; say so
+                                // instead of reporting a start that never happened.
+                                say(ctx, runtime.getConfig().enabled ? "voice restarted" : "voice is disabled; stopped only", "info");
                             } catch (error) {
                                 say(ctx, `voice failed to start: ${String(error)}`, "error");
                             }
@@ -238,7 +240,7 @@ export function registerVoiceCommands(pi: ExtensionAPI, runtime: VoiceRuntime): 
                     // settings change or an installer that is already restarting.
                     try {
                         await runtime.restart("/voice restart");
-                        say(ctx, "voice restarted", "info");
+                        say(ctx, runtime.getConfig().enabled ? "voice restarted" : "voice is disabled; stopped only", "info");
                     } catch (error) {
                         say(ctx, `voice failed to restart: ${String(error)}`, "error");
                     }

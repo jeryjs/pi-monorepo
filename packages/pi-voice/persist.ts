@@ -10,7 +10,7 @@ import { createHash, randomBytes } from "node:crypto";
 import { closeSync, mkdirSync, openSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { agentDir } from "./keychain.ts";
-import { warn } from "./util.ts";
+import { warn, workspaceKey } from "./util.ts";
 
 export interface PersistedVoiceState {
     handle?: string;
@@ -35,7 +35,9 @@ function statePath(): string {
 }
 
 function keyFor(cwd: string): string {
-    return createHash("sha1").update(cwd).digest("hex").slice(0, 16);
+    // Same normalisation as lockPath(): a handle saved under one spelling of the
+    // workspace must be found under the other.
+    return createHash("sha1").update(workspaceKey(cwd)).digest("hex").slice(0, 16);
 }
 
 function readAll(): Record<string, PersistedVoiceState> {

@@ -14,6 +14,7 @@ import { createHash, randomBytes } from "node:crypto";
 import { closeSync, fstatSync, fsyncSync, mkdirSync, openSync, readFileSync, statSync, unlinkSync, writeFileSync, renameSync, utimesSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { agentDir } from "./keychain.ts";
+import { workspaceKey } from "./util.ts";
 
 export interface VoiceLock {
     pid: number;
@@ -39,7 +40,8 @@ const LOCK_HEARTBEAT_MS = 30_000;
 
 /** Where this workspace's lock lives. Exported so tests can forge one. */
 export function lockPath(cwd: string): string {
-    const hash = createHash("sha1").update(cwd).digest("hex").slice(0, 16);
+    // Normalised, so two spellings of one folder cannot hold two locks.
+    const hash = createHash("sha1").update(workspaceKey(cwd)).digest("hex").slice(0, 16);
 
     return join(agentDir(), `pi-voice-${hash}.lock`);
 }

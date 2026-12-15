@@ -4,8 +4,9 @@
  */
 
 import assert from "node:assert/strict";
+import { lockPath } from "../lock.ts";
 import { createHash } from "node:crypto";
-import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, utimesSync, writeFileSync, existsSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, utimesSync, writeFileSync, existsSync, symlinkSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { capabilitiesFor, liveModelIds } from "../capabilities.ts";
@@ -20,6 +21,7 @@ import { NativeKeywordSpotter } from "../audio/kws.ts";
 import { NativeAsrWakeSpotter } from "../audio/asr-wake.ts";
 import { friendlyCloseError, isDormantClose, isFatalClose, isStaleHandleClose } from "../live/session.ts";
 import { editDistance, matchWakePhrase } from "../audio/wake-match.ts";
+import { workspaceKey } from "../util.ts";
 import { clearWarnings, debugFromEnv, debugState, log, recentWarnings, redactSecrets, setDebug, warn } from "../util.ts";
 import {
     matchOption,
@@ -1227,10 +1229,16 @@ const workspace = join(continuityDir, "ws");
 const { acquireLock, readLock, releaseLock } = await import("../lock.ts");
 const { clearPersistedHandle, loadPersistedHandle, persistedSeq, savePersistedHandle } = await import("../persist.ts");
 
+/**
+ * The lock path a forged entry must be written to.
+ *
+ * This used to re-implement the hash with the raw cwd, duplicating production
+ * logic. Once lockPath() started normalising the workspace key, the two
+ * computations disagreed and the forged lock landed in a file the reader never
+ * looked at. Delegate instead: the test is about ownership, not hashing.
+ */
 function lockFileFor(cwd: string): string {
-    const hash = createHash("sha1").update(cwd).digest("hex").slice(0, 16);
-
-    return join(continuityDir, `pi-voice-${hash}.lock`);
+    return lockPath(cwd);
 }
 
 test("the lock records this process and is released cleanly", () => {
@@ -1974,6 +1982,33 @@ test("the package resolves both extensionless and .ts deep imports", () => {
     assert.ok(extensionless.endsWith("controller.ts"), `extensionless resolved to ${extensionless}`);
     assert.ok(explicit.endsWith("controller.ts"), `explicit resolved to ${explicit}`);
     assert.ok(root.endsWith("index.ts"), `root resolved to ${root}`);
+});
+
+test("one folder spelled two ways maps to one lock", () => {
+    // P1-1: the raw cwd was hashed, so y:\\x and Y:\\x (or a symlink on POSIX)
+    // produced two locks - two always-on sessions, two mics, two billing sockets.
+    const dir = mkdtempSync(join(tmpdir(), "pi-voice-wskey-"));
+
+    try {
+        if (process.platform === "win32") {
+            const other = dir === dir.toUpperCase() ? dir.toLowerCase() : dir.toUpperCase();
+
+            assert.equal(workspaceKey(other), workspaceKey(dir), "casing does not change the key");
+            assert.equal(lockPath(other), lockPath(dir), "casing does not change the lock");
+        } else {
+            const link = `${dir}-link`;
+
+            symlinkSync(dir, link);
+
+            try {
+                assert.equal(lockPath(link), lockPath(dir), "a symlink does not change the lock");
+            } finally {
+                rmSync(link, { force: true });
+            }
+        }
+    } finally {
+        rmSync(dir, { recursive: true, force: true });
+    }
 });
 
 test("inputGain 0 mutes the microphone instead of meaning 'unset'", () => {

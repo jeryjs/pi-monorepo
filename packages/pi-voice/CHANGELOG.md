@@ -1,8 +1,21 @@
 # Changelog
 
-## [Unreleased]
+## [0.9.8] - 2026-12-07
 
 ### Fixed
+
+- **One folder, one workspace identity.** The lock path and the persisted state
+  key hashed the raw `cwd`, so the same folder opened as `y:\\...` versus
+  `Y:\\...` (or through a symlink on POSIX) produced two locks: two always-on
+  sessions, two open mics, two billing sockets, and a resumption handle stored
+  where the other instance never looks. Both now go through one `workspaceKey()`
+  that resolves the real path and lower-cases it on Windows.
+- **`reconnectNow()` no longer reopens a stopped session.** The quota-retry timer
+  in `features/session.ts` fires 200 ms later; a `/voice stop` inside that window
+  dialled a fresh socket. It now returns early once the session is closed.
+- **A restart with voice disabled says so.** `/voice restart` stops and reports
+  "voice is disabled; stopped only" instead of "voice restarted" for a start that
+  the code deliberately skips.
 
 - **Binary WebSocket frames are decoded again.** The Live API delivers every
   server message — `setupComplete` included — as UTF-8 JSON *inside a binary

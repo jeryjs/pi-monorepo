@@ -526,6 +526,14 @@ export class LiveSession extends Emitter<LiveSessionEvents> {
 
     /** Force a fresh connection now, resuming from the current handle. */
     reconnectNow(): void {
+        // A caller holding a stale reference must not reopen a session the user
+        // already stopped: the quota-retry timer in features/session.ts fires 200 ms
+        // after a reconnect request, and /voice stop inside that window would
+        // otherwise dial a fresh socket — unexpected billing after voice is off.
+        if (this.#closedByUser) {
+            return;
+        }
+
         if (this.#reconnectTimer) {
             clearTimeout(this.#reconnectTimer);
             this.#reconnectTimer = undefined;
