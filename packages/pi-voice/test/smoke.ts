@@ -1795,15 +1795,20 @@ test("a plaintext non-loopback Live URL is refused", () => {
     }
 });
 
-test("a binary server frame is detected as an unsupported wire format", async () => {
-    // LIVE-006: a protobuf frame used to be ignored, leaving setup stuck.
-    const { isUnsupportedBinaryFrame, SUPPORTED_WIRE_FORMAT } = await import("../live/protocol.ts");
+test("a binary frame is recognised as binary, not as an unsupported format", async () => {
+    // LIVE-006 regression: the Live API sends its JSON *inside* binary frames, so a
+    // binary frame must be decoded, never rejected. Only a binary frame that does
+    // not decode to JSON (the server selecting protobuf) is a wire mismatch, and
+    // that decision is made in #handleData after parseServerMessage fails.
+    const { isBinaryFrame, SUPPORTED_WIRE_FORMAT } = await import("../live/protocol.ts");
 
     assert.equal(SUPPORTED_WIRE_FORMAT, "json");
-    assert.equal(isUnsupportedBinaryFrame(new Uint8Array([1, 2, 3]).buffer), true);
-    assert.equal(isUnsupportedBinaryFrame(new Uint8Array([0])), true);
-    assert.equal(isUnsupportedBinaryFrame("plain text"), false);
-    assert.equal(isUnsupportedBinaryFrame(undefined), false);
+    assert.equal(isBinaryFrame(new Uint8Array([1, 2, 3]).buffer), true);
+    assert.equal(isBinaryFrame(new Uint8Array([0])), true);
+    assert.equal(isBinaryFrame(Buffer.from('{"setupComplete":{}}', "utf8")), true);
+    assert.equal(isBinaryFrame(new Uint8Array([])), false);
+    assert.equal(isBinaryFrame("plain text"), false);
+    assert.equal(isBinaryFrame(undefined), false);
 });
 
 test("two model installs never share a staging directory", async () => {

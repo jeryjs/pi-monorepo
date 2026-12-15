@@ -1,5 +1,20 @@
 # Changelog
 
+## [Unreleased]
+
+### Fixed
+
+- **Binary WebSocket frames are decoded again.** The Live API delivers every
+  server message — `setupComplete` included — as UTF-8 JSON *inside a binary
+  frame*. The LIVE-006 hardening read every binary frame as an unsupported
+  protobuf format and failed the session with "server sent a binary frame; this
+  transport speaks JSON only", so a live voice session died on its first server
+  frame and retried in a loop. A binary frame is now decoded and parsed like any
+  other; only a binary frame that does not decode to JSON — the server actually
+  selecting protobuf — fails loudly. The fake Live server answered with *text*
+  frames, which is why the regression hid there; the lifecycle binary test now
+  also asserts a binary JSON frame is dispatched.
+
 ## [0.9.7] - 2026-12-04
 
 ### Fixed

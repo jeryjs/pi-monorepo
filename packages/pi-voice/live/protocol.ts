@@ -125,16 +125,24 @@ export interface ServerMessage {
 }
 
 /**
- * Frames we are willing to speak.
+ * The wire format this transport speaks.
  *
- * The Live API can select protobuf for a session; this transport only implements
- * JSON. A binary frame therefore means the server chose a format we cannot read,
- * and silently ignoring it left the session stuck in `connecting` until the setup
- * timeout. Fail loudly instead.
+ * The Live API delivers every server message — `setupComplete` and all — as
+ * UTF-8 JSON inside a *binary* WebSocket frame, so a binary frame is the normal
+ * case, not an error. The server may instead select protobuf; that payload then
+ * fails to decode as JSON, and only that deserves the loud failure. Both checks
+ * live where the frame is decoded: `isBinaryFrame` names the binary case and
+ * `parseServerMessage` decides whether it carried JSON.
  */
 export const SUPPORTED_WIRE_FORMAT = "json";
 
-export function isUnsupportedBinaryFrame(data: unknown): boolean {
+/**
+ * Is this a non-empty binary frame rather than a text frame?
+ *
+ * Used only to decide whether an *unparseable* frame is worth reporting: a
+ * binary frame that is not JSON means the server switched to protobuf.
+ */
+export function isBinaryFrame(data: unknown): boolean {
     if (typeof data === "string") {
         return false;
     }

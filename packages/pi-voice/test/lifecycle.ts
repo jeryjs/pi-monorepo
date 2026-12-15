@@ -797,6 +797,20 @@ binarySession.connect();
 await until(() => Boolean(live.connections[binaryBase]?.setup), "binary frame: setup");
 await until(() => binarySession.state === "live", "binary frame: live");
 
+// The Live API's *normal* delivery is JSON inside a binary frame, so it must be
+// decoded and dispatched. The first cut of LIVE-006 rejected every binary frame,
+// which broke real sessions: this is that regression.
+const binaryTranscripts: string[] = [];
+
+binarySession.on("transcript", (event) => binaryTranscripts.push(event.text));
+live.sendRaw(
+    live.connections[binaryBase]!,
+    Buffer.from(JSON.stringify({ serverContent: { outputTranscription: { text: "binary json" } } }), "utf8"),
+);
+await until(() => binaryTranscripts.includes("binary json"), "a binary JSON frame is decoded");
+assert.equal(binaryErrors.length, 0, "a binary JSON frame is not reported as protobuf");
+ok("a binary JSON frame is decoded and dispatched, not rejected");
+
 // A server that selects protobuf: the transport speaks JSON only. It used to be
 // ignored, leaving the session in `connecting` until the setup timeout.
 live.sendRaw(live.connections[binaryBase]!, Buffer.from([0x0a, 0x02, 0x08, 0x01]));

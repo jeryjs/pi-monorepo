@@ -22,7 +22,7 @@ import {
     type FunctionResponse,
     type ServerMessage,
 } from "./protocol.ts";
-import { isUnsupportedBinaryFrame, SUPPORTED_WIRE_FORMAT } from "./protocol.ts";
+import { isBinaryFrame, SUPPORTED_WIRE_FORMAT } from "./protocol.ts";
 
 export type LiveState = "idle" | "connecting" | "live" | "sleeping" | "reconnecting" | "closed" | "error";
 
@@ -932,23 +932,28 @@ export class LiveSession extends Emitter<LiveSessionEvents> {
     }
 
     #handleData(data: unknown, generation: number): void {
-        // The server picked a wire format this transport cannot read. Ignoring the
-        // frame left the session in `connecting` until the setup timeout; say so.
-        if (isUnsupportedBinaryFrame(data)) {
-            this.#fail(new Error(`server sent a binary frame; this transport speaks ${SUPPORTED_WIRE_FORMAT.toUpperCase()} only`));
-
-            return;
-        }
+        // The Live API's *normal* delivery is UTF-8 JSON inside a binary frame, so a
+        // binary frame must be decoded and dispatched, not rejected. It is a problem
+        // only when the bytes are not JSON: then the server selected protobuf, which
+        // this transport cannot read, and ignoring it left the session in `connecting`
+        // until the setup timeout. Decode first, and report only that case.
+        const binary = isBinaryFrame(data);
 
         const deliver = (text: string | undefined): void => {
-            if (!text || generation !== this.#generation) {
+            if (generation !== this.#generation) {
                 return;
             }
 
-            const message = parseServerMessage(text);
+            const message = text ? parseServerMessage(text) : undefined;
 
             if (message) {
                 this.#handleServer(message, generation);
+
+                return;
+            }
+
+            if (binary) {
+                this.#fail(new Error(`server sent a binary frame; this transport speaks ${SUPPORTED_WIRE_FORMAT.toUpperCase()} only`));
             }
         };
 
