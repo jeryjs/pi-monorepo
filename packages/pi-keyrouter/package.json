@@ -62,7 +62,8 @@
     "types.ts",
     "identity.ts",
     "quota.ts",
-    "quota-probe.ts"
+    "quota-probe.ts",
+    "quota-cache.ts"
   ],
   "scripts": {
     "test": "node test/fake-openai-server.mjs --selftest && node test/unit-oauth.mjs && node test/unit-identity.mjs && node test/unit-quota.mjs && node test/run.mjs",

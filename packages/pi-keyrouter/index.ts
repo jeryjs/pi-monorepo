@@ -49,15 +49,16 @@ import {
 	uniquePoolEntryName,
 	normalizeStrategy,
 	STRATEGIES,
+	leaseDir,
 } from "./config.ts";
 import {
 	notifyRotation,
 	notifyOverloaded,
 	notifyExhausted,
 	notifyOAuthUnsupported,
-	rotationIsNotifiable,
 	notifyAdvance,
 	advanceDetail,
+	rotationIsNotifiable,
 } from "./notification.ts";
 import {
 	captureCredential,
@@ -97,11 +98,15 @@ import {
 } from "./rotation.ts";
 import {
 	EXHAUSTION_CAP_MS,
+	cacheVerdict,
+	endpointConcurrency,
+	endpointTtl,
 	exhaustionDeadline,
 	formatAmount,
 	formatQuotaFooter,
 	formatQuotaTable,
 	formatRemaining,
+	interpolate,
 	isRankableBucket,
 	mergeSnapshots,
 	primaryBucket,
@@ -114,6 +119,9 @@ import {
 // type-only import is erased at compile time, so it creates no runtime edge to
 // that module: a pool with no quota never loads it.
 import type { QuotaProbes } from "./quota-probe.ts";
+// Same rule for the shared cache: loaded with a dynamic import, by `refreshQuota`
+// only, so a config with no endpoint quota never evaluates it.
+import type { QuotaCacheRecord } from "./quota-cache.ts";
 import type {
 	AccountEntry,
 	KeyRouterConfig,
@@ -1260,14 +1268,6 @@ export default function keyRouterExtension(pi: ExtensionAPI): void {
 			if (!swapped) continue;
 			promoted = true;
 			trace(`advance ${rt.providerId} ${previousName} -> ${swapped.name} (${rt.strategy})`);
-		}
-		// Once, after the loop, and never awaited: ordering decides with the number
-		// each entry LAST reported, so the entry we were just promoted onto should
-		// stop being described by an old number as soon as we can afford one request.
-		// A pass reads only the provider in effect (see `refreshQuota`), so a pool
-		// that advanced while another provider is serving costs nothing beyond the
-		// TTL-gated probe this would have made anyway; a turn boundary must not wait
-		// on the network, which is why this is fire-and-forget.
 			// `ctx.ui` may be absent (print mode); `notifyAdvance` swallows that.
 			notifyAdvance(
 				ctx.ui,
@@ -1280,6 +1280,14 @@ export default function keyRouterExtension(pi: ExtensionAPI): void {
 				},
 				config.notifications,
 			);
+		}
+		// Once, after the loop, and never awaited: ordering decides with the number
+		// each entry LAST reported, so the entry we were just promoted onto should
+		// stop being described by an old number as soon as we can afford one request.
+		// A pass reads only the provider in effect (see `refreshQuota`), so a pool
+		// that advanced while another provider is serving costs nothing beyond the
+		// TTL-gated probe this would have made anyway; a turn boundary must not wait
+		// on the network, which is why this is fire-and-forget.
 		if (promoted) refreshQuotaInBackground(ctx);
 	}
 
@@ -1579,6 +1587,10 @@ export default function keyRouterExtension(pi: ExtensionAPI): void {
 		// the new config no longer has — and `shouldProbe` would read an ATTEMPT time
 		// the new config never made. Cached results only: in-flight requests
 		// self-clean and still store what they return.
+		// The shared quota cache is NOT cleared, and survives a reload on purpose: it is
+		// on disk, it is keyed by provider, entry and endpoint origin (a record for a
+		// reconfigured endpoint is ignored), and carrying the last attempt across a
+		// reload is exactly what keeps the reload from re-probing the pool.
 		probes?.clear();
 		config = loadConfig(ctx.cwd);
 		runtimes.clear();
@@ -1646,9 +1658,31 @@ export default function keyRouterExtension(pi: ExtensionAPI): void {
 	//     reading only influences the NEXT decision.
 
 	/** The probe engine, loaded on first use so a quota-free config never pays for it. */
-	async function probeEngine(): Promise<QuotaProbes> {
-		probes ??= new (await import("./quota-probe.ts")).QuotaProbes();
-		return probes;
+	function probeEngine(): Promise<QuotaProbes> {
+		// One shared promise, so two passes that both need the engine before the import
+		// finishes get the SAME instance — a second one would lose single-flight.
+		probesLoading ??= import("./quota-probe.ts").then((mod) => (probes ??= new mod.QuotaProbes()));
+		return probesLoading;
+	}
+	let probesLoading: Promise<QuotaProbes> | undefined;
+
+	/**
+	 * The shared quota cache for this process, loaded on first use. `undefined` when
+	 * the module cannot load: the cache is an optimisation, so a failure here costs
+	 * the optimisation and nothing else.
+	 */
+	async function loadQuotaCache() {
+		try {
+			const mod = await import("./quota-cache.ts");
+			return { mod, store: new mod.QuotaCacheStore(leaseDir()) };
+		} catch {
+			return undefined;
+		}
+	}
+	let quotaCache: ReturnType<typeof loadQuotaCache> | undefined;
+	function quotaCacheStore(): ReturnType<typeof loadQuotaCache> {
+		quotaCache ??= loadQuotaCache();
+		return quotaCache;
 	}
 
 	/**
@@ -1750,15 +1784,28 @@ export default function keyRouterExtension(pi: ExtensionAPI): void {
 	 *   - the user's `/keyrouter quota --all` (`opts.all`): every entry of the pool,
 	 *     because they asked for fresh numbers for all of them.
 	 *
-	 * Attempts run one after another on purpose: a pass over N entries that fires N
-	 * parallel requests is exactly what a provider throttles.
+	 * The entries of ONE pool are probed up to `quota.endpoint.concurrency` at a
+	 * time (default 8; 1 is serial), through a small worker pool; pools themselves
+	 * still go one after another. Running side by side is the owner's explicit call,
+	 * and politeness no longer comes from serialising: it comes from the gate
+	 * (`shouldProbe`, evaluated when an entry is DISPATCHED, not when the pass was
+	 * planned, because the throttle changes while the pass runs), from single-flight
+	 * (a duplicate joins a request already in flight), and from the retry policy.
+	 *
+	 * SHARED ACROSS SESSIONS. Before an entry is probed, the leases folder is asked
+	 * what another pi session already learned (`quota-cache.ts`): a newer reading
+	 * is adopted, and the entry is skipped when that reading — or the last attempt,
+	 * even a failed one — is still inside the TTL, when a forced session-start pass
+	 * finds one younger than 15 seconds, or when another live session holds the
+	 * entry's claim because it is asking right now. Only the session that holds the
+	 * claim writes the record. A cache that cannot be read or written is simply not
+	 * there: it never fails a probe.
 	 */
 	async function refreshQuota(
 		ctx: ExtensionContext,
 		opts?: { force?: boolean; all?: boolean },
 	): Promise<void> {
 		if (!config) return;
-		const now = Date.now();
 		const activeId = activeProviderId(ctx);
 		let refreshed = false;
 		for (const rt of runtimes.values()) {
@@ -1777,51 +1824,178 @@ export default function keyRouterExtension(pi: ExtensionAPI): void {
 				}
 			}
 			if (targets.length === 0) continue;
-			// Reached only when a probe is actually on the table — this is the one
-			// place the probe module is ever loaded.
-			const engine = await probeEngine();
+			// The probe engine is loaded by the first entry that needs it, not before: a
+			// pass whose every entry is answered by the shared cache (another session's
+			// reading, or a claim another session holds) never loads it, which is what lets
+			// a second session open with no network at all. One promise is shared by every
+			// worker, so a burst of entries loads it once.
+			let enginePromise: Promise<QuotaProbes> | undefined;
+			const engineFor = (): Promise<QuotaProbes> => (enginePromise ??= probeEngine());
+			// Off for a pool with `leases: false` — that setting already means "do not
+			// coordinate through files in the leases folder". Also off when the module
+			// cannot load or the folder cannot be used: a cache failure is never a probe
+			// failure.
+			const cache = rt.leases ? await quotaCacheStore() : undefined;
+			cache?.store.prune(Date.now());
 			// The pool's error is aggregated over the WHOLE pass: one entry failing
 			// must not be overwritten by the next entry succeeding, and the FIRST
-			// failure is the diagnostic the user needs. `attempted` separates "a clean
-			// pass" from "a pass that asked nobody anything" — a pass the throttle
-			// skipped entirely is no evidence either way.
-			let firstError: string | undefined;
+			// failure IN TARGET ORDER is the diagnostic the user needs. Target order, not
+			// completion order: with workers side by side, "first to fail" would be
+			// whichever request happened to be fastest, and the line the user reads would
+			// change from run to run. Each failure is therefore filed under its target's
+			// position and the pool's error is picked once the pass has ended.
+			// `attempted` separates "a clean pass" from "a pass that asked nobody
+			// anything" — a pass the throttle skipped entirely is no evidence either way.
+			const failures: Array<string | undefined> = new Array(targets.length);
 			let attempted = 0;
-			for (const entry of targets) {
-				// The gate is about ATTEMPTS, not readings — which is why it lives in
-				// the probe engine: an endpoint that fails stores no snapshot, so asking
-				// "is my reading young" would retry it on EVERY turn_end, an unbounded
-				// request loop against a broken provider. `shouldProbe` throttles on the
-				// last attempt (success or failure) and refuses to duplicate one already
-				// in flight; its TTL is the same one the readings are judged by.
-				// `force` is the user explicitly asking for fresh numbers.
-				if (
-					!opts?.force &&
-					!engine.shouldProbe(rt.providerId, entry.name, cfg, entry.quota, now)
-				) {
-					continue;
+			let nextTarget = 0;
+			// Between two awaits this is single-threaded, so claiming a position with
+			// `nextTarget++` and counting an attempt need no further coordination.
+			const worker = async (): Promise<void> => {
+				for (;;) {
+					const position = nextTarget++;
+					const entry = targets[position];
+					if (!entry) return;
+					const label = `quota ${rt.providerId} ${entry.name}`;
+					// Asked HERE, at dispatch, not when the pass was planned: an attempt that
+					// finished while this pass was running changes the answer for the entries
+					// still waiting.
+					const dispatchedAt = Date.now();
+
+					// 1. What other sessions already learned. The origin is the endpoint's
+					// scheme + host + port and nothing else — the resolved URL may carry an
+					// interpolated key, and a record is only valid for the endpoint it was
+					// written for.
+					let origin: string | undefined;
+					let record: QuotaCacheRecord | null = null;
+					if (cache) {
+						origin = cache.mod.endpointOrigin(
+							interpolate(cfg.endpoint?.url ?? "", {
+								key: entry.value,
+								credential: entry.credential as Record<string, unknown> | undefined,
+								env: process.env,
+							}),
+						);
+						if (origin) record = cache.store.load(rt.providerId, entry.name, origin, dispatchedAt);
+					}
+					const shared = record?.snapshot;
+					if (shared && shared.fetchedAt > (entry.quota?.fetchedAt ?? 0)) {
+						// Stamped with the reading's OWN age (mergeSnapshots keeps the newer
+						// `fetchedAt`), so a borrowed number never looks younger than it is.
+						entry.quota = mergeSnapshots(entry.quota, shared, shared.fetchedAt);
+						entry.quotaExhaustedUntil = exhaustionDeadline(entry.quota, dispatchedAt, EXHAUSTION_CAP_MS);
+						refreshed = true;
+						trace(`${label}: cache seeded (${Math.round((dispatchedAt - shared.fetchedAt) / 1000)}s old)`);
+					}
+
+					// 2. Does this entry need the network at all? Decided from what is known:
+					// the reading and the last attempt ANY session made. A forced pass is the
+					// user asking for fresh numbers, so it bypasses the TTL; session start
+					// still honours a short floor so sessions opened together do not stampede
+					// one bucket, and `--all` bypasses that too.
+					const verdict = cacheVerdict({
+						force: opts?.force === true,
+						all: opts?.all === true,
+						ttlMs: endpointTtl(cfg),
+						now: dispatchedAt,
+						snapshot: entry.quota,
+						attemptedAt: record?.attemptedAt,
+					});
+					if (verdict !== "probe") {
+						// Forced passes are rare; the per-turn ones would flood the trace.
+						if (opts?.force) trace(`${label}: skipped (${verdict})`);
+						continue;
+					}
+
+					// 3. The in-memory gate, then the pause another session saw. The gate is
+					// about ATTEMPTS, not readings — which is why it lives in the probe engine:
+					// an endpoint that fails stores no snapshot, so asking "is my reading
+					// young" would retry it on EVERY turn_end, an unbounded request loop
+					// against a broken provider. `shouldProbe` throttles on the last attempt
+					// (success or failure), refuses to duplicate one already in flight, and
+					// stands down while the provider's own stated delay is running.
+					const engine = await engineFor();
+					if (record?.retryAfterUntil !== undefined) {
+						engine.seedCooldown(rt.providerId, record.retryAfterUntil);
+					}
+					if (!opts?.force && !engine.shouldProbe(rt.providerId, entry.name, cfg, entry.quota, dispatchedAt)) {
+						continue;
+					}
+					// A forced probe inside a stated delay still runs: it answers from memory
+					// with "rate limited (retry in Ns)" and sends nothing — and must not be
+					// written down as an attempt, because none was made.
+					const blocked = engine.cooldownBlocks(rt.providerId, cfg, Date.now()) > 0;
+
+					// 4. Whoever holds the claim asks; everyone else reads what it writes.
+					let claimed = false;
+					if (cache && origin && !blocked) {
+						const claim = cache.store.claim(rt.providerId, entry.name, cache.mod.claimTtlMs(cfg));
+						if (claim === "held") {
+							trace(`${label}: another session is probing it`);
+							continue;
+						}
+						claimed = claim === "acquired";
+					}
+
+					attempted += 1;
+					let result: Awaited<ReturnType<QuotaProbes["probe"]>>;
+					try {
+						result = await engine.probe(
+							{ providerId: rt.providerId, poolKind: rt.kind, entry, cfg },
+							dispatchedAt,
+						);
+						if (claimed && cache && origin) {
+							// Only the endpoint's own reading is shared (headers stay in memory, as
+							// before). A failed attempt keeps the reading it found, so the next
+							// session still has something to seed from, and records the stated
+							// delay so it does not walk into the same 429.
+							const until = engine.cooldownUntil(rt.providerId);
+							const next: QuotaCacheRecord = {
+								v: 1,
+								providerId: rt.providerId,
+								entry: entry.name,
+								origin,
+								attemptedAt: Date.now(),
+							};
+							if (result.snapshot) {
+								next.snapshot = result.snapshot;
+							} else {
+								if (record?.snapshot) next.snapshot = record.snapshot;
+								const error = cache.mod.cleanError(result.error);
+								if (error) next.error = error;
+								if (until > Date.now()) next.retryAfterUntil = until;
+							}
+							cache.store.save(next);
+						}
+					} finally {
+						// After the save, so a session waiting on the claim finds the record.
+						if (claimed) cache?.store.release(rt.providerId, entry.name);
+					}
+					if (!result.snapshot) {
+						// Keep the previous reading: a broken endpoint degrades to the old
+						// numbers instead of blanking them.
+						failures[position] = result.error ?? "no reading";
+						trace(`${label}: ${result.error ?? "no reading"}`);
+						continue;
+					}
+					// Applied as each probe COMPLETES (synchronous code between awaits, so
+					// two completions cannot interleave), stamped with the moment it
+					// completed rather than the moment the pass began.
+					const completedAt = Date.now();
+					// Merged, not replaced: the endpoint knows buckets headers never carry,
+					// and the header reading may be the newer of the two.
+					entry.quota = mergeSnapshots(entry.quota, result.snapshot, completedAt);
+					// Recompute from scratch on the MERGED reading, because the primary may
+					// come from either source: a fresh reading that is NOT exhausted has to
+					// clear a deadline an older one set.
+					entry.quotaExhaustedUntil = exhaustionDeadline(entry.quota, completedAt, EXHAUSTION_CAP_MS);
+					refreshed = true;
 				}
-				attempted += 1;
-				const result = await engine.probe(
-					{ providerId: rt.providerId, poolKind: rt.kind, entry, cfg },
-					now,
-				);
-				if (!result.snapshot) {
-					// Keep the previous reading: a broken endpoint degrades to the old
-					// numbers instead of blanking them.
-					firstError ??= result.error ?? "no reading";
-					trace(`quota ${rt.providerId} ${entry.name}: ${result.error ?? "no reading"}`);
-					continue;
-				}
-				// Merged, not replaced: the endpoint knows buckets headers never carry,
-				// and the header reading may be the newer of the two.
-				entry.quota = mergeSnapshots(entry.quota, result.snapshot, now);
-				// Recompute from scratch on the MERGED reading, because the primary may
-				// come from either source: a fresh reading that is NOT exhausted has to
-				// clear a deadline an older one set.
-				entry.quotaExhaustedUntil = exhaustionDeadline(entry.quota, now, EXHAUSTION_CAP_MS);
-				refreshed = true;
-			}
+			};
+			await Promise.all(
+				Array.from({ length: Math.min(endpointConcurrency(cfg), targets.length) }, worker),
+			);
+			const firstError = failures.find((failure) => failure !== undefined);
 			// Only a pass that actually asked something may speak for the pool: it
 			// clears the error when nothing failed, and otherwise keeps that first
 			// failure. A different entry's success never clears it.

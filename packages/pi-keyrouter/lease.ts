@@ -75,7 +75,7 @@ const SWEEP_LEASE_TTL_MS = 5 * 60 * 1000;
  * (which would create a directory) or characters a file system dislikes. Only
  * the safe alphabet is kept; everything else is percent-encoded.
  */
-function safeName(value: string): string {
+export function safeName(value: string): string {
 	return value.replace(/[^A-Za-z0-9._-]/g, (char) => {
 		return `%${char.charCodeAt(0).toString(16).padStart(2, "0")}`;
 	});
@@ -92,7 +92,7 @@ function sweepLeaseFile(providerId: string): string {
 }
 
 /** The pid recorded in a claim file, or undefined when it cannot be read. */
-function readOwner(file: string): number | undefined {
+export function readOwner(file: string): number | undefined {
 	try {
 		const raw = fs.readFileSync(file, "utf-8").trim();
 		const pid = Number(raw);
@@ -103,7 +103,7 @@ function readOwner(file: string): number | undefined {
 }
 
 /** True when a process with this pid is still running. */
-function pidAlive(pid: number): boolean {
+export function pidAlive(pid: number): boolean {
 	try {
 		process.kill(pid, 0);
 		return true;
@@ -114,7 +114,7 @@ function pidAlive(pid: number): boolean {
 }
 
 /** True when a claim is abandoned and may be taken over. */
-function isStale(file: string, owner: number | undefined, ttlMs = LEASE_TTL_MS): boolean {
+export function isStale(file: string, owner: number | undefined, ttlMs = LEASE_TTL_MS): boolean {
 	if (owner === undefined) return true; // unreadable or empty: nobody can own it
 	if (!pidAlive(owner)) return true;
 	try {

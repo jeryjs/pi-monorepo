@@ -476,6 +476,51 @@
           "default": 10000,
           "description": "Hard cap on one probe attempt, in milliseconds. A hung provider cannot hold the slot past this."
         },
+        "onerror": {
+          "type": "object",
+          "description": "What to do when a probe fails in a way worth another try. Absent means never retry. Retries fire only on HTTP 429 and on transport failures (a fetch that throws, a timeout); every other status is final, because retrying a rejected credential only hands it to more traffic. The first attempt is always a plain request; retryUsing governs the retries. Probe-scoped: inference requests are never retried or redirected by this.",
+          "properties": {
+            "maxRetries": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 8,
+              "default": 0,
+              "description": "Retries after the first attempt. 0 (the default) never retries."
+            },
+            "retryUsing": {
+              "type": "array",
+              "items": {
+                "type": "string",
+                "minLength": 1
+              },
+              "description": "What each retry does, cycled in order until maxRetries are spent. Default [\"wait\"]. \"direct\": retry at once. \"wait\": sleep the provider's Retry-After (header, else the \"try again in N s\" text of the error body), else back off 1s, 2s, 4s... \"wait:<duration>\": sleep a fixed time, for example \"wait:250ms\", \"wait:30s\", \"wait:1m\"; a bare number is seconds. A wait is bounded by maxWaitMs in total, and a Retry-After that does not fit in what is left ends the retries. Unknown tokens are dropped with a warning.",
+              "examples": [
+                [
+                  "wait"
+                ],
+                [
+                  "direct",
+                  "wait:5s"
+                ]
+              ]
+            },
+            "maxWaitMs": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 300000,
+              "default": 60000,
+              "description": "The most one probe may spend sleeping between attempts, in total, in milliseconds. A waiting probe holds its entry's request slot, so this also bounds how long a pass can be held up."
+            }
+          },
+          "additionalProperties": false
+        },
+        "concurrency": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 32,
+          "default": 8,
+          "description": "How many entries of the pool one pass probes at the same time. Default 8, at most 32; 1 (or 0) probes one entry after another. A pass is bounded by this many requests in flight, so lower it for a provider that limits by concurrency or burst. Each entry is still gated by ttlMs and joins a request already in flight, so a pass never doubles one."
+        },
         "ttlMs": {
           "type": "integer",
           "minimum": 0,

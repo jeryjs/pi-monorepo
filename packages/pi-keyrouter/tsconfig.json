@@ -26,6 +26,7 @@
     "oauth.ts",
     "identity.ts",
     "quota.ts",
-    "quota-probe.ts"
+    "quota-probe.ts",
+    "quota-cache.ts"
   ]
 }

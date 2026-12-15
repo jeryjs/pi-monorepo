@@ -22,6 +22,7 @@
 // (`quota-probe.ts`) is the one dynamically imported, because that is where the
 // network lives.
 
+import type { QuotaInterpolation } from "./types.ts";
 import type {
 	QuotaBucket,
 	QuotaBucketConfig,
@@ -38,6 +39,224 @@ export const DEFAULT_TTL_MS = 60_000;
 
 /** Default hard cap on one probe attempt. */
 export const DEFAULT_TIMEOUT_MS = 10_000;
+
+/** Default number of entries a pass probes at once. */
+export const DEFAULT_CONCURRENCY = 8;
+
+/** Most entries a pass may probe at once, whatever the config asks for. */
+export const MAX_CONCURRENCY = 32;
+
+/**
+ * Effective probe concurrency for a pool, 1..`MAX_CONCURRENCY`.
+ *
+ * Lives here, not in quota-probe.ts, because `refreshQuota` needs the number
+ * before deciding whether to load the probe engine at all. The config loader
+ * already clamps; this clamps again so a config built in code (tests) cannot ask
+ * for an unbounded pool of workers.
+ */
+export function endpointConcurrency(cfg: QuotaConfig): number {
+	const value = cfg.endpoint?.concurrency;
+	if (typeof value !== "number" || !Number.isFinite(value)) return DEFAULT_CONCURRENCY;
+	return Math.min(MAX_CONCURRENCY, Math.max(1, Math.floor(value)));
+}
+
+/** How far an on-disk timestamp may sit in the future before it is not believed. */
+export const CLOCK_SKEW_MS = 60_000;
+
+/** Between two forced session-start passes, a reading younger than this is not re-read. */
+export const FORCED_PASS_FLOOR_MS = 15_000;
+
+/**
+ * Replace `{{key}}`, `{{credential.<path>}}` and `{{env.<NAME>}}` in a string.
+ *
+ * Credential interpolation is what makes the OAuth providers expressible:
+ * Gemini's quota call needs a project id that lives in the credential blob, and
+ * without this the config could not describe it.
+ *
+ * An unresolved token is replaced with an EMPTY string, never left literal — a
+ * literal `{{credential.x}}` in a URL would be sent to the provider.
+ *
+ * Lives here (re-exported by quota-probe.ts) because `refreshQuota` needs it to
+ * name an endpoint's origin before deciding whether the probe module has to load.
+ */
+export function interpolate(template: string, ctx: QuotaInterpolation): string {
+	return template.replace(/\{\{\s*([A-Za-z0-9_.-]+)\s*\}\}/g, (_match, token: string) => {
+		if (token === "key") return ctx.key ?? "";
+		if (token.startsWith("env.")) return ctx.env?.[token.slice(4)] ?? "";
+		if (token.startsWith("credential.")) {
+			let current: unknown = ctx.credential;
+			for (const segment of token.slice("credential.".length).split(".")) {
+				if (current === null || typeof current !== "object") return "";
+				current = (current as Record<string, unknown>)[segment];
+			}
+			return typeof current === "string" || typeof current === "number" ? String(current) : "";
+		}
+		return "";
+	});
+}
+
+/** Effective TTL for a pool's probe. */
+export function endpointTtl(cfg: QuotaConfig): number {
+	const ttl = cfg.endpoint?.ttlMs;
+	return typeof ttl === "number" && ttl >= 0 ? ttl : DEFAULT_TTL_MS;
+}
+
+/** Effective timeout for a pool's probe. */
+export function endpointTimeout(cfg: QuotaConfig): number {
+	const timeout = cfg.endpoint?.timeoutMs;
+	return typeof timeout === "number" && timeout > 0 ? timeout : DEFAULT_TIMEOUT_MS;
+}
+
+/** Whether an epoch-ms instant is inside `windowMs` before `now` (and not absurdly in the future). */
+function withinWindow(at: number | undefined, now: number, windowMs: number): boolean {
+	return at !== undefined && at <= now + CLOCK_SKEW_MS && now - at < windowMs;
+}
+
+/** What the shared cache says about one entry. */
+export type CacheVerdict = "probe" | "skip-fresh" | "skip-attempted" | "skip-floor";
+
+/**
+ * Whether an entry needs the network, judged only from what is already known —
+ * its reading (this process's, after seeding from the cache) and the last attempt
+ * ANY session made (from the cache file, so it works across processes).
+ *
+ *   - not forced: an attempt within the TTL throttles (success or failure alike,
+ *     which is what keeps a broken endpoint on the TTL instead of one request per
+ *     turn); a fresh reading FROM THE ENDPOINT also skips, while a header reading
+ *     never vetoes the probe (see `shouldProbe`). TTL 0 always probes.
+ *   - forced (session start, `--all`): the TTL is bypassed — the owner asked for
+ *     numbers — but a forced session-start pass still honours a short FLOOR, so N
+ *     sessions opened in the same minute do not stampede one bucket. `--all` is an
+ *     explicit request and bypasses the floor too.
+ *
+ * Cooldowns and live claims are not decided here: the first belongs to the probe
+ * engine, the second is an IO question answered at dispatch.
+ */
+export function cacheVerdict(input: {
+	force: boolean;
+	all: boolean;
+	ttlMs: number;
+	now: number;
+	snapshot: QuotaSnapshot | undefined;
+	attemptedAt: number | undefined;
+}): CacheVerdict {
+	const { now } = input;
+	const endpointReading = input.snapshot?.source === "endpoint" ? input.snapshot.fetchedAt : undefined;
+	if (input.force) {
+		if (input.all) return "probe";
+		return withinWindow(endpointReading, now, FORCED_PASS_FLOOR_MS) ||
+			withinWindow(input.attemptedAt, now, FORCED_PASS_FLOOR_MS)
+			? "skip-floor"
+			: "probe";
+	}
+	if (input.ttlMs <= 0) return "probe";
+	if (withinWindow(input.attemptedAt, now, input.ttlMs)) return "skip-attempted";
+	if (withinWindow(endpointReading, now, input.ttlMs)) return "skip-fresh";
+	return "probe";
+}
+
+/** Most retries a probe may make after its first attempt. */
+export const MAX_ONERROR_RETRIES = 8;
+
+/** Default total time one probe may spend sleeping between attempts. */
+export const DEFAULT_ONERROR_WAIT_MS = 60_000;
+
+/** Ceiling for that total, whatever the config asks for. */
+export const MAX_ONERROR_WAIT_MS = 300_000;
+
+/** One parsed entry of onerror.retryUsing. */
+export type RetryStep = { kind: "direct" } | { kind: "wait"; ms?: number };
+
+/**
+ * Parse "250ms", "30s", "1m" or a bare number of seconds into milliseconds.
+ * Anything else (fractions, other units, signs, blanks) is undefined.
+ */
+export function parseWaitDuration(text: string): number | undefined {
+	const match = /^(\d+)(ms|s|m)?$/.exec(text);
+	if (!match) return undefined;
+	const amount = Number(match[1]);
+	const unit = match[2];
+	const ms = unit === "ms" ? amount : unit === "m" ? amount * 60_000 : amount * 1000;
+	return Number.isFinite(ms) ? ms : undefined;
+}
+
+/** Parse one retryUsing token (case-sensitive). Undefined means not a valid step. */
+export function parseRetryStep(token: string): RetryStep | undefined {
+	const trimmed = token.trim();
+	if (trimmed === "direct") return { kind: "direct" };
+	if (trimmed === "wait") return { kind: "wait" };
+	if (trimmed.startsWith("wait:")) {
+		const ms = parseWaitDuration(trimmed.slice("wait:".length));
+		return ms === undefined ? undefined : { kind: "wait", ms };
+	}
+	return undefined;
+}
+
+/** A pool's retry policy with defaults and clamps applied. */
+export interface RetryPolicy {
+	maxRetries: number;
+	steps: readonly RetryStep[];
+	maxWaitMs: number;
+}
+
+/**
+ * The effective retry policy, or undefined when a failed probe must not be
+ * retried: no onerror block, maxRetries 0, or no usable step. The loader already
+ * validates; this clamps again so a config built in code cannot ask for more.
+ */
+export function retryPolicy(cfg: QuotaConfig): RetryPolicy | undefined {
+	const onerror = cfg.endpoint?.onerror;
+	if (!onerror) return undefined;
+	const requested = onerror.maxRetries;
+	const maxRetries =
+		typeof requested === "number" && Number.isFinite(requested)
+			? Math.min(MAX_ONERROR_RETRIES, Math.max(0, Math.floor(requested)))
+			: 0;
+	if (maxRetries === 0) return undefined;
+	const steps: RetryStep[] = [];
+	for (const token of onerror.retryUsing ?? ["wait"]) {
+		const step = typeof token === "string" ? parseRetryStep(token) : undefined;
+		if (step) steps.push(step);
+	}
+	if (steps.length === 0) return undefined;
+	const wait = onerror.maxWaitMs;
+	const maxWaitMs =
+		typeof wait === "number" && Number.isFinite(wait)
+			? Math.min(MAX_ONERROR_WAIT_MS, Math.max(0, Math.floor(wait)))
+			: DEFAULT_ONERROR_WAIT_MS;
+	return { maxRetries, steps, maxWaitMs };
+}
+
+/**
+ * How long a 429 says to wait, in ms, or undefined when it says nothing.
+ *
+ * The Retry-After header wins (delta-seconds or an HTTP date); the body is a
+ * fallback because several providers only write the delay into the error text
+ * ("try again in 41 s"). Capped at EXHAUSTION_CAP_MS so a provider cannot bench a
+ * pool for a day with one header, for the same reason an exhausted bucket cannot.
+ */
+export function parseRetryAfterMs(
+	header: string | null | undefined,
+	body: string | undefined,
+	now: number,
+): number | undefined {
+	let ms: number | undefined;
+	const raw = header?.trim();
+	if (raw) {
+		if (/^\d+$/.test(raw)) {
+			ms = Number(raw) * 1000;
+		} else if (/[A-Za-z]/.test(raw)) {
+			// Letters are required: Date.parse accepts surprising bare numbers.
+			const date = Date.parse(raw);
+			if (Number.isFinite(date)) ms = Math.max(0, date - now);
+		}
+	}
+	if (ms === undefined && body) {
+		const match = /try again in (\d+)\s*s/i.exec(body);
+		if (match?.[1]) ms = Number(match[1]) * 1000;
+	}
+	return ms === undefined ? undefined : Math.min(ms, EXHAUSTION_CAP_MS);
+}
 
 /**
  * Upper bound `index.ts` hands to `exhaustionDeadline`.

@@ -427,6 +427,40 @@ export interface QuotaEndpointConfig {
 	timeoutMs?: number;
 	/** Default 60_000. How long a snapshot stays fresh. */
 	ttlMs?: number;
+	/**
+	 * Default 8. How many entries of a pool one pass may probe at the same time,
+	 * clamped to 1..32. 1 (or 0) is serial: one request after another. A provider
+	 * that limits by concurrency or by burst may want a lower number.
+	 */
+	concurrency?: number;
+	/**
+	 * What to do when a probe fails in a way worth another try. Absent: never retry,
+	 * exactly the behaviour before this existed.
+	 */
+	onerror?: QuotaOnErrorConfig;
+}
+
+/**
+ * Retry policy for a quota probe. Fires ONLY on HTTP 429 and on transport
+ * failures (a fetch that throws, a timeout); every other status is final, because
+ * retrying a rejected credential only hands it to more traffic.
+ */
+export interface QuotaOnErrorConfig {
+	/** Retries after the first attempt. Default 0 (never), at most 8. */
+	maxRetries?: number;
+	/**
+	 * What each retry does, cycled in order until maxRetries are spent. Default
+	 * ["wait"]. Tokens: "direct" (retry at once), "wait" (sleep the provider's
+	 * Retry-After, else back off 1s, 2s, 4s...), "wait:<duration>" (sleep a fixed
+	 * time: 250ms, 30s, 1m; a bare number is seconds).
+	 */
+	retryUsing?: string[];
+	/**
+	 * Default 60_000, at most 300_000. The most one probe may spend sleeping in
+	 * total. A Retry-After that cannot fit in what is left ends the retries instead
+	 * of sleeping a shortened time that would only be rate limited again.
+	 */
+	maxWaitMs?: number;
 }
 
 /** A complete quota description for one pool. */

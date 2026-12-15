@@ -77,6 +77,7 @@
 // Pool exhaustion notifies in every mode — it is the one event where the
 // request actually fails. An unknown value warns and falls back to "all".
 
+import { MAX_ONERROR_RETRIES, MAX_ONERROR_WAIT_MS, parseRetryStep } from "./quota.ts";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -92,6 +93,7 @@ import type {
 	QuotaBucketConfig,
 	QuotaConfig,
 	QuotaEndpointConfig,
+	QuotaOnErrorConfig,
 	QuotaKind,
 	QuotaPath,
 	QuotaResetFormat,
@@ -1194,6 +1196,9 @@ const KNOWN_QUOTA_BUCKET_KEYS: ReadonlySet<string> = new Set([
  */
 const MAX_QUOTA_TIMEOUT_MS = 60_000;
 
+/** Most probes one pass may run side by side. Mirrors `MAX_CONCURRENCY` in quota.ts. */
+const MAX_QUOTA_CONCURRENCY = 32;
+
 /**
  * Collect a bucket's custom fields: every key the loader does not read itself.
  *
@@ -1376,6 +1381,85 @@ function normalizeQuotaPick(
 }
 
 /**
+ * Validate `quota.endpoint.onerror`.
+ *
+ * Token by token, like every other list here: a step that is not in the grammar is
+ * dropped with a warning that names it, and a policy left with no usable step is
+ * dropped whole (a retry policy with nothing to do would only look configured).
+ * Absent `retryUsing` is left absent: the reader applies the default (["wait"]).
+ */
+function normalizeQuotaOnError(
+	value: unknown,
+	poolName: string,
+	warnings: string[],
+): QuotaOnErrorConfig | undefined {
+	const where = "quota.endpoint.onerror";
+	if (typeof value !== "object" || value === null || Array.isArray(value)) {
+		warnings.push(`"${poolName}": "${where}" must be an object — ignored.`);
+		return undefined;
+	}
+	const input = value as Record<string, unknown>;
+	const onerror: QuotaOnErrorConfig = {};
+
+	if (input.maxRetries !== undefined) {
+		const retries = input.maxRetries;
+		if (typeof retries !== "number" || !Number.isFinite(retries)) {
+			warnings.push(`"${poolName}": "${where}.maxRetries" must be a number — using the default (0).`);
+		} else if (retries < 0) {
+			warnings.push(`"${poolName}": "${where}.maxRetries" is ${retries}, below 0 — clamped to 0.`);
+			onerror.maxRetries = 0;
+		} else if (retries > MAX_ONERROR_RETRIES) {
+			warnings.push(
+				`"${poolName}": "${where}.maxRetries" is ${retries}, above the ${MAX_ONERROR_RETRIES} cap — clamped.`,
+			);
+			onerror.maxRetries = MAX_ONERROR_RETRIES;
+		} else {
+			onerror.maxRetries = Math.floor(retries);
+		}
+	}
+
+	if (input.maxWaitMs !== undefined) {
+		const wait = input.maxWaitMs;
+		if (typeof wait !== "number" || !Number.isFinite(wait) || wait < 0) {
+			warnings.push(
+				`"${poolName}": "${where}.maxWaitMs" must be a non-negative number — using the default.`,
+			);
+		} else if (wait > MAX_ONERROR_WAIT_MS) {
+			warnings.push(
+				`"${poolName}": "${where}.maxWaitMs" is ${wait}, above the ${MAX_ONERROR_WAIT_MS} ms cap — clamped.`,
+			);
+			onerror.maxWaitMs = MAX_ONERROR_WAIT_MS;
+		} else {
+			onerror.maxWaitMs = Math.floor(wait);
+		}
+	}
+
+	if (input.retryUsing !== undefined) {
+		if (!Array.isArray(input.retryUsing)) {
+			warnings.push(`"${poolName}": "${where}.retryUsing" must be an array of strings — ignored.`);
+		} else {
+			const steps: string[] = [];
+			for (const [index, token] of (input.retryUsing as unknown[]).entries()) {
+				const text = typeof token === "string" ? token.trim() : "";
+				if (text !== "" && parseRetryStep(text) !== undefined) {
+					steps.push(text);
+					continue;
+				}
+				warnings.push(
+					`"${poolName}": "${where}.retryUsing[${index}]" is ${JSON.stringify(token)}, which is not "direct", "wait" or "wait:<duration>" (for example "wait:30s") — ignored.`,
+				);
+			}
+			if (steps.length === 0) {
+				warnings.push(`"${poolName}": "${where}.retryUsing" names no usable step — onerror is ignored.`);
+				return undefined;
+			}
+			onerror.retryUsing = steps;
+		}
+	}
+	return onerror;
+}
+
+/**
  * Validate `quota.endpoint`.
  *
  * Returns `undefined` when the block cannot produce a request at all (missing
@@ -1493,6 +1577,29 @@ function normalizeQuotaEndpoint(
 		}
 	}
 
+	if (input.concurrency !== undefined) {
+		const concurrency = input.concurrency;
+		if (typeof concurrency !== "number" || !Number.isFinite(concurrency)) {
+			warnings.push(
+				`"${poolName}": "quota.endpoint.concurrency" must be a number — using the default.`,
+			);
+		} else if (concurrency < 0) {
+			warnings.push(
+				`"${poolName}": "quota.endpoint.concurrency" is ${concurrency}, below 1 — clamped to 1 (serial).`,
+			);
+			endpoint.concurrency = 1;
+		} else if (concurrency > MAX_QUOTA_CONCURRENCY) {
+			warnings.push(
+				`"${poolName}": "quota.endpoint.concurrency" is ${concurrency}, above the ${MAX_QUOTA_CONCURRENCY} cap — clamped.`,
+			);
+			endpoint.concurrency = MAX_QUOTA_CONCURRENCY;
+		} else {
+			// 0 is the documented spelling of "serial", so it is not worth a warning; a
+			// fraction is floored (2.9 -> 2) and anything that floors below 1 is serial.
+			endpoint.concurrency = Math.max(1, Math.floor(concurrency));
+		}
+	}
+
 	if (input.ttlMs !== undefined) {
 		const ttl = input.ttlMs;
 		if (typeof ttl !== "number" || !Number.isFinite(ttl) || ttl < 0) {
@@ -1502,6 +1609,11 @@ function normalizeQuotaEndpoint(
 		} else {
 			endpoint.ttlMs = ttl;
 		}
+	}
+
+	if (input.onerror !== undefined) {
+		const onerror = normalizeQuotaOnError(input.onerror, poolName, warnings);
+		if (onerror !== undefined) endpoint.onerror = onerror;
 	}
 
 	return endpoint;

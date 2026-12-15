@@ -27,16 +27,26 @@
 //
 // No timers at rest: freshness is decided by comparing `fetchedAt` against the
 // TTL at the moments pi already gives us (`turn_end`, `session_start`,
-// `model_select`). The only timers in this file belong to an in-progress attempt
-// and are cleared before it returns. That is what keeps an idle pi session at
-// zero cost.
+// `model_select`). The only timers in this file belong to an in-progress probe —
+// an attempt's own bounds, plus the sleep between attempts of a pool that opted
+// into `endpoint.onerror` — and every one is finished or cleared before the probe
+// returns. That is what keeps an idle pi session at zero cost.
 
 import {
-	DEFAULT_TIMEOUT_MS,
-	DEFAULT_TTL_MS,
+	EXHAUSTION_CAP_MS,
+	endpointTimeout,
+	endpointTtl,
+	interpolate,
 	isSnapshotFresh,
+	parseRetryAfterMs,
 	readSnapshotFromBody,
+	retryPolicy,
+	type RetryStep,
 } from "./quota.ts";
+
+// Defined in the pure engine (index.ts needs them before this module loads) and
+// re-exported so everything that imports them from here keeps working.
+export { endpointTimeout, endpointTtl, interpolate };
 import type {
 	OAuthCredential,
 	PoolKind,
@@ -50,7 +60,14 @@ import type {
 export type FetchLike = (
 	url: string,
 	init: { method: string; headers: Record<string, string>; body?: string; signal?: AbortSignal },
-) => Promise<{ ok: boolean; status: number; json(): Promise<unknown>; text(): Promise<string> }>;
+) => Promise<{
+	ok: boolean;
+	status: number;
+	/** Absent on a transport that does not expose headers (tests); real fetch has them. */
+	headers?: { get(name: string): string | null };
+	json(): Promise<unknown>;
+	text(): Promise<string>;
+}>;
 
 /** One pool entry, reduced to what a probe needs. */
 export interface ProbeEntry {
@@ -66,32 +83,6 @@ export interface ProbeContext {
 	poolKind: PoolKind;
 	entry: ProbeEntry;
 	cfg: QuotaConfig;
-}
-
-/**
- * Replace `{{key}}`, `{{credential.<path>}}` and `{{env.<NAME>}}` in a string.
- *
- * Credential interpolation is what makes the OAuth providers expressible:
- * Gemini's quota call needs a project id that lives in the credential blob, and
- * without this the config could not describe it.
- *
- * An unresolved token is replaced with an EMPTY string, never left literal — a
- * literal `{{credential.x}}` in a URL would be sent to the provider.
- */
-export function interpolate(template: string, ctx: QuotaInterpolation): string {
-	return template.replace(/\{\{\s*([A-Za-z0-9_.-]+)\s*\}\}/g, (_match, token: string) => {
-		if (token === "key") return ctx.key ?? "";
-		if (token.startsWith("env.")) return ctx.env?.[token.slice(4)] ?? "";
-		if (token.startsWith("credential.")) {
-			let current: unknown = ctx.credential;
-			for (const segment of token.slice("credential.".length).split(".")) {
-				if (current === null || typeof current !== "object") return "";
-				current = (current as Record<string, unknown>)[segment];
-			}
-			return typeof current === "string" || typeof current === "number" ? String(current) : "";
-		}
-		return "";
-	});
 }
 
 /**
@@ -185,18 +176,6 @@ export function interpolateDeep(value: unknown, ctx: QuotaInterpolation): unknow
 	return value;
 }
 
-/** Effective TTL for a pool's probe. */
-export function endpointTtl(cfg: QuotaConfig): number {
-	const ttl = cfg.endpoint?.ttlMs;
-	return typeof ttl === "number" && ttl >= 0 ? ttl : DEFAULT_TTL_MS;
-}
-
-/** Effective timeout for a pool's probe. */
-export function endpointTimeout(cfg: QuotaConfig): number {
-	const timeout = cfg.endpoint?.timeoutMs;
-	return typeof timeout === "number" && timeout > 0 ? timeout : DEFAULT_TIMEOUT_MS;
-}
-
 /**
  * How long past the abort the await waits for the transport to reject before the
  * attempt is declared timed out. Only a fetch that ignores its signal needs this,
@@ -222,6 +201,13 @@ export class QuotaProbes {
 	#env: Record<string, string | undefined>;
 	#inFlight = new Map<string, Promise<QuotaProbeResult>>();
 	#last = new Map<string, QuotaProbeResult>();
+	/**
+	 * Per provider: the instant until which the provider itself said to stop asking
+	 * (a 429 that stated a delay). Pool-wide on purpose — the limits behind a 429 are
+	 * usually per address or per account bucket, not per key — and never invented:
+	 * a 429 that states no delay sets nothing.
+	 */
+	#cooldown = new Map<string, number>();
 
 	constructor(options: { fetchImpl?: FetchLike; env?: Record<string, string | undefined> } = {}) {
 		this.#fetch = options.fetchImpl ?? ((url, init) => fetch(url, init) as never);
@@ -254,6 +240,8 @@ export class QuotaProbes {
 	): boolean {
 		const key = probeKey(providerId, entryName);
 		if (this.#inFlight.has(key)) return false;
+		// A delay the provider stated binds before any TTL does, including TTL 0.
+		if (this.cooldownBlocks(providerId, cfg, now) > 0) return false;
 		const ttl = endpointTtl(cfg);
 		if (ttl <= 0) return true;
 		const last = this.#last.get(key);
@@ -262,6 +250,36 @@ export class QuotaProbes {
 		// snapshot is a different source answering a different question.
 		if (snapshot?.source !== "endpoint") return true;
 		return !isSnapshotFresh(snapshot, ttl, now);
+	}
+
+	/**
+	 * Milliseconds left of a provider-stated delay that should stop a probe, or 0.
+	 *
+	 * A pool whose policy has a "wait" step is exempt: it sleeps the delay out inside
+	 * the probe, so stopping it here would only deny it the chance. Everyone else
+	 * stops, and a FORCED pass (which skips `shouldProbe`) still gets this answer
+	 * from `probe` itself, as an error instead of a request.
+	 */
+	cooldownBlocks(providerId: string, cfg: QuotaConfig, now: number): number {
+		const remaining = (this.#cooldown.get(providerId) ?? 0) - now;
+		if (remaining <= 0) return 0;
+		return retryPolicy(cfg)?.steps.some((step) => step.kind === "wait") ? 0 : remaining;
+	}
+
+	/** The instant (epoch ms) until which the provider said to stop asking, or 0. */
+	cooldownUntil(providerId: string): number {
+		return this.#cooldown.get(providerId) ?? 0;
+	}
+
+	/**
+	 * Adopt a pause another SESSION saw (read from the shared cache), so this one
+	 * does not walk into the same 429. A pause already over is ignored, and one
+	 * further out than `EXHAUSTION_CAP_MS` is capped — the file is trusted no more
+	 * than a response header is.
+	 */
+	seedCooldown(providerId: string, until: number): void {
+		const ms = until - Date.now();
+		if (Number.isFinite(ms) && ms > 0) this.#coolDown(providerId, Math.min(ms, EXHAUSTION_CAP_MS));
 	}
 
 	/** Whether a probe for this entry is currently running. */
@@ -315,6 +333,14 @@ export class QuotaProbes {
 		}
 	}
 
+	/**
+	 * One probe: the first attempt, then the retries the pool's policy allows.
+	 *
+	 * Attempt 0 is always a plain request; `onerror` governs only what follows a
+	 * RETRYABLE failure (429, or a transport error / timeout). Anything else is
+	 * final. Without an `onerror` block the loop never engages and this is one
+	 * attempt, as it always was.
+	 */
 	async #run(ctx: ProbeContext, now: number): Promise<QuotaProbeResult> {
 		const endpoint = ctx.cfg.endpoint;
 		if (endpoint && (endpoint.method ?? "GET") === "GET" && endpoint.body !== undefined) {
@@ -323,60 +349,125 @@ export class QuotaProbes {
 			// should name the mistake rather than the 401 it causes.
 			return { error: "quota endpoint sends no body on GET; use POST", at: now };
 		}
-		// Both bounds are cleared on every path in `finally`, so neither outlives the
-		// attempt.
+		let request: ReturnType<typeof buildRequest>;
+		try {
+			request = buildRequest(ctx, this.#env);
+		} catch (error) {
+			return { error: errorText(error), at: now };
+		}
+		if (!request) {
+			return { error: "quota endpoint is not usable (missing url or credential)", at: now };
+		}
+		// The provider said to stop: answer from memory. This is what a forced pass
+		// (which skips `shouldProbe`) gets instead of a request that would only be
+		// refused again.
+		const blocked = this.cooldownBlocks(ctx.providerId, ctx.cfg, Date.now());
+		if (blocked > 0) return { error: rateLimitedText(blocked), at: now };
+
+		const policy = retryPolicy(ctx.cfg);
+		let waited = 0;
+		let retries = 0;
+		let outcome: QuotaProbeResult | Retryable = await this.#attempt(ctx, request, now);
+		while (isRetryable(outcome) && policy && retries < policy.maxRetries) {
+			const step = policy.steps[retries % policy.steps.length];
+			if (!step) break;
+			if (step.kind === "wait") {
+				const ms = waitFor(step, outcome, retries, policy.maxWaitMs - waited);
+				if (ms === undefined) break;
+				waited += ms;
+				if (ms > 0) await sleep(ms);
+			}
+			retries += 1;
+			outcome = await this.#attempt(ctx, request, now);
+		}
+		return isRetryable(outcome) ? { error: outcome.error, at: now } : outcome;
+	}
+
+	/**
+	 * One request, bounded twice, classified as final or retryable.
+	 *
+	 * Both bounds are cleared on every path in `finally`, so neither outlives the
+	 * attempt. The abort tears a real socket down; the guard is what makes the bound
+	 * definitive, because an injected or broken transport may ignore the signal and
+	 * the caller must still not hang. It bounds the body read too.
+	 */
+	async #attempt(
+		ctx: ProbeContext,
+		request: NonNullable<ReturnType<typeof buildRequest>>,
+		now: number,
+	): Promise<QuotaProbeResult | Retryable> {
 		let abortTimer: ReturnType<typeof setTimeout> | undefined;
 		let guardTimer: ReturnType<typeof setTimeout> | undefined;
 		// Declared outside the `try` so the `catch` can ask it whether the failure it
 		// is looking at is our own abort.
 		const controller = new AbortController();
+		let bodyText = "";
 		try {
-			const request = buildRequest(ctx, this.#env);
-			if (!request) {
-				return { error: "quota endpoint is not usable (missing url or credential)", at: now };
-			}
 			const timeoutMs = endpointTimeout(ctx.cfg);
 			abortTimer = setTimeout(() => controller.abort(), timeoutMs);
-			// The abort tears a real socket down; this guard is what makes the bound
-			// definitive, because an injected or broken transport may ignore the
-			// signal entirely and the caller must still not hang.
 			const guard = new Promise<never>((_resolve, reject) => {
-				guardTimer = setTimeout(
-					() => reject(new Error("timed out")),
-					timeoutMs + TIMEOUT_GRACE_MS,
-				);
+				guardTimer = setTimeout(() => reject(new Error("timed out")), timeoutMs + TIMEOUT_GRACE_MS);
 			});
 			const response = await Promise.race([
 				this.#fetch(request.url, { ...request.init, signal: controller.signal }),
 				guard,
 			]);
+			if (response.status === 429) {
+				// The delay is often only in the body, so it is read; failing to read it
+				// costs the delay, never the classification.
+				let text: string | undefined;
+				try {
+					text = await Promise.race([response.text(), guard]);
+				} catch {
+					text = undefined;
+				}
+				const retryAfterMs = parseRetryAfterMs(
+					response.headers?.get("retry-after") ?? undefined,
+					text,
+					Date.now(),
+				);
+				if (retryAfterMs !== undefined) this.#coolDown(ctx.providerId, retryAfterMs);
+				return {
+					retry: true,
+					error: rateLimitedText(retryAfterMs),
+					...(retryAfterMs !== undefined ? { retryAfterMs } : {}),
+				};
+			}
 			if (!response.ok) {
 				return { error: `HTTP ${response.status}`, at: now };
 			}
-			let body: unknown;
-			try {
-				body = JSON.parse(await response.text());
-			} catch {
-				// A 200 that is not JSON is an HTML error page or a proxy interstitial.
-				// The parser's own text ("Unexpected token <") tells the user nothing.
-				return { error: "response was not JSON", at: now };
-			}
-			const snapshot = readSnapshotFromBody(ctx.cfg, body, now);
-			if (!snapshot) return { error: "endpoint returned no recognisable quota fields", at: now };
-			return { snapshot, at: now };
+			bodyText = await Promise.race([response.text(), guard]);
 		} catch (error) {
 			// An abort here is ours by construction (nothing else holds the controller),
 			// so a transport's own abort wording is normalized to the same phrase.
-			const message = controller.signal.aborted
-				? "timed out"
-				: error instanceof Error
-					? error.message
-					: String(error);
-			return { error: message, at: now };
+			return { retry: true, error: controller.signal.aborted ? "timed out" : errorText(error) };
 		} finally {
 			clearTimeout(abortTimer);
 			clearTimeout(guardTimer);
 		}
+		// From here on nothing is retryable: the provider answered, and what it said
+		// is not going to change by asking again.
+		let body: unknown;
+		try {
+			body = JSON.parse(bodyText);
+		} catch {
+			// A 200 that is not JSON is an HTML error page or a proxy interstitial.
+			// The parser's own text ("Unexpected token <") tells the user nothing.
+			return { error: "response was not JSON", at: now };
+		}
+		try {
+			const snapshot = readSnapshotFromBody(ctx.cfg, body, now);
+			if (!snapshot) return { error: "endpoint returned no recognisable quota fields", at: now };
+			return { snapshot, at: now };
+		} catch (error) {
+			return { error: errorText(error), at: now };
+		}
+	}
+
+	/** Remember a provider-stated delay; a longer one is never shortened by a later one. */
+	#coolDown(providerId: string, ms: number): void {
+		const until = Date.now() + ms;
+		if (until > (this.#cooldown.get(providerId) ?? 0)) this.#cooldown.set(providerId, until);
 	}
 
 	/**
@@ -394,7 +485,62 @@ export class QuotaProbes {
 	 */
 	clear(): void {
 		this.#last.clear();
+		// The delay belongs to the config being replaced too (it may point elsewhere).
+		this.#cooldown.clear();
 	}
+}
+
+/** A failed attempt worth another try: a 429, or a transport error / timeout. */
+interface Retryable {
+	retry: true;
+	error: string;
+	/** What the provider said to wait, when it said. */
+	retryAfterMs?: number;
+}
+
+function isRetryable(outcome: QuotaProbeResult | Retryable): outcome is Retryable {
+	return "retry" in outcome;
+}
+
+function errorText(error: unknown): string {
+	return error instanceof Error ? error.message : String(error);
+}
+
+/**
+ * The error a 429 reports. Universal — no config is needed to stop printing a bare
+ * "HTTP 429" — and it names a delay only when the provider gave one.
+ */
+export function rateLimitedText(retryAfterMs?: number): string {
+	if (retryAfterMs === undefined) return "HTTP 429 rate limited";
+	return `HTTP 429 rate limited (retry in ${Math.max(1, Math.ceil(retryAfterMs / 1000))}s)`;
+}
+
+/**
+ * How long a "wait" step sleeps before retry number `retryIndex`, or undefined to
+ * stop retrying.
+ *
+ * `remaining` is what is left of the probe's sleeping budget. A fixed wait is
+ * shortened to fit; a backoff is our own guess, so it is shortened too. A delay
+ * the PROVIDER stated is different: sleeping part of it only earns another 429, so
+ * one that does not fit ends the retries.
+ */
+function waitFor(
+	step: Extract<RetryStep, { kind: "wait" }>,
+	failure: Retryable,
+	retryIndex: number,
+	remaining: number,
+): number | undefined {
+	if (remaining <= 0) return undefined;
+	if (step.ms !== undefined) return Math.min(step.ms, remaining);
+	if (failure.retryAfterMs !== undefined) {
+		return failure.retryAfterMs <= remaining ? failure.retryAfterMs : undefined;
+	}
+	return Math.min(1000 * 2 ** retryIndex, remaining);
+}
+
+/** The only sleeping in this file: bounded by `maxWaitMs`, and only for a pool that opted in. */
+function sleep(ms: number): Promise<void> {
+	return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
 /** Cache key for one pool entry. */
