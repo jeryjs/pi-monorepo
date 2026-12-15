@@ -511,6 +511,60 @@ const CONFIGS = {
 	}
 };
 
+// Strategy-swap notifications (`notifyAdvance`): the same pools as the quota
+// cases above, with the volume setting turned. The swap itself must be identical
+// at every level — only the line shown differs.
+for (const level of ["quiet", "silent"]) {
+	CONFIGS[`quota-first-${level}`] = { ...CONFIGS["quota-sort-quota-first"], notifications: level };
+	CONFIGS[`round-robin-${level}`] = { ...CONFIGS["quota-promote-refresh"], notifications: level };
+}
+
+// Parallel quota probes: four quota-first entries whose usage route answers after a
+// fixed delay, so the spacing between the requests' ARRIVALS at the server says
+// whether they were in flight together (default concurrency) or one at a time
+// (concurrency 1). Same pool, same plan; only the one knob differs.
+const PARALLEL_POOL = (concurrency) => ({
+	...POOL(["p1", "sk-p1"]),
+	providers: [
+		{
+			name: "krtest",
+			strategy: "quota-first",
+			keys: ["p1", "p2", "p3", "p4"].map((name) => ({ name, value: "sk-" + name })),
+			quota: {
+				from: ["endpoint"],
+				endpoint: {
+					url: BASE + "/__quota/usage",
+					ttlMs: 60_000,
+					authFrom: "key",
+					...(concurrency === undefined ? {} : { concurrency }),
+				},
+				quotas: [{ id: "requests", primary: true, usedPct: "used_pct", resetAt: "reset_at", resetFormat: "duration" }],
+			},
+		},
+	],
+});
+CONFIGS["quota-parallel"] = PARALLEL_POOL();
+CONFIGS["quota-serial"] = PARALLEL_POOL(1);
+// Two entries that both fail: the FIRST target is slow, the second answers at once.
+CONFIGS["quota-error-order"] = {
+	...POOL(["slow", "sk-slow"]),
+	providers: [
+		{
+			name: "krtest",
+			strategy: "quota-first",
+			keys: [
+				{ name: "slow", value: "sk-slow" },
+				{ name: "fast", value: "sk-fast" },
+			],
+			quota: {
+				from: ["endpoint"],
+				endpoint: { url: BASE + "/__quota/usage", ttlMs: 60_000, authFrom: "key" },
+				quotas: [{ id: "requests", primary: true, usedPct: "used_pct", resetAt: "reset_at", resetFormat: "duration" }],
+			},
+		},
+	],
+};
+
 // ---------------------------------------------------------------------------
 // fake server
 // ---------------------------------------------------------------------------
@@ -839,6 +893,47 @@ const lastNotify = (events, needle) => {
 			event.message.includes(needle),
 	);
 	return hits.length ? hits[hits.length - 1].message : "";
+};
+/**
+ * Every strategy-swap line (`notifyAdvance`) a session showed, for one strategy.
+ * A rotation line ends "(HTTP <status>, <reason>)", so the "(<strategy>" prefix of
+ * this one cannot match it.
+ */
+const advanceLines = (events, strategy) =>
+	events
+		.filter(
+			(event) =>
+				event.type === "extension_ui_request" &&
+				event.method === "notify" &&
+				typeof event.message === "string" &&
+				event.message.includes(`(${strategy}`),
+		)
+		.map((event) => event.message);
+// The shared quota cache lives in the leases folder (see quota-cache.ts). These
+// helpers write what ANOTHER session would have left there, before pi starts.
+const quotaCacheDir = () => join(AGENT_DIR, "extensions", ".pi-keyrouter-leases");
+const quotaCacheFile = (entry, suffix) => join(quotaCacheDir(), `krtest.${entry}${suffix}`);
+const seedQuotaCache = async (entry, usedPct, resetInMs) => {
+	const { mkdirSync } = await import("node:fs");
+	mkdirSync(quotaCacheDir(), { recursive: true });
+	const now = Date.now();
+	const snapshot = {
+		buckets: [{ id: "requests", kind: "window", unit: "percent", source: "endpoint", usedPct, resetAt: now + resetInMs }],
+		primary: "requests",
+		source: "endpoint",
+		fetchedAt: now,
+	};
+	writeFileSync(
+		quotaCacheFile(entry, ".quota-cache.json"),
+		JSON.stringify({ v: 1, providerId: "krtest", entry, origin: new URL(BASE).origin, snapshot, attemptedAt: now }),
+		"utf8",
+	);
+};
+const claimQuotaEntry = async (entry) => {
+	const { mkdirSync } = await import("node:fs");
+	mkdirSync(quotaCacheDir(), { recursive: true });
+	// This runner is a live process that is not pi: exactly "another session".
+	writeFileSync(quotaCacheFile(entry, ".quota-claim"), `${process.pid}\n`, "utf8");
 };
 /**
  * The entry names of a `/keyrouter quota` table, in the order the table lists them.
@@ -1513,6 +1608,209 @@ const cases = [
 					!trace.some((line) => line.startsWith("quota kralt")),
 					trace.filter((line) => line.startsWith("quota ")).join(" | "),
 				],
+			];
+		},
+	},
+	{
+		// A quota-first pool whose best entry is NOT the one it starts on (`later`
+		// leads the pool and trails the ordering). The first turn boundary swaps onto
+		// `sooner`, and that swap is the line under test: shown at "all" (the config's
+		// default), once — the second turn finds the pick stable and says nothing.
+		name: "advance-quota-first-is-notified-once",
+		config: "quota-sort-quota-first",
+		rpc: true,
+		bootUsageHits: 2,
+		prompts: ["Reply with exactly: PONG", "Reply with exactly: PONG"],
+		plan: QUOTA_SORT_PLAN,
+		expect: ({ events, trace }) => {
+			const lines = advanceLines(events, "quota-first");
+			return [
+				["the pool advanced later -> sooner (trace)", traceHas(trace, "advance krtest later -> sooner"), trace.join(" | ")],
+				["exactly one swap line over two turns (a stable pick is silent)", lines.length === 1, JSON.stringify(lines)],
+				["it names the move and the strategy", /krtest later → sooner \(quota-first/.test(lines[0] ?? ""), lines[0]],
+				[`it carries the promoted entry's own reading (got: ${lines[0]})`, /requests 90%/.test(lines[0] ?? "") && /resets in (59m|1h)/.test(lines[0] ?? ""), lines[0]],
+			];
+		},
+	},
+	{
+		name: "advance-quota-first-quiet-is-silent",
+		config: "quota-first-quiet",
+		rpc: true,
+		bootUsageHits: 2,
+		prompts: ["Reply with exactly: PONG"],
+		plan: QUOTA_SORT_PLAN,
+		expect: ({ events, trace }) => [
+			["the swap still happened", traceHas(trace, "advance krtest later -> sooner"), trace.join(" | ")],
+			["...but quiet shows no swap line", advanceLines(events, "quota-first").length === 0, JSON.stringify(advanceLines(events, "quota-first"))],
+		],
+	},
+	{
+		name: "advance-quota-first-silent-is-silent",
+		config: "quota-first-silent",
+		rpc: true,
+		bootUsageHits: 2,
+		prompts: ["Reply with exactly: PONG"],
+		plan: QUOTA_SORT_PLAN,
+		expect: ({ events, trace }) => [
+			["the swap still happened", traceHas(trace, "advance krtest later -> sooner"), trace.join(" | ")],
+			["...but silent shows no swap line", advanceLines(events, "quota-first").length === 0, JSON.stringify(advanceLines(events, "quota-first"))],
+		],
+	},
+	{
+		// Same pool as promoted-entry-is-refreshed: round-robin walks A -> B at the
+		// first turn boundary. At "all" every strategy swap is shown, round-robin
+		// included (the owner's call: the line is "all"-only, not quota-first-only).
+		name: "advance-round-robin-all-is-notified",
+		config: "quota-promote-refresh",
+		rpc: true,
+		prompts: ["Reply with exactly: PONG"],
+		plan: { byKey: { "sk-b": 429 }, default: "ok", text: "PONG", usage: { status: 200, body: { used_pct: 10, reset_at: "1h0m0s" } } },
+		expect: ({ events, trace }) => {
+			const lines = advanceLines(events, "round-robin");
+			return [
+				["the pool advanced A -> B (trace)", traceHas(trace, "advance krtest A -> B"), trace.join(" | ")],
+				["the first swap line names A -> B", /krtest A → B \(round-robin/.test(lines[0] ?? ""), JSON.stringify(lines)],
+			];
+		},
+	},
+	{
+		name: "advance-round-robin-quiet-is-silent",
+		config: "round-robin-quiet",
+		rpc: true,
+		prompts: ["Reply with exactly: PONG"],
+		plan: { byKey: { "sk-b": 429 }, default: "ok", text: "PONG", usage: { status: 200, body: { used_pct: 10, reset_at: "1h0m0s" } } },
+		expect: ({ events, trace }) => [
+			["the pool advanced A -> B (trace)", traceHas(trace, "advance krtest A -> B"), trace.join(" | ")],
+			["quiet shows no swap line for round-robin", advanceLines(events, "round-robin").length === 0, JSON.stringify(advanceLines(events, "round-robin"))],
+		],
+	},
+	{
+		// The whole pool is read in ONE pass (quota-first initialises every entry), and
+		// each answer is held for 600 ms. Side by side, the four requests reach the
+		// server within a few ms of each other; one at a time they would be 600 ms apart.
+		name: "quota-parallel-pass-probes-side-by-side",
+		config: "quota-parallel",
+		rpc: true,
+		bootUsageHits: 4,
+		prompts: ["/keyrouter quota"],
+		plan: { default: "ok", text: "PONG", usage: { status: 200, delayMs: 600, body: { used_pct: 10, reset_at: "2h0m0s" } } },
+		expect: ({ log }) => {
+			const at = usageHits(log).map((entry) => Date.parse(entry.at));
+			const spread = Math.max(...at) - Math.min(...at);
+			return [
+				["every entry was read, once", at.length === 4, "hits=" + at.length],
+				["...and the requests were in flight together (default concurrency)", spread < 400, "spread=" + spread + "ms"],
+			];
+		},
+	},
+	{
+		name: "quota-serial-pass-when-concurrency-is-one",
+		config: "quota-serial",
+		rpc: true,
+		bootUsageHits: 4,
+		prompts: ["/keyrouter quota"],
+		plan: { default: "ok", text: "PONG", usage: { status: 200, delayMs: 600, body: { used_pct: 10, reset_at: "2h0m0s" } } },
+		expect: ({ log }) => {
+			const at = usageHits(log).map((entry) => Date.parse(entry.at));
+			const spread = Math.max(...at) - Math.min(...at);
+			return [
+				["every entry was read, once", at.length === 4, "hits=" + at.length],
+				["...one after another: three full delays separate first and last", spread >= 1500, "spread=" + spread + "ms"],
+			];
+		},
+	},
+	{
+		// The pool line carries the FIRST failure IN TARGET ORDER. `slow` is the entry in
+		// effect (first target) and answers HTTP 500 after 300 ms; `fast` answers HTTP 503
+		// immediately. Completion order would report 503; target order reports 500.
+		name: "quota-parallel-error-is-first-in-target-order",
+		config: "quota-error-order",
+		rpc: true,
+		bootUsageHits: 2,
+		prompts: ["Reply with exactly: PONG", "/keyrouter quota"],
+		plan: {
+			default: "ok",
+			text: "PONG",
+			usage: {
+				status: 200,
+				body: { used_pct: 10, reset_at: "2h0m0s" },
+				byKey: { "sk-slow": { status: 500, delayMs: 300 }, "sk-fast": { status: 503 } },
+			},
+		},
+		expect: ({ events }) => {
+			const table = lastNotify(events, "keyrouter: quota");
+			return [
+				["the pool line reports the first target's failure, not the first to finish", /last probe failed: HTTP 500/.test(table), table],
+				["...and not the faster entry's", !/last probe failed: HTTP 503/.test(table), table],
+			];
+		},
+	},
+	{
+		// A SECOND session: another pi already read both entries a moment ago and left
+		// its readings in the leases folder. This one must adopt them and ask nobody.
+		name: "quota-cache-seeds-a-second-session-with-no-network",
+		config: "quota-sort-quota-first",
+		rpc: true,
+		before: async () => {
+			await seedQuotaCache("later", 10, 2 * 3600_000);
+			await seedQuotaCache("sooner", 90, 3600_000);
+		},
+		prompts: ["Reply with exactly: PONG", "/keyrouter quota"],
+		plan: QUOTA_SORT_PLAN,
+		expect: ({ events, log, trace }) => {
+			const table = lastNotify(events, "keyrouter: quota");
+			const order = tableRowOrder(table, ["later", "sooner"]);
+			return [
+				["no usage request was made — the shared cache answered", usageHits(log).length === 0, JSON.stringify(usageHits(log).map((entry) => entry.key))],
+				["both entries were seeded from the cache (trace)", traceHas(trace, "later: cache seeded") && traceHas(trace, "sooner: cache seeded"), trace.join(" | ")],
+				["the table carries both readings", !/no reading yet/.test(table) && order.length === 2, table],
+				["...ranked from the borrowed numbers: the soonest reset leads", order.join() === "sooner,later", order.join()],
+			];
+		},
+	},
+	{
+		// Another session is asking RIGHT NOW (a live process holds each entry's claim).
+		// This one must not ask as well, and must leave the other's claim alone.
+		name: "quota-cache-claim-held-by-another-session-means-no-network",
+		config: "quota-sort-quota-first",
+		rpc: true,
+		before: async () => {
+			await claimQuotaEntry("later");
+			await claimQuotaEntry("sooner");
+		},
+		prompts: ["Reply with exactly: PONG", "/keyrouter quota"],
+		plan: QUOTA_SORT_PLAN,
+		expect: ({ log, trace }) => {
+			const claimsKept = ["later", "sooner"].every((entry) => existsSync(quotaCacheFile(entry, ".quota-claim")) && readFileSync(quotaCacheFile(entry, ".quota-claim"), "utf8").trim() === String(process.pid));
+			return [
+				["no usage request was made while another session held the claims", usageHits(log).length === 0, JSON.stringify(usageHits(log).map((entry) => entry.key))],
+				["the pass said why (trace)", traceHas(trace, "another session is probing it"), trace.join(" | ")],
+				["the other session's claims were left untouched", claimsKept],
+			];
+		},
+	},
+	{
+		// What a probe leaves behind for the NEXT session: the numbers, the endpoint's
+		// origin, a timestamp — and nothing a credential could be in.
+		name: "quota-cache-records-what-a-probe-learned",
+		config: "quota-sort-quota-first",
+		rpc: true,
+		bootUsageHits: 2,
+		prompts: ["Reply with exactly: PONG"],
+		plan: QUOTA_SORT_PLAN,
+		expect: () => {
+			const read = (entry) => {
+				const file = quotaCacheFile(entry, ".quota-cache.json");
+				return existsSync(file) ? readFileSync(file, "utf8") : "";
+			};
+			const texts = { later: read("later"), sooner: read("sooner") };
+			const parsed = (text) => { try { return JSON.parse(text); } catch { return undefined; } };
+			const sooner = parsed(texts.sooner);
+			return [
+				["a record exists for each entry the pass read", texts.later !== "" && texts.sooner !== "", JSON.stringify(Object.keys(texts).filter((name) => texts[name] === ""))],
+				["it holds the endpoint's origin and the entry's reading", sooner?.v === 1 && sooner?.origin === new URL(BASE).origin && sooner?.snapshot?.source === "endpoint" && sooner?.snapshot?.buckets?.[0]?.usedPct === 90 && typeof sooner?.attemptedAt === "number", texts.sooner],
+				["...and no key and no URL path", !/sk-|__quota/.test(texts.later + texts.sooner), texts.sooner],
+				["the claims were released", !existsSync(quotaCacheFile("later", ".quota-claim")) && !existsSync(quotaCacheFile("sooner", ".quota-claim"))],
 			];
 		},
 	},

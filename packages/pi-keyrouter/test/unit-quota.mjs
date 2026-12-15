@@ -2698,6 +2698,395 @@ check("isBucketSpent: remaining 5 is NOT spent", isBucketSpent(quotaBucket({ rem
 		JSON.stringify(sortedTiers),
 	);
 
+// ---------------------------------------------------------------------------
+// 11: endpoint.concurrency — config normalisation and the effective value
+// ---------------------------------------------------------------------------
+
+if (configImportError === undefined) {
+	const { endpointConcurrency, DEFAULT_CONCURRENCY, MAX_CONCURRENCY } = await import("../quota.ts");
+	const withConcurrency = (value) =>
+		norm({
+			from: "endpoint",
+			endpoint: { url: "https://x.example/usage", ...(value === undefined ? {} : { concurrency: value }) },
+			quotas: [{ id: "a", usedPct: "p" }],
+		});
+	const concurrencyWarnings = (result) => result.warnings.filter((w) => /concurrency/.test(w));
+
+	const absent = withConcurrency(undefined);
+	check("concurrency: absent is left unset (the reader applies 8)", absent.cfg?.endpoint?.concurrency === undefined && concurrencyWarnings(absent).length === 0);
+	const text = withConcurrency("8");
+	check("concurrency: a string warns and falls back to the default", text.cfg?.endpoint?.concurrency === undefined && concurrencyWarnings(text).length === 1, JSON.stringify(text.warnings));
+	const infinite = withConcurrency(Infinity);
+	check("concurrency: a non-finite number warns and falls back to the default", infinite.cfg?.endpoint?.concurrency === undefined && concurrencyWarnings(infinite).length === 1);
+	const zero = withConcurrency(0);
+	check("concurrency: 0 is serial (1) and is not a mistake worth a warning", zero.cfg?.endpoint?.concurrency === 1 && concurrencyWarnings(zero).length === 0, JSON.stringify(zero.warnings));
+	const negative = withConcurrency(-3);
+	check("concurrency: a negative number clamps to 1 with a warning", negative.cfg?.endpoint?.concurrency === 1 && concurrencyWarnings(negative).length === 1, JSON.stringify(negative.warnings));
+	const huge = withConcurrency(99);
+	check("concurrency: above the cap clamps to 32 with a warning", huge.cfg?.endpoint?.concurrency === 32 && concurrencyWarnings(huge).length === 1 && /clamped/.test(huge.warnings.join()), JSON.stringify(huge.warnings));
+	const fraction = withConcurrency(2.9);
+	check("concurrency: a fraction is floored", fraction.cfg?.endpoint?.concurrency === 2 && concurrencyWarnings(fraction).length === 0);
+	const sliver = withConcurrency(0.4);
+	check("concurrency: a fraction below 1 is serial", sliver.cfg?.endpoint?.concurrency === 1 && concurrencyWarnings(sliver).length === 0);
+	check("concurrency: 32 itself is accepted unchanged", withConcurrency(32).cfg?.endpoint?.concurrency === 32 && concurrencyWarnings(withConcurrency(32)).length === 0);
+
+	const ep = (concurrency) => ({ endpoint: { url: "https://x.example/usage", ...(concurrency === undefined ? {} : { concurrency }) } });
+	check("endpointConcurrency: unset is the default", endpointConcurrency(ep(undefined)) === DEFAULT_CONCURRENCY && DEFAULT_CONCURRENCY === 8);
+	check("endpointConcurrency: a configured value is used", endpointConcurrency(ep(5)) === 5);
+	check("endpointConcurrency: never above the cap, even from a config built in code", endpointConcurrency(ep(500)) === MAX_CONCURRENCY && MAX_CONCURRENCY === 32);
+	check("endpointConcurrency: 0, negative and fractions below 1 are serial", [0, -4, 0.2].every((v) => endpointConcurrency(ep(v)) === 1));
+	check("endpointConcurrency: a non-number is the default", endpointConcurrency(ep("3")) === DEFAULT_CONCURRENCY);
+}
+
+// ---------------------------------------------------------------------------
+// 12: endpoint.onerror — retry grammar, Retry-After, cooldown, the retry loop
+// ---------------------------------------------------------------------------
+
+{
+	const { parseRetryStep, parseWaitDuration, parseRetryAfterMs, retryPolicy } = await import("../quota.ts");
+
+	check(
+		"onerror: wait durations parse (ms, s, m, bare seconds)",
+		parseWaitDuration("250ms") === 250 && parseWaitDuration("30s") === 30_000 && parseWaitDuration("1m") === 60_000 && parseWaitDuration("5") === 5000,
+	);
+	check(
+		"onerror: wait durations refuse other units, fractions, signs and blanks",
+		["1h", "1.5s", "-1s", "", "s", "abc"].every((text) => parseWaitDuration(text) === undefined),
+	);
+	check(
+		"onerror: the step grammar is direct / wait / wait:<duration>, case-sensitive",
+		sameShape(parseRetryStep("direct"), { kind: "direct" }) &&
+			sameShape(parseRetryStep("wait"), { kind: "wait" }) &&
+			sameShape(parseRetryStep("wait:30s"), { kind: "wait", ms: 30_000 }) &&
+			sameShape(parseRetryStep(" wait:1m "), { kind: "wait", ms: 60_000 }) &&
+			["proxy", "Wait", "WAIT", "wait:", "wait:abc", "direct:1"].every((token) => parseRetryStep(token) === undefined),
+	);
+
+	const NOW_S = NOW;
+	check("onerror: Retry-After in seconds", parseRetryAfterMs("30", undefined, NOW_S) === 30_000);
+	check("onerror: Retry-After as an HTTP date", parseRetryAfterMs(new Date(NOW_S + 5000).toUTCString(), undefined, NOW_S) === 5000);
+	check("onerror: the header wins over the body", parseRetryAfterMs("30", "try again in 7 s", NOW_S) === 30_000);
+	check("onerror: the body is the fallback", parseRetryAfterMs(null, "Too many allowance checks from this address. Please try again in 12 s.", NOW_S) === 12_000);
+	check("onerror: nothing stated is undefined, never invented", parseRetryAfterMs(undefined, "nope", NOW_S) === undefined && parseRetryAfterMs("", undefined, NOW_S) === undefined);
+	check("onerror: a fraction is not mistaken for a date", parseRetryAfterMs("1.5", undefined, NOW_S) === undefined);
+	check("onerror: a provider cannot bench the pool past the exhaustion cap", parseRetryAfterMs("999999", undefined, NOW_S) === EXHAUSTION_CAP_MS);
+
+	const policyOf = (onerror) => retryPolicy({ ...tokenharborCfg, endpoint: { ...tokenharborCfg.endpoint, ...(onerror === undefined ? {} : { onerror }) } });
+	check("onerror: no block means no policy", policyOf(undefined) === undefined);
+	check("onerror: maxRetries 0 means no policy", policyOf({ maxRetries: 0, retryUsing: ["wait"] }) === undefined);
+	check(
+		"onerror: defaults are [wait] and 60s",
+		sameShape(policyOf({ maxRetries: 2 }), { maxRetries: 2, steps: [{ kind: "wait" }], maxWaitMs: 60_000 }),
+	);
+	check("onerror: no usable step means no policy", policyOf({ maxRetries: 2, retryUsing: ["proxy"] }) === undefined);
+	check("onerror: a config built in code is clamped to 8 retries and 300s", sameShape([policyOf({ maxRetries: 50, maxWaitMs: 9e9 })?.maxRetries, policyOf({ maxRetries: 50, maxWaitMs: 9e9 })?.maxWaitMs], [8, 300_000]));
+}
+
+if (configImportError === undefined) {
+	const onerrorOf = (onerror) =>
+		norm({ from: "endpoint", endpoint: { url: "https://x.example/usage", ...(onerror === undefined ? {} : { onerror }) }, quotas: [{ id: "a", usedPct: "p" }] });
+	const onerrorWarnings = (result) => result.warnings.filter((w) => /onerror/.test(w));
+
+	const absent = onerrorOf(undefined);
+	check("onerror config: absent stays absent without a warning", absent.cfg?.endpoint?.onerror === undefined && absent.warnings.length === 0);
+	const full = onerrorOf({ maxRetries: 3, retryUsing: ["direct", "wait", "wait:30s"], maxWaitMs: 20_000 });
+	check("onerror config: a valid block is kept as written", sameShape(full.cfg?.endpoint?.onerror, { maxRetries: 3, retryUsing: ["direct", "wait", "wait:30s"], maxWaitMs: 20_000 }) && onerrorWarnings(full).length === 0, JSON.stringify(full.warnings));
+	const mixed = onerrorOf({ maxRetries: 2, retryUsing: ["wait", "proxy", "wait:xyz", 7, " wait:1m "] });
+	check("onerror config: bad tokens are dropped one by one, each with a warning", sameShape(mixed.cfg?.endpoint?.onerror?.retryUsing, ["wait", "wait:1m"]) && onerrorWarnings(mixed).length === 3, JSON.stringify(mixed.warnings));
+	const none = onerrorOf({ maxRetries: 2, retryUsing: ["proxy", "nope"] });
+	check("onerror config: no usable token disables onerror and says so", none.cfg?.endpoint?.onerror === undefined && /no usable step/.test(none.warnings.join()), JSON.stringify(none.warnings));
+	check("onerror config: an empty list disables onerror", onerrorOf({ retryUsing: [] }).cfg?.endpoint?.onerror === undefined);
+	check("onerror config: retryUsing absent is left absent for the reader's default", onerrorOf({ maxRetries: 2 }).cfg?.endpoint?.onerror?.retryUsing === undefined);
+	const textRetries = onerrorOf({ maxRetries: "3" });
+	check("onerror config: a non-number maxRetries warns and falls back", textRetries.cfg?.endpoint?.onerror?.maxRetries === undefined && onerrorWarnings(textRetries).length === 1);
+	check("onerror config: maxRetries above 8 clamps with a warning", onerrorOf({ maxRetries: 50 }).cfg?.endpoint?.onerror?.maxRetries === 8 && onerrorWarnings(onerrorOf({ maxRetries: 50 })).length === 1);
+	check("onerror config: a negative maxRetries clamps to 0 with a warning", onerrorOf({ maxRetries: -1 }).cfg?.endpoint?.onerror?.maxRetries === 0 && onerrorWarnings(onerrorOf({ maxRetries: -1 })).length === 1);
+	check("onerror config: maxRetries is floored", onerrorOf({ maxRetries: 2.9 }).cfg?.endpoint?.onerror?.maxRetries === 2);
+	check("onerror config: maxWaitMs above 300000 clamps with a warning", onerrorOf({ maxWaitMs: 999_999 }).cfg?.endpoint?.onerror?.maxWaitMs === 300_000 && onerrorWarnings(onerrorOf({ maxWaitMs: 999_999 })).length === 1);
+	check("onerror config: a negative maxWaitMs falls back to the default with a warning", onerrorOf({ maxWaitMs: -5 }).cfg?.endpoint?.onerror?.maxWaitMs === undefined && onerrorWarnings(onerrorOf({ maxWaitMs: -5 })).length === 1);
+	const notObject = onerrorOf("wait");
+	check("onerror config: a non-object is ignored with a warning, and the endpoint survives", notObject.cfg?.endpoint?.url === "https://x.example/usage" && notObject.cfg.endpoint.onerror === undefined && onerrorWarnings(notObject).length === 1);
+}
+
+{
+	const respond429 = (retryAfter, body = { error: "rate_limited" }) => ({
+		ok: false,
+		status: 429,
+		headers: { get: (name) => (name.toLowerCase() === "retry-after" ? (retryAfter ?? null) : null) },
+		json: async () => body,
+		text: async () => JSON.stringify(body),
+	});
+	const withOnError = (onerror, endpointExtra = {}) => ({
+		...tokenharborCfg,
+		endpoint: { ...tokenharborCfg.endpoint, ...(onerror === undefined ? {} : { onerror }), ...endpointExtra },
+	});
+	const other = { name: "other", value: "sk-other" };
+
+	// No onerror: one attempt, an informative error, and a pool-wide pause.
+	{
+		const transport = fakeFetch(() => respond429("30"));
+		const probes = new QuotaProbes({ fetchImpl: transport.impl, env: {} });
+		const result = await probes.probe(keyCtx(), NOW);
+		check("429: without onerror there is exactly one attempt", transport.calls.length === 1);
+		check("429: the error names the delay instead of a bare HTTP 429", result.snapshot === undefined && result.error === "HTTP 429 rate limited (retry in 30s)", result.error);
+		check("429: the pause is pool-wide — another entry is not probed either", probes.shouldProbe("tokenharbor", "other", tokenharborCfg, undefined, Date.now()) === false);
+		check("429: ...and another provider is untouched", probes.shouldProbe("someone-else", "other", tokenharborCfg, undefined, Date.now()) === true);
+		const forced = await probes.probe(keyCtx(tokenharborCfg, other), NOW);
+		check("429: a FORCED probe during the pause sends nothing and reports why", transport.calls.length === 1 && /rate limited \(retry in \d+s\)/.test(forced.error ?? ""), forced.error);
+		probes.clear();
+		check("429: a config reload forgets the pause", probes.shouldProbe("tokenharbor", "other", tokenharborCfg, undefined, Date.now()) === true);
+	}
+	// A bare 429 states nothing, so nothing is invented.
+	{
+		const transport = fakeFetch(() => respond429(undefined));
+		const probes = new QuotaProbes({ fetchImpl: transport.impl, env: {} });
+		const result = await probes.probe(keyCtx(), NOW);
+		check("429: a bare 429 reads 'rate limited' with no made-up delay", result.error === "HTTP 429 rate limited", result.error);
+		check("429: ...and sets no pause", probes.shouldProbe("tokenharbor", "other", tokenharborCfg, undefined, Date.now()) === true);
+	}
+	// The body is the fallback source of the delay.
+	{
+		const transport = fakeFetch(() => respond429(undefined, { error: "rate_limited", message: "Too many allowance checks from this address. Please try again in 7 s." }));
+		const probes = new QuotaProbes({ fetchImpl: transport.impl, env: {} });
+		const result = await probes.probe(keyCtx(), NOW);
+		check("429: the delay is read from the body when no header carries it", result.error === "HTTP 429 rate limited (retry in 7s)", result.error);
+	}
+	// A waiting policy retries to success, and is exempt from the pause.
+	{
+		const cfg = withOnError({ maxRetries: 2, retryUsing: ["wait:20ms"], maxWaitMs: 500 });
+		const transport = fakeFetch((_url, _init, n) => (n < 3 ? respond429("30") : jsonResponse(tokenharborBody)));
+		const probes = new QuotaProbes({ fetchImpl: transport.impl, env: {} });
+		const started = Date.now();
+		const result = await probes.probe(keyCtx(cfg), NOW);
+		const elapsed = Date.now() - started;
+		check("onerror: two 429s then success is three attempts and a reading", transport.calls.length === 3 && result.snapshot !== undefined, JSON.stringify({ calls: transport.calls.length, error: result.error }));
+		check("onerror: each retry slept its fixed wait first", elapsed >= 35, "elapsed=" + elapsed);
+		check("onerror: a waiting pool is not stopped by the pause it will sleep out", probes.cooldownBlocks("tokenharbor", cfg, Date.now()) === 0 && probes.shouldProbe("tokenharbor", "other", cfg, undefined, Date.now()) === true);
+		check("onerror: ...while the same pause stops a pool with no wait step", probes.cooldownBlocks("tokenharbor", tokenharborCfg, Date.now()) > 0);
+	}
+	// Exhaustion.
+	{
+		const cfg = withOnError({ maxRetries: 2, retryUsing: ["wait:5ms"], maxWaitMs: 500 });
+		const transport = fakeFetch(() => respond429(undefined));
+		const probes = new QuotaProbes({ fetchImpl: transport.impl, env: {} });
+		const result = await probes.probe(keyCtx(cfg), NOW);
+		check("onerror: exhausted retries report rate limited and no reading", transport.calls.length === 3 && result.snapshot === undefined && result.error === "HTTP 429 rate limited", JSON.stringify({ calls: transport.calls.length, error: result.error }));
+	}
+	// Cycling.
+	{
+		const cfg = withOnError({ maxRetries: 4, retryUsing: ["direct", "wait:10ms"], maxWaitMs: 500 });
+		const transport = fakeFetch(() => respond429(undefined));
+		const probes = new QuotaProbes({ fetchImpl: transport.impl, env: {} });
+		const started = Date.now();
+		await probes.probe(keyCtx(cfg), NOW);
+		const elapsed = Date.now() - started;
+		check("onerror: retryUsing cycles — four retries are five attempts", transport.calls.length === 5, "calls=" + transport.calls.length);
+		check("onerror: ...and only the two wait steps of the four slept", elapsed >= 18, "elapsed=" + elapsed);
+	}
+	// Final statuses are never retried.
+	for (const status of [401, 403, 500]) {
+		const cfg = withOnError({ maxRetries: 3, retryUsing: ["direct"] });
+		const transport = fakeFetch(() => jsonResponse({ error: "x" }, status));
+		const probes = new QuotaProbes({ fetchImpl: transport.impl, env: {} });
+		const result = await probes.probe(keyCtx(cfg), NOW);
+		check("onerror: HTTP " + status + " is final — one attempt, no retry of a rejected credential", transport.calls.length === 1 && result.error === "HTTP " + status, JSON.stringify({ calls: transport.calls.length, error: result.error }));
+	}
+	{
+		const cfg = withOnError({ maxRetries: 3, retryUsing: ["direct"] });
+		const transport = fakeFetch(() => ({ ok: true, status: 200, json: async () => ({}), text: async () => "<html>" }));
+		const probes = new QuotaProbes({ fetchImpl: transport.impl, env: {} });
+		const result = await probes.probe(keyCtx(cfg), NOW);
+		check("onerror: a 200 that is not JSON is final", transport.calls.length === 1 && result.error === "response was not JSON");
+	}
+	// Transport errors are retryable.
+	{
+		const cfg = withOnError({ maxRetries: 2, retryUsing: ["direct"] });
+		const transport = fakeFetch((_url, _init, n) => (n === 1 ? Promise.reject(new Error("socket hang up")) : jsonResponse(tokenharborBody)));
+		const probes = new QuotaProbes({ fetchImpl: transport.impl, env: {} });
+		const result = await probes.probe(keyCtx(cfg), NOW);
+		check("onerror: a transport error is retried", transport.calls.length === 2 && result.snapshot !== undefined, JSON.stringify({ calls: transport.calls.length, error: result.error }));
+		const bare = fakeFetch(() => Promise.reject(new Error("socket hang up")));
+		const noPolicy = new QuotaProbes({ fetchImpl: bare.impl, env: {} });
+		const failed = await noPolicy.probe(keyCtx(), NOW);
+		check("onerror: without a policy a transport error is one attempt, reported as before", bare.calls.length === 1 && failed.error === "socket hang up", failed.error);
+	}
+	// The sleeping budget.
+	{
+		const cfg = withOnError({ maxRetries: 3, retryUsing: ["wait"], maxWaitMs: 100 });
+		const transport = fakeFetch(() => respond429("30"));
+		const probes = new QuotaProbes({ fetchImpl: transport.impl, env: {} });
+		const started = Date.now();
+		const result = await probes.probe(keyCtx(cfg), NOW);
+		check("onerror: a Retry-After longer than the budget ends the retries without sleeping", transport.calls.length === 1 && Date.now() - started < 400 && result.error === "HTTP 429 rate limited (retry in 30s)", JSON.stringify({ calls: transport.calls.length, error: result.error }));
+	}
+	{
+		const cfg = withOnError({ maxRetries: 5, retryUsing: ["wait"], maxWaitMs: 30 });
+		const transport = fakeFetch(() => respond429(undefined));
+		const probes = new QuotaProbes({ fetchImpl: transport.impl, env: {} });
+		const started = Date.now();
+		await probes.probe(keyCtx(cfg), NOW);
+		check("onerror: backoff spends the whole budget once, then stops", transport.calls.length === 2 && Date.now() - started < 600, "calls=" + transport.calls.length);
+	}
+}
+
+// ---------------------------------------------------------------------------
+// 13: the shared quota cache — verdicts, the on-disk record, claims, prune
+// ---------------------------------------------------------------------------
+
+{
+	const { cacheVerdict, FORCED_PASS_FLOOR_MS } = await import("../quota.ts");
+	const snap = (fetchedAt, source = "endpoint") => ({ buckets: [{ id: "a", kind: "window", unit: "percent", usedPct: 1 }], source, fetchedAt });
+	const verdict = (over) => cacheVerdict({ force: false, all: false, ttlMs: 60_000, now: NOW, snapshot: undefined, attemptedAt: undefined, ...over });
+	check("verdict: nothing known means probe", verdict({}) === "probe");
+	check("verdict: a fresh endpoint reading skips", verdict({ snapshot: snap(NOW - 10_000) }) === "skip-fresh");
+	check("verdict: a stale endpoint reading probes", verdict({ snapshot: snap(NOW - 120_000) }) === "probe");
+	check("verdict: a fresh HEADER reading never vetoes the probe", verdict({ snapshot: snap(NOW - 1000, "headers") }) === "probe");
+	check("verdict: another session's recent attempt throttles, even a failed one with no reading", verdict({ attemptedAt: NOW - 10_000 }) === "skip-attempted");
+	check("verdict: an old attempt does not", verdict({ attemptedAt: NOW - 90_000 }) === "probe");
+	check("verdict: TTL 0 always probes", verdict({ ttlMs: 0, snapshot: snap(NOW), attemptedAt: NOW }) === "probe");
+	check("verdict: an attempt time from the future is garbage, not a throttle", verdict({ attemptedAt: NOW + HOUR }) === "probe");
+	check("verdict: forced, a reading inside the floor skips", verdict({ force: true, snapshot: snap(NOW - 5000) }) === "skip-floor" && FORCED_PASS_FLOOR_MS === 15_000);
+	check("verdict: forced, an attempt inside the floor skips too", verdict({ force: true, attemptedAt: NOW - 5000 }) === "skip-floor");
+	check("verdict: forced bypasses the TTL once past the floor", verdict({ force: true, snapshot: snap(NOW - 20_000) }) === "probe");
+	check("verdict: forced, a header reading does not count toward the floor", verdict({ force: true, snapshot: snap(NOW - 1000, "headers") }) === "probe");
+	check("verdict: --all (forced + all) bypasses the floor", verdict({ force: true, all: true, snapshot: snap(NOW - 1000), attemptedAt: NOW - 1000 }) === "probe");
+}
+
+{
+	const probes = new QuotaProbes({ fetchImpl: fakeFetch(() => jsonResponse(tokenharborBody)).impl, env: {} });
+	const transport = fakeFetch(() => jsonResponse(tokenharborBody));
+	const seeded = new QuotaProbes({ fetchImpl: transport.impl, env: {} });
+	check("seedCooldown: nothing known is 0", probes.cooldownUntil("tokenharbor") === 0);
+	seeded.seedCooldown("tokenharbor", Date.now() - 1000);
+	check("seedCooldown: a pause already over is not adopted", seeded.cooldownUntil("tokenharbor") === 0);
+	seeded.seedCooldown("tokenharbor", Date.now() + 30_000);
+	const until = seeded.cooldownUntil("tokenharbor");
+	check("seedCooldown: a pause another session saw is adopted", until > Date.now() + 25_000 && until <= Date.now() + 30_000);
+	check("seedCooldown: ...and stops a normal probe", seeded.shouldProbe("tokenharbor", "x", tokenharborCfg, undefined, Date.now()) === false);
+	const forced = await seeded.probe(keyCtx(), NOW);
+	check("seedCooldown: ...a forced probe sends nothing and says why", transport.calls.length === 0 && /rate limited/.test(forced.error ?? ""), forced.error);
+	const far = new QuotaProbes({ fetchImpl: transport.impl, env: {} });
+	far.seedCooldown("tokenharbor", Date.now() + 24 * HOUR);
+	check("seedCooldown: a pause from a file is capped like any other", far.cooldownUntil("tokenharbor") <= Date.now() + EXHAUSTION_CAP_MS + 50);
+}
+
+if (configImportError === undefined) {
+	const fsm = await import("node:fs");
+	const osm = await import("node:os");
+	const pathm = await import("node:path");
+	const { spawn, spawnSync } = await import("node:child_process");
+	const { QuotaCacheStore, endpointOrigin, claimTtlMs, cleanError } = await import("../quota-cache.ts");
+	const dir = fsm.mkdtempSync(pathm.join(osm.tmpdir(), "kr-qcache-"));
+	// A second, genuinely live process: the claim cases need an owner that is not us.
+	const other = spawn(process.execPath, ["-e", "setTimeout(() => {}, 60000)"], { stdio: "ignore" });
+	const dead = spawnSync(process.execPath, ["-e", ""]).pid;
+	try {
+		const ORIGIN = "https://tokenharbor.example";
+		const rec = (over = {}) => ({
+			v: 1,
+			providerId: "tokenharbor",
+			entry: "k 1",
+			origin: ORIGIN,
+			snapshot: { buckets: [{ id: "free", kind: "window", unit: "percent", usedPct: 42 }], primary: "free", source: "endpoint", fetchedAt: NOW },
+			attemptedAt: NOW,
+			...over,
+		});
+		const store = new QuotaCacheStore(dir);
+		check("cache: save succeeds", store.save(rec()) === true);
+		check("cache: the record round-trips", sameShape(store.load("tokenharbor", "k 1", ORIGIN, NOW + 1000), rec()));
+		const names = fsm.readdirSync(dir);
+		check("cache: named like a lease (percent-encoded), no temp file left behind", names.includes("tokenharbor.k%201.quota-cache.json") && !names.some((n) => n.endsWith(".tmp")), JSON.stringify(names));
+		check("cache: the file holds the origin and numbers only", sameShape(Object.keys(JSON.parse(fsm.readFileSync(store.recordFile("tokenharbor", "k 1"), "utf8"))).sort(), ["attemptedAt", "entry", "origin", "providerId", "snapshot", "v"]));
+		check("cache: a different origin ignores the record (endpoint reconfigured)", store.load("tokenharbor", "k 1", "https://elsewhere.example", NOW) === null);
+		fsm.copyFileSync(store.recordFile("tokenharbor", "k 1"), store.recordFile("tokenharbor", "k 2"));
+		check("cache: a record that names another entry is ignored", store.load("tokenharbor", "k 2", ORIGIN, NOW) === null);
+		check("cache: so is one that names another provider", store.load("other", "k 1", ORIGIN, NOW) === null);
+		check("cache: a missing record is null", store.load("tokenharbor", "nobody", ORIGIN, NOW) === null);
+		fsm.writeFileSync(store.recordFile("tokenharbor", "bad"), "{nope");
+		check("cache: corrupt JSON is null", store.load("tokenharbor", "bad", ORIGIN, NOW) === null);
+		fsm.writeFileSync(store.recordFile("tokenharbor", "bad"), JSON.stringify([1, 2]));
+		check("cache: a JSON array is null", store.load("tokenharbor", "bad", ORIGIN, NOW) === null);
+		store.save(rec({ entry: "v2", v: 2 }));
+		check("cache: an unknown version is ignored", store.load("tokenharbor", "v2", ORIGIN, NOW) === null);
+		store.save(rec({ entry: "fut", snapshot: { ...rec().snapshot, fetchedAt: NOW + HOUR } }));
+		const future = store.load("tokenharbor", "fut", ORIGIN, NOW);
+		check("cache: a snapshot from the future is dropped, the attempt time is kept", future !== null && future.snapshot === undefined && future.attemptedAt === NOW);
+		store.save(rec({ entry: "empty", snapshot: { buckets: [], source: "endpoint", fetchedAt: NOW } }));
+		check("cache: a snapshot with no buckets is dropped", store.load("tokenharbor", "empty", ORIGIN, NOW)?.snapshot === undefined);
+		store.save(rec({ entry: "fa", attemptedAt: NOW + HOUR }));
+		check("cache: an attempt from the future is not believed at all", store.load("tokenharbor", "fa", ORIGIN, NOW) === null);
+		store.save(rec({ entry: "rl", snapshot: undefined, error: "HTTP 429 rate limited (retry in 30s)", retryAfterUntil: NOW + 30_000 }));
+		const limited = store.load("tokenharbor", "rl", ORIGIN, NOW);
+		check("cache: a rate-limit record keeps its error and the pause", limited?.retryAfterUntil === NOW + 30_000 && /429/.test(limited.error ?? "") && limited.snapshot === undefined);
+
+		check("origin: userinfo, path and query are dropped, the host is lowercased", endpointOrigin("https://u:p@Tokenharbor.example:8443/api/x?key=SECRET") === "https://tokenharbor.example:8443");
+		check("origin: an unusable URL turns the cache off for that entry", endpointOrigin("not a url") === undefined && endpointOrigin("file:///x") === undefined && endpointOrigin("") === undefined);
+		check("error text: kept short, and dropped if it looks like it carries a URL", cleanError("socket hang up") === "socket hang up" && cleanError("GET https://x.example/?k=1 failed") === undefined && cleanError("x".repeat(500))?.length === 160 && cleanError(undefined) === undefined);
+		check("claim ttl: one attempt plus grace by default", claimTtlMs({ ...tokenharborCfg }) === 50 + 15_000);
+		check("claim ttl: a pool that retries and waits is given its whole worst case", claimTtlMs({ ...tokenharborCfg, endpoint: { ...tokenharborCfg.endpoint, onerror: { maxRetries: 2, retryUsing: ["wait"], maxWaitMs: 1000 } } }) === 50 * 3 + 1000 + 15_000);
+
+		// --- claims
+		const a = new QuotaCacheStore(dir, { pid: process.pid });
+		const b = new QuotaCacheStore(dir, { pid: other.pid });
+		check("claim: the first claimant acquires", a.claim("p", "e", 60_000) === "acquired");
+		check("claim: a second live process is told it is held", b.claim("p", "e", 60_000) === "held");
+		b.release("p", "e");
+		check("claim: release by a non-owner removes nothing", b.claim("p", "e", 60_000) === "held" && fsm.existsSync(a.claimFile("p", "e")));
+		check("claim: the owner re-claiming is not a conflict", a.claim("p", "e", 60_000) === "acquired");
+		a.release("p", "e");
+		check("claim: once released, the other process can take it", b.claim("p", "e", 60_000) === "acquired");
+		b.release("p", "e");
+		check("claim: release removes the file", !fsm.existsSync(a.claimFile("p", "e")));
+		fsm.writeFileSync(a.claimFile("p", "e"), dead + "\n");
+		check("claim: a claim whose owner is dead is taken over", a.claim("p", "e", 60_000) === "acquired" && fsm.readFileSync(a.claimFile("p", "e"), "utf8").trim() === String(process.pid));
+		a.release("p", "e");
+		fsm.writeFileSync(a.claimFile("p", "e"), other.pid + "\n");
+		const longAgo = new Date(Date.now() - 10 * 60_000);
+		fsm.utimesSync(a.claimFile("p", "e"), longAgo, longAgo);
+		check("claim: a live owner's claim older than ITS ttl is abandoned all the same", a.claim("p", "e", 1000) === "acquired");
+		a.release("p", "e");
+		const broken = new QuotaCacheStore(pathm.join(dir, "tokenharbor.k%201.quota-cache.json", "under-a-file"));
+		check("claim: no usable directory means unavailable (the caller proceeds)", broken.claim("p", "e", 1000) === "unavailable");
+		check("cache: no usable directory means save false, load null, prune silent", broken.save(rec()) === false && broken.load("tokenharbor", "k 1", ORIGIN, NOW) === null && (broken.prune(Date.now()), true));
+
+		// --- prune
+		const DAY = 24 * HOUR;
+		const age = (name, ageMs, content = "x") => {
+			const file = pathm.join(dir, name);
+			fsm.writeFileSync(file, content);
+			const when = new Date(Date.now() - ageMs);
+			fsm.utimesSync(file, when, when);
+			return file;
+		};
+		const oldTmp = age("pz.k.quota-cache.json.1.abc.tmp", 2 * HOUR);
+		const freshTmp = age("pz.k.quota-cache.json.2.abc.tmp", 1000);
+		const foreignTmp = age("config.write.tmp", 2 * HOUR);
+		const oldRecord = age("pz.old.quota-cache.json", 31 * DAY);
+		const freshRecord = age("pz.new.quota-cache.json", DAY);
+		const deadClaim = age("pz.dead.quota-claim", 1000, dead + "\n");
+		const liveClaim = age("pz.live.quota-claim", 1000, other.pid + "\n");
+		const emptyClaim = age("pz.empty.quota-claim", 1000, "");
+		const lease = age("pz.k.lease", 40 * DAY, "1\n");
+		const pruner = new QuotaCacheStore(dir);
+		pruner.prune(Date.now());
+		const gone = (f) => !fsm.existsSync(f);
+		check("prune: temp files over an hour old go", gone(oldTmp) && !gone(freshTmp));
+		check("prune: another module's temp file is never touched", !gone(foreignTmp));
+		check("prune: cache files untouched for 30 days go", gone(oldRecord) && !gone(freshRecord));
+		check("prune: a claim whose owner is dead goes, a live one stays", gone(deadClaim) && !gone(liveClaim));
+		check("prune: an empty claim younger than a minute may still be being written", !gone(emptyClaim));
+		check("prune: a lease is never touched", !gone(lease));
+		const stray = age("pz.k.quota-cache.json.3.abc.tmp", 2 * HOUR);
+		pruner.prune(Date.now());
+		check("prune: a second pass inside the hour does nothing", !gone(stray));
+		pruner.prune(Date.now() + 2 * HOUR);
+		check("prune: a later pass does", gone(stray));
+	} finally {
+		other.kill();
+		fsm.rmSync(dir, { recursive: true, force: true });
+	}
+}
+
 console.log(
 	`\n${checks - failures}/${checks} quota checks pass` +
 		(configImportError === undefined ? "" : " (sections 9 and 10, config.ts, were SKIPPED — see above)"),
