@@ -1,12 +1,8 @@
 # pi-extensions
 
-Monorepo for my [Pi](https://pi.dev/) extensions. Packages that get released to
-npm live in `packages/`; small single-feature extensions that are never published
-live in `extensions/`.
-
-`extensions/zpi-tps-footer/` is the one exception: a **vendored copy** of someone
-else's package (`@semanaut/zpi-tps-footer`) that was deleted from npm and could no
-longer be found on GitHub, kept here verbatim so it isn't lost.
+Monorepo for my [Pi](https://pi.dev/) extensions. 
+- Packages that get released tonpm live in `packages/`;
+- small single-feature extensions that are never published live in `extensions/`.
 
 | Name | Directory |
 | --- | --- |
@@ -17,8 +13,8 @@ longer be found on GitHub, kept here verbatim so it isn't lost.
 | compaction_model | [`extensions/compaction-model.ts`](./extensions/compaction-model.ts) — compaction on a dedicated large-context free model |
 | cx_providers | [`extensions/cx-providers.ts`](./extensions/cx-providers.ts) — custom providers with curated model catalogs |
 | reverse_gateway | [`extensions/pi-reverse-gateway.ts`](./extensions/pi-reverse-gateway.ts) — OpenAI/Anthropic-compatible API over pi's live registry — **requires the `hook-stream` patch** |
-| screen | [`extensions/screen.ts`](./extensions/screen.ts) — screen and window capture tool |
-| skills | [`extensions/skills.ts`](./extensions/skills.ts) — browse, inspect and load agent skills |
+| screen | [`extensions/screen.ts`](./extensions/screen.ts) — screen and window capture tool using AHK |
+| skills | [`extensions/skills.ts`](./extensions/skills.ts) — browse, inspect and load agent skills, writing to settings.json |
 | zpi_tps_footer | [`extensions/zpi-tps-footer`](./extensions/zpi-tps-footer) — live tokens/s + session id in the footer — **vendored copy** of `@semanaut/zpi-tps-footer`, deleted upstream; see its [README](./extensions/zpi-tps-footer/README.md) |
 
 ## Install
