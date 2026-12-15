@@ -132,6 +132,8 @@ does — headers keep arriving while a request is answered, so letting one veto 
 | `body` | — | JSON body for a `POST`. Strings inside it may interpolate. |
 | `timeoutMs` | `10000` | Hard cap on one attempt, so a hung provider cannot hold the slot. |
 | `ttlMs` | `60000` | How long a reading stays fresh. Raising this is the cheapest way to cut cost. |
+| `concurrency` | `8` | How many entries of the pool one pass probes at the same time (1–32; `1` or `0` is serial). Lower it for a provider that limits by concurrency or burst. |
+| `onerror` | — | Retry policy for a rate-limited or unreachable endpoint — see [Rate-limited endpoints](#rate-limited-endpoints-and-shared-readings). Absent: never retry. |
 
 There is no field for *how much* of the pool a pass reads — `ttlMs` is about how often the entry in
 effect is read again, not which entries are. A config that still carries the removed
@@ -331,6 +333,71 @@ shows one. A pool that declares no
 `requests` field, or a bucket the provider does not call exhausted, loses that segment and nothing
 else: the line gets shorter, it never breaks. An explicit `status` is never swapped for the adaptive
 default: the tokens you wrote are the tokens rendered.
+
+## Rate-limited endpoints and shared readings
+
+Some usage endpoints limit how often they may be asked — per address, per account, per minute — and
+answer `429` when a pass asks too fast. Three things keep a pass polite, and none of them is
+provider-specific.
+
+**Probes run side by side.** A pass over a pool probes up to `endpoint.concurrency` entries at once
+(default 8, at most 32; `1` is one after another). Each entry is still gated at the moment it is
+dispatched by its TTL and by single-flight, and the pool's error line reports the first failure in
+*pool* order, not whichever request finished first. If a provider limits by concurrency rather than by
+count, lower the number for that pool.
+
+**A `429` is understood, not just reported.** The error now reads `HTTP 429 rate limited (retry in
+41s)` — the delay comes from the `Retry-After` header, or failing that from a `try again in N s`
+sentence in the body, and is never invented. When the provider states a delay, further probes to that
+pool are paused for it (limits behind a `429` are usually per address, not per key); a forced pass
+reports the pause instead of sending a request that would only be refused again.
+
+**`endpoint.onerror` opts into retries.** Without it nothing is retried:
+
+```json
+"endpoint": {
+  "url": "https://example.com/api/usage",
+  "onerror": { "maxRetries": 3, "retryUsing": ["direct", "wait"], "maxWaitMs": 60000 }
+}
+```
+
+| Field | Default | Meaning |
+|---|---|---|
+| `maxRetries` | `0` | Retries after the first attempt, at most 8. |
+| `retryUsing` | `["wait"]` | What each retry does, cycled in order until the retries are spent. |
+| `maxWaitMs` | `60000` | The most one probe may spend sleeping in total, at most 300000. |
+
+`retryUsing` tokens: `"direct"` retries at once; `"wait"` sleeps the provider's `Retry-After` (else
+1s, 2s, 4s…); `"wait:<duration>"` sleeps a fixed time (`250ms`, `30s`, `1m`; a bare number is seconds).
+With `["direct", "wait"]` and `maxRetries: 4` the retries are direct, wait, direct, wait. Unknown tokens
+are dropped with a warning, and a list with no usable token disables the policy.
+
+- The first attempt is always a plain request; `retryUsing` only governs what follows.
+- Only `429` and transport failures (a request that throws, a timeout) are retried. Every other status
+  — `401`, `403`, `5xx`, a `200` that is not JSON — is final: retrying a rejected credential only hands
+  it to more traffic.
+- A stated `Retry-After` that does not fit in what is left of `maxWaitMs` ends the retries instead of
+  sleeping a shortened time that would be refused again.
+- A waiting probe holds its entry's request slot, so `maxWaitMs` also bounds how long a pass can be held
+  up. A pool with a `wait` step is exempt from the pause above — it sleeps the delay out itself.
+- This is probe-scoped. Inference requests are never retried or redirected by it.
+
+A reasonable recipe for an endpoint that edge-limits checks per address (TokenHarbor's
+`/api/cli/free-tier` is one — about six a minute from one address) is the defaults plus
+`"onerror": { "maxRetries": 3, "retryUsing": ["wait"] }`: the first sweep reads what the limit allows,
+and the rest wait the stated delay out instead of failing.
+
+**Sessions share what they learn.** Each successful endpoint reading is written to the credential-leases
+folder (`*.quota-cache.json`, one per entry, named like the leases), together with the time of the last
+attempt and any stated delay. A session that starts while another has just read the pool adopts those
+readings and asks nobody; the entry is skipped when the shared reading — or the last attempt, even a
+failed one — is still inside `ttlMs`. A forced session-start pass skips an entry read in the last 15
+seconds, so sessions opened together do not stampede one bucket; `/keyrouter quota --all` bypasses that.
+While one session is probing an entry it holds a claim file, and the others read its result instead of
+asking too. The record holds the endpoint's origin (scheme, host, port) and the numbers — never the
+resolved URL, a key, or a credential — and a record written for a different endpoint is ignored. A pool
+with `leases: false` does not use the cache, and a folder that cannot be written costs the cache only,
+never a probe. A config reload keeps it.
 
 ## Known limitations
 

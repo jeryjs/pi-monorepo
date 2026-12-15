@@ -18,6 +18,39 @@ from the repository history directly.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and the project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+
+- **Quota probes run in parallel.** A pass now probes up to `quota.endpoint.concurrency` entries of a
+  pool at once — default **8**, clamped to 1–32, `1` or `0` is serial as before. The throttle gate is
+  evaluated when each entry is dispatched, and the pool's error line is the first failure in pool order,
+  not completion order. **Behaviour change:** a pool that used to be probed one entry at a time now fires
+  up to eight requests together; set `concurrency: 1` on a provider that dislikes it.
+- **`quota.endpoint.onerror`** — an opt-in retry policy for a rate-limited or unreachable usage endpoint:
+  `maxRetries` (0–8, default 0), `retryUsing` (`"direct"`, `"wait"`, `"wait:<duration>"`, cycled) and
+  `maxWaitMs` (default 60s, at most 300s, a per-probe total). Fires only on `429` and transport
+  failures; every other status stays final. Without it nothing is retried. Proxy rotation is deliberately
+  not part of this.
+- **Quota readings are shared between concurrent pi sessions.** Successful endpoint probes are recorded in
+  the credential-leases folder (`*.quota-cache.json`, plus a `*.quota-claim` file while one session is
+  asking), so a second session adopts the first one's numbers instead of probing the same bucket again.
+  Records carry the endpoint's origin and the numbers only, survive a config reload, and are pruned
+  automatically. A pool with `leases: false` opts out. A new module, `quota-cache.ts`, ships in the
+  package.
+- **Strategy swaps are announced.** A `quota-first` or `round-robin` advance at a turn boundary now shows
+  `🔑 keyrouter: <provider> <from> → <to> (<strategy>, <reading>)` at `notifications: "all"`; previously
+  only failure rotations notified. `quiet` and `silent` hide it. Note that `round-robin` swaps every turn,
+  so `all` shows a line per turn for such a pool, and a `quota-first` pool whose two best entries trade
+  places could ping-pong — there is no rate limit on the line yet; use `quiet` if it is too loud.
+
+### Changed
+
+- A `429` from a usage endpoint now reads `HTTP 429 rate limited (retry in 41s)` (the delay from
+  `Retry-After`, else the body; omitted when the provider states none) instead of a bare `HTTP 429`, and
+  a stated delay pauses further probes to that pool for its duration. No config is needed.
+- Code comments that described probes as serial and strategy swaps as silent now describe the above.
+
 ## [1.12.0] — 2026-12-04
 
 ### Added
@@ -776,7 +809,7 @@ The last release of the original line, and the version this fork started from.
   `rate-limited` or `unauthorized` with a cooldown, plus clearing the override
   and surfacing the real error once all keys are exhausted.
 
-[Unreleased]: https://github.com/jeryjs/pi-monorepo/compare/pi-keyrouter@1.11.0...HEAD
+[Unreleased]: https://github.com/jeryjs/pi-monorepo/compare/pi-keyrouter@1.12.0...HEAD
 [1.12.0]: https://github.com/jeryjs/pi-monorepo/compare/pi-keyrouter@1.11.0...pi-keyrouter@1.12.0
 [1.11.0]: https://github.com/jeryjs/pi-monorepo/compare/pi-keyrouter@1.10.0...pi-keyrouter@1.11.0
 [1.10.0]: https://github.com/jeryjs/pi-keyrouter/compare/v1.9.0...v1.10.0
