@@ -20,9 +20,32 @@ import { patchVoiceConfig, DEFAULT_VOICE_CONFIG } from "../config.ts";
 import type { VoiceConfig } from "../config.ts";
 
 let passed = 0;
+let skipped = 0;
+
+/** Thrown by a check that cannot run here, so it is reported as skipped, not passed. */
+class Skipped extends Error {}
+
+function skip(reason: string): never {
+    throw new Skipped(reason);
+}
 
 async function test(name: string, fn: () => Promise<void>): Promise<void> {
-    await fn();
+    try {
+        await fn();
+    } catch (error) {
+        // A skipped check used to be counted as a pass, so the summary said "4 checks
+        // passed" whether the C fixture had compiled or not. It read as coverage on
+        // Windows-only code paths that never ran.
+        if (error instanceof Skipped) {
+            skipped++;
+            console.log(`  skip  ${name} (${error.message})`);
+
+            return;
+        }
+
+        throw error;
+    }
+
     passed++;
     console.log("  ok  " + name);
 }
@@ -120,9 +143,7 @@ function spawnPid(logPath: string, program: string, role?: string): number | und
 
 await test("the ffplay ladder respawns an immediately-dying player", async () => {
     if (!haveFakes) {
-        console.log("  skip  (no C compiler for the fake binaries)");
-
-        return;
+        skip("no C compiler for the fake binaries");
     }
 
     const logPath = join(binDir, "player.log");
@@ -178,9 +199,7 @@ await test("the ffplay ladder respawns an immediately-dying player", async () =>
 
 await test("a half-duplex barge-in forwards the frames it held", async () => {
     if (!haveFakes) {
-        console.log("  skip  (no C compiler for the fake binaries)");
-
-        return;
+        skip("no C compiler for the fake binaries");
     }
 
     const micFrames: Uint8Array[] = [];
@@ -242,9 +261,7 @@ await test("the Windows input cache is keyed and expires hermetically", async ()
     if (process.platform !== "win32") {
         // detectDefaultInput returns the platform default before it ever reads the
         // cache, so there is nothing to assert here.
-        console.log("  skip  (Windows-only cache)");
-
-        return;
+        skip("Windows-only cache");
     }
 
     const { detectDefaultInput, inputCachePath } = await import("../audio/native.ts");
@@ -278,9 +295,7 @@ await test("the Windows input cache is keyed and expires hermetically", async ()
 
 await test("the mic probe does not resolve until ffmpeg has exited", async () => {
     if (!haveFakes) {
-        console.log("  skip  (no C compiler for the fake binaries)");
-
-        return;
+        skip("no C compiler for the fake binaries");
     }
 
     const logPath = join(binDir, "probe.log");
@@ -313,4 +328,4 @@ await test("the mic probe does not resolve until ffmpeg has exited", async () =>
 
 rmSync(binDir, { recursive: true, force: true });
 
-console.log(`\n${passed} fake-binary checks passed`);
+console.log(`\n${passed} fake-binary checks passed${skipped > 0 ? `, ${skipped} skipped` : ""}`);
