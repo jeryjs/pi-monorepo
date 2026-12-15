@@ -5,7 +5,6 @@
 
 import assert from "node:assert/strict";
 import { lockPath } from "../lock.ts";
-import { createHash } from "node:crypto";
 import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, utimesSync, writeFileSync, existsSync, symlinkSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
@@ -1272,8 +1271,14 @@ test("taking over a stale lock is atomic and leaves no claim behind", () => {
     writeFileSync(lockFileFor(workspace), JSON.stringify(stale), "utf8");
 
     assert.equal(acquireLock(workspace).ok, true, "the stale lock is taken over");
-    assert.equal(readLock(workspace)?.token !== "old", true, "the lock now belongs to us");
-    assert.equal(readLock(workspace)?.token, readLock(workspace)?.token);
+
+    const taken = readLock(workspace);
+
+    assert.ok(taken, "the lock exists after a takeover");
+    assert.notEqual(taken.token, "old", "the lock now belongs to us");
+    assert.equal(taken.pid, process.pid, "the takeover records our pid");
+    // Read it again: the takeover must land in one write, not drift afterwards.
+    assert.equal(readLock(workspace)?.token, taken.token, "the owner does not change after the takeover");
     assert.equal(
         existsSync(`${lockFileFor(workspace)}.claim`),
         false,
@@ -1320,15 +1325,62 @@ test("resumption handles never move backwards", () => {
     assert.equal(loadPersistedHandle(other)?.handle, "x-1");
 });
 
-test("a hash-named keyword file tracks the configured wake phrase", () => {
-    // The sherpa keywords file used to have a fixed name, so editing the phrase kept
-    // loading the first file that was ever written. Verify the digest scheme instead
-    // of running sherpa (which is optional and not installed here).
-    const digest = (text: string): string => createHash("sha1").update(text).digest("hex").slice(0, 10);
+test("one folder spelled two ways shares its resumption handle", () => {
+    // The lock was shared across spellings, but this check compared raw strings, so
+    // the second spelling found the entry and then threw the handle away: the same
+    // folder resumed in one window and started from scratch in the other.
+    const real = join(workspace, "spelled");
+    const alias = join(workspace, "spelled-alias");
 
-    assert.notEqual(digest("HEY PI :2.0"), digest("HEY COMPUTER :2.0"));
-    assert.equal(digest("HEY PI :2.0"), digest("HEY PI :2.0"));
+    mkdirSync(real, { recursive: true });
+
+    try {
+        symlinkSync(real, alias, process.platform === "win32" ? "junction" : undefined);
+    } catch {
+        // Filesystem without link support; the Windows case flip still applies below.
+    }
+
+    const other = process.platform === "win32" ? real.toUpperCase() : alias;
+
+    if (process.platform !== "win32" && !existsSync(alias)) {
+        return;
+    }
+
+    savePersistedHandle(real, { handle: "spelled-1", seq: 1, model: "m", voice: "v" });
+    assert.equal(loadPersistedHandle(other)?.handle, "spelled-1", "the other spelling resumes");
+
+    // Clearing through the alias must clear the entry the real path reads.
+    clearPersistedHandle(other);
+    assert.equal(loadPersistedHandle(real), undefined, "clearing the alias clears the real entry");
 });
+
+test("a state write dropped on a contended lock says so", () => {
+    // Ten attempts (~45ms) is not proof the lock is abandoned, so the update is
+    // dropped. It used to drop in silence, which looked exactly like a handle that
+    // was saved and then mysteriously went missing.
+    const lock = `${process.env.PI_VOICE_STATE}.lock`;
+
+    mkdirSync(dirname(lock), { recursive: true });
+    writeFileSync(lock, "", "utf8");
+    clearWarnings();
+
+    try {
+        savePersistedHandle(workspace, { handle: "held-out", seq: 99, model: "m", voice: "v" });
+        assert.notEqual(loadPersistedHandle(workspace)?.handle, "held-out", "the write is dropped, not forced");
+        assert.equal(
+            recentWarnings().some((warning) => /could not lock/i.test(warning.text)),
+            true,
+            "the dropped write is reported instead of vanishing",
+        );
+    } finally {
+        rmSync(lock, { force: true });
+    }
+});
+
+// The "hash-named keyword file" check that lived here computed its own SHA-1 and
+// never called writeKeywordsFile, so it asserted a property of Node's crypto rather
+// than of this package. test/sherpa.ts covers the real function (digest-named,
+// cached, rewritten when the phrase changes), so the duplicate is gone.
 
 
 console.log("microphone probe");

@@ -181,6 +181,17 @@ test("a notice is accepted while the session is still connecting", () => {
     assert.deepEqual(sent, ["one moment"]);
 });
 
+test("a notice is accepted while the session is reconnecting", () => {
+    // The socket is being renewed (a max-session rollover, or a GoAway rotation) and
+    // the session holds text in its outbox. Refusing the notice here dropped the
+    // reply Pi had just been promised, and dropped approval prompts, which then
+    // timed out and let the risky command proceed unanswered.
+    const { queue, sent } = makeNotices({ state: "reconnecting" });
+
+    assert.equal(queue.deliver(() => "your answer", 0), true);
+    assert.deepEqual(sent, ["your answer"]);
+});
+
 test("a notice is refused in a state that cannot speak", () => {
     const { queue, sent } = makeNotices({ state: "error" });
 
@@ -313,6 +324,8 @@ class FakeSession {
     #handlers = new Map<string, ((payload: unknown) => void)[]>();
     state = "live";
     streaming = true;
+    /** True only when the session has given up; `state: "error"` alone does not mean that. */
+    fatal = false;
     sent: string[] = [];
 
     on(name: string, handler: (payload: unknown) => void): void {
@@ -459,7 +472,7 @@ test("a background state transition without a pending wake does not flush or ope
     assert.equal(calls.includes("flush"), true, "wake pending: flushes buffered audio");
 });
 
-test("transient socket errors do not arm dormant; fatal errors do", () => {
+test("transient errors do not arm dormant; only a fatal one does", () => {
     const session = new FakeSession();
     const { ctx, calls } = makeWiring(session);
 
@@ -468,7 +481,20 @@ test("transient socket errors do not arm dormant; fatal errors do", () => {
     session.emit("error", new Error("transient socket glitch"));
     assert.equal(calls.some((call) => call.startsWith("dormant:")), false, "transient error lets reconnect run");
 
+    // `#fail` sets the state to "error" and then re-dials, so the state on its own
+    // does not mean the session is dead. Parking on it left the status bar saying
+    // "asleep" while the socket came back live and billed, the mic frames were
+    // dropped and the max-session timer was cleared; only a wake phrase recovered it.
     session.state = "error";
+    session.fatal = false;
+    session.emit("error", new Error("protocol error, retrying"));
+    assert.equal(
+        calls.some((call) => call.startsWith("dormant:")),
+        false,
+        "a non-fatal failure must not park the controller",
+    );
+
+    session.fatal = true;
     session.emit("error", new Error("fatal policy refusal"));
     assert.equal(calls.some((call) => call.startsWith("dormant:")), true, "fatal error parks into dormant");
 });

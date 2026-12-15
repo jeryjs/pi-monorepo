@@ -658,7 +658,7 @@ function calling incl. `behavior: NON_BLOCKING` for async tools · `voiceActivit
 
 ## Version
 
-Current: **0.9.8** — pre-1.0 while the Gemini Live API is in preview. See
+Current: **0.9.9** — pre-1.0 while the Gemini Live API is in preview. See
 [CHANGELOG.md](CHANGELOG.md) for the history and the versioning policy.
 
 ## Layout
@@ -676,7 +676,7 @@ test/                     smoke + lifecycle + installer suites
 ## Tests
 
 ```bash
-npm test   # smoke (134) + lifecycle (77) + process (6) + crashlog (4) + sherpa (13) + features (28) + fakebin (4)
+npm test   # smoke (135) + lifecycle (78) + process (6) + crashlog (5) + sherpa (13) + features (29) + fakebin (4)
 npm run typecheck   # tsc --noEmit (manual check, not enforced by anything yet)
 ```
 

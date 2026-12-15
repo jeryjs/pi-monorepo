@@ -46,6 +46,13 @@ export interface VoiceControllerOptions {
     questionTtlMs?: number;
     /** Overrides how long to wait for another session to hand voice over. */
     takeoverWaitMs?: number;
+    /**
+     * Called when another Pi session takes voice over, instead of stopping the
+     * session directly. The extension supplies this so the handover runs through
+     * the same lifecycle queue as every other start/stop, and so the stopped
+     * controller is dropped from its registry.
+     */
+    onHandover?: (pid: number) => Promise<void> | void;
 }
 
 export interface StartResult {
@@ -98,6 +105,8 @@ export class VoiceController implements VoiceControl {
     #persistSeq = 0;
     /** Bound for waiting on another session's handover (see #acquireOwnership). */
     readonly #takeoverWaitMs: number;
+    /** Owner-supplied takeover stop; see VoiceControllerOptions.onHandover. */
+    #onHandover: ((pid: number) => Promise<void> | void) | undefined;
     /** Pid the last start took voice over from, reported in StartResult. */
     #handedOverFrom: number | undefined;
     /** Set while handing voice to another Pi process, so the tick does not re-enter. */
@@ -157,6 +166,7 @@ export class VoiceController implements VoiceControl {
         this.#onConfigChange = options.onConfigChange;
         this.#onQuestionAnswer = options.onQuestionAnswer;
         this.#takeoverWaitMs = options.takeoverWaitMs ?? TAKEOVER_WAIT_MS;
+        this.#onHandover = options.onHandover;
         this.#capabilities = capabilitiesFor(config.model);
         this.#bridge = new AgentBridge(pi, ctx.cwd);
         this.#questions = new QuestionRegistry({
@@ -489,7 +499,14 @@ export class VoiceController implements VoiceControl {
             cwd: this.ctx.cwd,
             onMic: (bytes) => this.#feedMic(bytes),
             onWake: (source) => {
+                // Count and timestamp real wake-phrase hits only. `wake()` is also
+                // called by /voice listen, by every question and by every notice
+                // delivered while asleep, so counting there made "wake hits" and
+                // "last wake" wrong exactly when they were being read to diagnose
+                // a wake phrase that never fired.
                 this.#lastWakeSource = source;
+                this.#wakeCount++;
+                this.#lastWakeAt = Date.now();
                 this.wake();
             },
             onLog: (message) => log("native", message),
@@ -812,8 +829,6 @@ export class VoiceController implements VoiceControl {
 
     wake(): void {
         this.#lastVoiceAt = Date.now();
-        this.#wakeCount++;
-        this.#lastWakeAt = Date.now();
         const session = this.#session;
 
         if (this.#dormant && session) {
@@ -1199,14 +1214,22 @@ export class VoiceController implements VoiceControl {
                     return;
                 }
 
-                if (this.#session?.state !== "live" && this.#session?.state !== "sleeping") {
-                    return;
-                }
-
                 this.#lastAnnounce = now;
                 this.#lastAnnounceText = activity.text;
-                this.#awaitingReplyUntil = 0;
-                this.#notice((interrupted) => agentReplyNotice(activity.text, interrupted), true);
+
+                // A dormant controller has no socket at all, so wake it before the
+                // reply is handed over. `#notice` holds the text while the session
+                // re-dials.
+                if (this.#dormant) {
+                    this.wake();
+                }
+
+                // Keep the deadline until the notice is actually accepted. Clearing
+                // it first ended the "Pi owes you an answer" window even when the
+                // notice was dropped, so the promised reply never came.
+                if (this.#notice((interrupted) => agentReplyNotice(activity.text, interrupted), true)) {
+                    this.#awaitingReplyUntil = 0;
+                }
             }
         });
     }
@@ -1282,7 +1305,15 @@ export class VoiceController implements VoiceControl {
         this.#tellUser(`voice moved to another Pi session (pid ${request.pid})`, "info");
 
         try {
-            await this.stop();
+            // Stop through the owner's lifecycle queue when there is one. Stopping
+            // directly can interleave with a restart that is already in flight, and
+            // that restart's start() asks the new owner to hand voice straight back,
+            // so the two sessions bounce voice between them.
+            if (this.#onHandover) {
+                await this.#onHandover(request.pid);
+            } else {
+                await this.stop();
+            }
         } catch (error) {
             log("controller", "handover stop failed", error);
         } finally {

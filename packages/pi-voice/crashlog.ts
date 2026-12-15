@@ -213,11 +213,19 @@ export function installCrashLog(details: Record<string, unknown> = {}): void {
             stack: error?.stack,
         });
 
-        // Adding any listener replaces Node's default `--unhandled-rejections=throw`,
-        // which would silently downgrade every rejection crash in Pi to a log line.
-        // Re-throw, so Pi's uncaught-exception handler still runs (and a rejection
-        // carrying EPIPE still gets recorded by both of us).
-        throw reason;
+        // Adding the first listener replaces Node's default
+        // `--unhandled-rejections=throw`, which would silently downgrade every
+        // rejection crash in Pi to a log line, so re-throw and let Pi's
+        // uncaught-exception handler run (a rejection carrying EPIPE then gets
+        // recorded by both of us).
+        //
+        // Only while we are the *only* listener: once another extension has
+        // installed its own handler, throwing here would turn every rejection it
+        // meant to log and continue into an uncaught exception. The stream-error
+        // listener above makes the same check.
+        if (process.listenerCount("unhandledRejection") <= 1) {
+            throw reason;
+        }
     });
 
     process.on("exit", (code: number) => {

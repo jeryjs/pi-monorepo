@@ -1096,6 +1096,39 @@ await renewController.stop();
 ok("a renew while the mic is gated rotates one socket and the session comes back live");
 
 // ---------------------------------------------------------------------------
+// 5g. a transient failure re-dials instead of parking the controller
+// ---------------------------------------------------------------------------
+
+// `#fail` sets the state to "error" and then schedules a reconnect. Arming dormant
+// on that state parked a controller whose socket was about to come back: the status
+// bar said "asleep" while the session went live and billed, every mic frame was
+// dropped and the max-session timer was cleared, and only the wake phrase returned
+// it. A protobuf payload is the cheapest non-fatal failure to produce.
+live.resetConcurrency();
+const failController = makeController(pi.api, makeCtx(), makeConfig({ alwaysOn: true, connectOnWake: false }));
+
+await failController.start();
+
+const failBase = live.connections.length;
+
+await until(() => Boolean(live.connections[failBase]?.setup), "transient failure: initial setup");
+
+// alwaysOn starts the session gated, so wake once: "live" has to be a real state
+// before the failure is injected, or the redial assertion proves nothing.
+failController.wake();
+await until(() => failController.liveState === "live", "transient failure: live");
+
+live.sendRaw(live.connections[failBase]!, Buffer.from([0x0a, 0x02, 0x08, 0x01]));
+
+// Without the fix this never comes back: the controller parks asleep and stays
+// there, because nothing but the wake phrase clears #dormant.
+await until(() => failController.liveState === "live", "transient failure: back live after the redial", 8000);
+assert.notEqual(failController.liveState, "asleep", "a transient failure must not park the session");
+
+await failController.stop();
+ok("a transient failure re-dials instead of parking the controller");
+
+// ---------------------------------------------------------------------------
 // 5h. session-level reconnect invariants: one Live socket at a time
 // ---------------------------------------------------------------------------
 

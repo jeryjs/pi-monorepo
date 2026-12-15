@@ -225,11 +225,14 @@ export function wireSession(session: LiveSession, ctx: SessionWiringContext): vo
             return;
         }
 
-        // Only park when the session is actually dead/fatal: a transient socket
-        // error is followed by "close" -> reconnect, and arming dormant here used
-        // to make that background reconnect wake a sleeping session without the
-        // wake phrase.
-        if (session.fatal || session.state === "error") {
+        // Only park when the session is actually dead. `#fail` sets the state to
+        // "error" and then schedules a reconnect, so keying on the state parked a
+        // controller whose socket was about to come back: the status bar said
+        // asleep while the session went live and billed, `#feedMic` dropped every
+        // frame and the max-session timer was cleared. Only a wake phrase returned
+        // it. `#stopRetrying` and the terminal close paths set `fatal`; a transient
+        // failure does not.
+        if (session.fatal) {
             ctx.armDormant(error.message);
         }
         ctx.tellUser(error.message, "error");

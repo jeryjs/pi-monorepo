@@ -30,6 +30,11 @@ async function test(name: string, fn: () => Promise<void>): Promise<void> {
 /** Where the compiled fakes live for this run. */
 const binDir = mkdtempSync(join(tmpdir(), "pi-voice-fakebin-"));
 
+/** The fakes only carry a suffix on Windows, where gcc needs .exe to run them. */
+const exeSuffix = process.platform === "win32" ? ".exe" : "";
+const playerName = `ffplay${exeSuffix}`;
+const captureName = `ffmpeg${exeSuffix}`;
+
 function findCompiler(): string | undefined {
     for (const candidate of ["gcc", "cc", "clang"]) {
         const probe = spawnSync(candidate, ["--version"], { stdio: "ignore" });
@@ -50,8 +55,8 @@ function buildFakes(): boolean {
     }
 
     const source = new URL("./fixtures/fake-ff.c", import.meta.url).pathname.replace(/^\/([A-Za-z]:)/, "$1");
-    const player = join(binDir, "ffplay.exe");
-    const capture = join(binDir, "ffmpeg.exe");
+    const player = join(binDir, playerName);
+    const capture = join(binDir, captureName);
 
     for (const [out, args] of [[player, []], [capture, []]] as [string, string[]][]) {
         const result = spawnSync(compiler, [...args, "-O1", "-o", out, source], { stdio: "pipe" });
@@ -69,8 +74,8 @@ const haveFakes = buildFakes();
 function config(overrides: Partial<VoiceConfig> = {}): VoiceConfig {
     return patchVoiceConfig(DEFAULT_VOICE_CONFIG, {
         apiKey: "k",
-        ffmpegPath: join(binDir, "ffmpeg.exe"),
-        ffplayPath: join(binDir, "ffplay.exe"),
+        ffmpegPath: join(binDir, captureName),
+        ffplayPath: join(binDir, playerName),
         nativeInput: "fake",
         wakeEngine: "energy",
         ...overrides,
@@ -140,14 +145,14 @@ await test("the ffplay ladder respawns an immediately-dying player", async () =>
         const expected = NativeTransport.PLAYER_ATTEMPTS + 1;
         const deadline = Date.now() + 8000;
 
-        while (Date.now() < deadline && spawnCount(logPath, "ffplay.exe") < expected) {
+        while (Date.now() < deadline && spawnCount(logPath, playerName) < expected) {
             await new Promise((resolve) => setTimeout(resolve, 100));
         }
 
         // The whole ladder: the initial spawn plus PLAYER_ATTEMPTS respawns. The
         // old guard only replaced a player that had lived for a second, so an
         // immediately-dying player was never respawned and this count stalls.
-        const spawns = spawnCount(logPath, "ffplay.exe");
+        const spawns = spawnCount(logPath, playerName);
 
         assert.ok(spawns >= expected, `the player was respawned at least ${expected} times (saw ${spawns})`);
 
@@ -160,7 +165,7 @@ await test("the ffplay ladder respawns an immediately-dying player", async () =>
         // happen is the old behaviour - a reset on *every* spawn, which respawned
         // every 300 ms forever and added ~7 players in this window.
         assert.ok(
-            spawnCount(logPath, "ffplay.exe") <= spawns + 2,
+            spawnCount(logPath, playerName) <= spawns + 2,
             `the ladder is bounded (${JSON.stringify(spawnLog(logPath))})`,
         );
     } finally {
@@ -291,7 +296,7 @@ await test("the mic probe does not resolve until ffmpeg has exited", async () =>
     const { probeMic } = await import("../audio/native.ts");
     const probe = await probeMic(config(), 1);
 
-    const pid = spawnPid(logPath, "ffmpeg.exe", "capture");
+    const pid = spawnPid(logPath, captureName, "capture");
 
     assert.ok(pid, "the fake reported its pid");
 

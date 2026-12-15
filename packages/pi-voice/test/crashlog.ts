@@ -102,6 +102,39 @@ try {
         assert.equal(streamError?.code, "EIO");
     });
 
+    await test("a rejection is re-thrown only while the recorder is the sole listener", () => {
+        // Pi installs its own handler in some modes, and another extension may too.
+        // Once anyone else is listening, re-throwing here turns a rejection they
+        // meant to log and continue into an uncaught exception that can end the
+        // session.
+        const other = (): void => {};
+
+        process.on("unhandledRejection", other);
+
+        try {
+            assert.doesNotThrow(() => {
+                process.emit("unhandledRejection", new Error("handled elsewhere"));
+            }, "with another listener the recorder must not re-throw");
+        } finally {
+            process.off("unhandledRejection", other);
+        }
+
+        // Alone again it must still re-throw: that is what keeps a fatal rejection
+        // fatal instead of downgrading every crash to a log line.
+        assert.throws(
+            () => {
+                process.emit("unhandledRejection", new Error("unhandled"));
+            },
+            /unhandled/,
+            "as the sole listener it still re-throws",
+        );
+
+        assert.ok(
+            records().some((record) => record.kind === "unhandled-rejection" && record.message === "handled elsewhere"),
+            "the rejection is recorded either way",
+        );
+    });
+
     await test("the trail is capped so a long session cannot bloat the log", () => {
         for (let i = 0; i < 500; i++) {
             crashTrail(`frame ${i}`);

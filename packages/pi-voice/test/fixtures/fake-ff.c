@@ -27,7 +27,33 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+
+/*
+ * Windows and POSIX sleep/pid.
+ *
+ * This file used to include <windows.h> unconditionally, so on Linux and macOS
+ * the compile failed and every fake-binary test printed "skip" even with a
+ * compiler present - which is exactly where process-group and EPIPE behaviour
+ * differs from Windows.
+ */
+#ifdef _WIN32
 #include <windows.h>
+static void fake_sleep_ms(int ms) { Sleep((DWORD)ms); }
+static unsigned long fake_pid(void) { return (unsigned long)GetCurrentProcessId(); }
+#else
+#include <unistd.h>
+static void fake_sleep_ms(int ms) { usleep((useconds_t)ms * 1000); }
+static unsigned long fake_pid(void) { return (unsigned long)getpid(); }
+#endif
+
+/** Last path component, for either separator: the role is read from argv[0]. */
+static const char *base_name(const char *path) {
+    const char *slash = strrchr(path, '/');
+    const char *backslash = strrchr(path, '\\');
+    const char *cut = slash > backslash ? slash : backslash;
+
+    return cut ? cut + 1 : path;
+}
 
 static int env_int(const char *name, int fallback) {
     const char *value = getenv(name);
@@ -66,14 +92,12 @@ static void log_spawn(const char *program, int argc, char **argv) {
     // a test prove the child is really gone (AUDIO-016).
     const char *role = strstr(program, "ffplay") ? "player" : (has_arg(argc, argv, "-list_devices") ? "probe" : "capture");
 
-    fprintf(out, "%s role=%s pid=%lu\n", program, role, (unsigned long)GetCurrentProcessId());
+    fprintf(out, "%s role=%s pid=%lu\n", program, role, fake_pid());
     fclose(out);
 }
 
 int main(int argc, char **argv) {
-    const char *program = strrchr(argv[0], '\\');
-
-    program = program ? program + 1 : argv[0];
+    const char *program = base_name(argv[0]);
 
     const int is_player = strstr(program, "ffplay") != NULL;
     // The player and the capture side need different delays: the player must
@@ -107,7 +131,7 @@ int main(int argc, char **argv) {
     }
 
     if (sleep_ms > 0) {
-        Sleep((DWORD)sleep_ms);
+        fake_sleep_ms(sleep_ms);
     }
 
     if (is_player) {
@@ -134,7 +158,7 @@ int main(int argc, char **argv) {
         fflush(stdout);
 
         if (frame_ms > 0) {
-            Sleep((DWORD)frame_ms);
+            fake_sleep_ms(frame_ms);
         }
     }
 

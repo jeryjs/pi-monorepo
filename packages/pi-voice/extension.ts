@@ -217,6 +217,13 @@ export default function voiceExtension(
                 onQuestionAnswer: (result) => {
                     relayAnswer(result);
                 },
+                // A takeover stops through the lifecycle queue too, and forgets the
+                // controller, so it cannot interleave with a restart that is already
+                // running and cannot leave a stopped controller in the registry.
+                onHandover: (pid: number): Promise<void> => enqueue(async () => {
+                    log("extension", `voice moved to another Pi session (pid ${pid})`);
+                    await stop();
+                }),
                 // Omitted in production, so the controller builds the real transport.
                 ...(options.createAudio ? { createAudio: options.createAudio } : {}),
             });

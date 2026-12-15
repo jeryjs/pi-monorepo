@@ -1,5 +1,70 @@
 # Changelog
 
+## [0.9.9] - 2026-12-15
+
+### Fixed
+
+- **The resumption handle now follows the workspace, not its spelling.** 0.9.8
+  fixed the lock but left `loadPersistedHandle` comparing raw `cwd` strings, so
+  the same folder opened as `Y:\proj` and `y:\proj` shared one lock and still
+  started a fresh conversation. The entry's `cwd` is compared as a workspace key
+  now.
+- **A transient failure no longer parks a live session.** `LiveSession#fail` sets
+  the state to `error` and then schedules a reconnect, and the controller armed
+  dormant on that state. With always-on enabled the status bar said *asleep*
+  while the socket came back and billed: mic frames were dropped, the max-session
+  timer was cleared, and only the wake phrase recovered it. Parking is decided by
+  `session.fatal` alone.
+- **Replies and approval prompts survive a reconnect.** The owed-reply path
+  dropped anything that arrived while the socket was being renewed (a max-session
+  rollover every 9 minutes, a GoAway rotation, or a dormant controller), and
+  `NoticeQueue` refused `reconnecting`. The promised answer was never spoken, and
+  an approval prompt timed out and let the risky command proceed. Notices are
+  now accepted while reconnecting, a dormant controller is woken first, and the
+  reply deadline is cleared only once the notice is accepted.
+- **`unhandledRejection` is re-thrown only when nothing else is listening.**
+  Adding a listener replaces Node's default throw, so the recorder re-threw to
+  keep Pi's handler running. Once Pi or another extension installed its own
+  handler, that turned every recoverable rejection into an uncaught exception
+  that could end the session. It now re-throws only as the sole listener, the
+  same rule the stream-error listener already used.
+- **A takeover handover goes through the lifecycle queue.** Honouring a takeover
+  called `stop()` directly, so it could interleave with an in-flight restart
+  whose `start()` asked the new owner to hand voice straight back — voice
+  bouncing between two sessions — and it left a stopped controller in the
+  registry. The extension supplies `onHandover` and stops through its queue.
+- **The fake-binary suite runs on POSIX.** `test/fixtures/fake-ff.c` included
+  `<windows.h>` unconditionally, so on Linux and macOS the compile failed and all
+  four checks skipped even with gcc installed — the player respawn ladder,
+  barge-in and probe-reap behaviour went untested exactly where EPIPE and
+  process-group semantics differ. Sleep, pid and the `argv[0]` basename are now
+  portable, and the `.exe` suffix is applied only on Windows.
+- **`wake hits` counts wake phrases.** `wake()` is also called by `/voice listen`,
+  by every question and by every notice delivered while asleep, and it
+  incremented the counter — so the diagnostic read as noise exactly when it was
+  being used to work out that the wake word never fired. The counter moved to the
+  transport's `onWake`.
+- **A dropped state write is reported.** `withStateLock` gave up after ten
+  contended attempts and returned silently, so a lost handle looked like one that
+  was saved and then vanished. It now warns. Breaking a stale lock is a rename
+  rather than an unlink, so two contenders cannot both decide it is stale and
+  both take it.
+
+### Tests
+
+- Added: a transient failure re-dials instead of parking the controller; a notice
+  is accepted while reconnecting; a rejection is re-thrown only as the sole
+  listener; one folder spelled two ways shares its resumption handle; a state
+  write dropped on a contended lock says so. Each was verified by reverting its
+  fix and watching the check fail.
+- Removed a smoke check that computed its own SHA-1 and never called
+  `writeKeywordsFile`, so it asserted a property of Node's crypto rather than of
+  this package; `test/sherpa.ts` covers the real function. Replaced a lock
+  assertion that compared a value with itself.
+- The `features` wiring test asserted `state === "error"` as "fatal" — the same
+  conflation as the bug above. It now sets `fatal` explicitly and checks both
+  paths.
+
 ## [0.9.8] - 2026-12-07
 
 ### Fixed

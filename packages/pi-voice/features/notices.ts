@@ -90,7 +90,15 @@ export class NoticeQueue {
         // "connecting" is deliberately included: a notice for a dormant session
         // arrives after wake() has opened the socket but before setupComplete, and
         // refusing it here cancelled the only prompt that explains what is happening.
-        if (!session || (state !== "live" && state !== "sleeping" && state !== "connecting")) {
+        // "reconnecting" is included for the same reason: an answer Pi finished
+        // while the socket was being renewed is still owed, and the session holds
+        // the text in its outbox until the new socket is up. Refusing it dropped
+        // the reply the user had just been promised, and dropped approval prompts,
+        // which then timed out and let a risky command proceed unanswered.
+        if (
+            !session
+            || (state !== "live" && state !== "sleeping" && state !== "connecting" && state !== "reconnecting")
+        ) {
             return false;
         }
 

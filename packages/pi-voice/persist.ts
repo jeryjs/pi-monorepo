@@ -118,7 +118,11 @@ export function loadPersistedHandle(cwd: string): PersistedVoiceState | undefine
         return undefined;
     }
 
-    if (entry.cwd && entry.cwd !== cwd) {
+    // Compare normalised keys. `keyFor` already scopes the entry to this workspace,
+    // so a raw string compare here threw away a handle that was saved under the
+    // other spelling of the same folder (`Y:\proj` vs `y:\proj`, or a symlink on
+    // POSIX): the lock was shared but the conversation restarted from scratch.
+    if (entry.cwd && workspaceKey(entry.cwd) !== workspaceKey(cwd)) {
         return undefined;
     }
 
@@ -173,7 +177,19 @@ function withStateLock(fn: () => void): void {
             // heartbeat window rather than giving up forever.
             try {
                 if (Date.now() - statSync(lock).mtimeMs >= LOCK_STALE_MS) {
-                    unlinkSync(lock);
+                    // Rename rather than unlink. Two contenders could both read a
+                    // stale lock and both unlink it, and then both create it, so
+                    // both believed they held it. Only one rename can win; the
+                    // loser's openSync("wx") still fails and it retries.
+                    const broken = `${lock}.broken-${randomBytes(4).toString("hex")}`;
+
+                    try {
+                        renameSync(lock, broken);
+                        unlinkSync(broken);
+                    } catch {
+                        // Another contender broke it first.
+                    }
+
                     continue;
                 }
             } catch {
@@ -188,6 +204,11 @@ function withStateLock(fn: () => void): void {
     }
 
     if (guard === undefined) {
+        // Ten contended attempts (~45ms) is not proof the lock is abandoned, so the
+        // update is dropped. Say so: a silently lost handle is a conversation that
+        // restarts from scratch with nothing in the log to explain why.
+        warn("persist", `could not lock ${lock} after 10 attempts; dropping this state update`);
+
         return;
     }
 
