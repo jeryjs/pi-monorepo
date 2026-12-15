@@ -11,8 +11,9 @@
 //   * better-sqlite3 / bun:sqlite / node:*, typebox and @earendil-works/pi-* stay external;
 //   * import.meta.url is shimmed to the bundle's own URL so createRequire() and the watchdog
 //     path resolve relative to dist/;
-//   * `@earendil-works/pi-coding-agent` is replaced by a small shim over pi-tui, because pi's alias
-//     map does not cover the pi-ai subpaths that package pulls in.
+//   * `@earendil-works/pi-coding-agent` is replaced by a small shim (pi-coding-agent-shim.js) over
+//     pi-tui, because pi's alias map does not cover the pi-ai subpaths that package pulls in. The
+//     shim must expose every value hermes imports from that package (`keyHint`, `convertToLlm`).
 // If dist/index.js is ever missing (package reinstall), pi falls back to auto-discovering
 // src/index.ts and the extension keeps working — just slower.
 //
@@ -50,30 +51,10 @@ const EXTERNAL = [
   "@earendil-works/pi-agent-core",
 ];
 
-const PI_CODING_AGENT_SHIM = `
-import { getKeybindings, theme } from "@earendil-works/pi-tui";
-
-function formatKeyPart(part, options) {
-	const displayPart = process.platform === "darwin" && part.toLowerCase() === "alt" ? "option" : part;
-	return options.capitalize ? displayPart.charAt(0).toUpperCase() + displayPart.slice(1) : displayPart;
-}
-
-export function formatKeyText(key, options = {}) {
-	return key.split("/").map((k) => k.split("+").map((part) => formatKeyPart(part, options)).join("+")).join("/");
-}
-
-function formatKeys(keys, options = {}) {
-	return keys.length === 0 ? "" : formatKeyText(keys.join("/"), options);
-}
-
-export function keyText(keybinding) {
-	return formatKeys(getKeybindings().getKeys(keybinding));
-}
-
-export function keyHint(keybinding, description) {
-	return theme.fg("dim", keyText(keybinding)) + theme.fg("muted", " " + description);
-}
-`;
+// The shim source lives in its own file so it reads like real code and needs no escaping here.
+// It mirrors the value exports hermes imports from the package: `keyHint` (pi-tui helpers) and
+// `convertToLlm` (ported from pi's core/messages.ts).
+const PI_CODING_AGENT_SHIM = readFileSync(join(dirname(fileURLToPath(import.meta.url)), "pi-coding-agent-shim.js"), "utf8");
 
 function packageCandidates(ctx) {
   const agentDir = agentDirOf(ctx);
@@ -283,7 +264,7 @@ export default {
   name: "Precompile pi-hermes-memory",
   description:
     "Bundles pi-hermes-memory's TypeScript sources into dist/index.js with esbuild (watchdog + manifest wired) so pi loads plain JS instead of transpiling 56 files through jiti on every startup.",
-  version: "2.0.0",
+  version: "2.1.0",
   tags: ["hermes", "startup", "performance"],
   taskLabel: "bundle",
 

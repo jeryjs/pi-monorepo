@@ -19,7 +19,7 @@
     },
     "backups": {
       "dir": "backups",
-      "keepPerPatch": 200
+      "keepPerPatch": 10
     },
     "history": {
       "keepPerPatch": 200,
@@ -36,6 +36,22 @@
     }
   },
   "patches": [
+    {
+      "id": "pi-tui-fast",
+      "name": "Shorten interactive terminal-colour wait",
+      "description": "Lowers TERMINAL_QUERY_TIMEOUT_MS from 100ms to 40ms so interactive startup stops stalling on terminals that never answer the colour probe; late replies still apply, so colours are unaffected.",
+      "module": "./all-patches/pi-tui-fast/index.js",
+      "enabled": true,
+      "priority": 80,
+      "params": {},
+      "tags": [
+        "pi",
+        "startup",
+        "performance",
+        "tui"
+      ],
+      "notes": "Applied to dist/modes/interactive/theme/theme-controller.js and the matching dist/bundle/chunks/*.js in every pi install found (including keel's nested copy). Marker: PATCH(pi-tui-fast-v1)."
+    },
     {
       "id": "image-resize",
       "name": "Cap image resize dimensions",
@@ -95,6 +111,24 @@
         "performance"
       ],
       "notes": "Migrated from ~/.pi/agent/scripts/build-hermes.mjs + apply-optimizations.mjs step 3. Runs as a task hook (build step, no file transform): rebuilds only when src/ is newer than dist/index.js. PI_ESBUILD_FROM / PI_HERMES_PACKAGE override discovery."
+    },
+    {
+      "id": "ext-precompile",
+      "name": "Precompile selected TypeScript extensions",
+      "description": "Bundles listed TypeScript extensions into one JS file each (bare imports stay external so pi's jiti alias/virtual-module resolution is unchanged) and repoints pi.extensions at it. pi then loads one file instead of a jiti TS graph. Measured ~40% off extension load in this environment.",
+      "module": "./all-patches/ext-precompile/index.js",
+      "enabled": true,
+      "priority": 140,
+      "params": {
+        "packages": []
+      },
+      "tags": [
+        "pi",
+        "startup",
+        "performance",
+        "extensions"
+      ],
+      "notes": "Task/build step (no pi dist transform). Default list covers validated npm extension packages; add npm names or absolute package dirs (e.g. keel's extension packages) via PI_EXT_PRECOMPILE_PACKAGES. Rebuilds only when sources are newer than the bundle; revert (node mainrunner.js revert ext-precompile) restores each package's original pi.extensions from .pi-ext-bundle.json. pi-md-export is excluded because its default export does not survive CJS interop."
     },
     {
       "id": "hook-stream",
