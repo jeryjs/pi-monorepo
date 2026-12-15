@@ -64,6 +64,12 @@
 - The `features` wiring test asserted `state === "error"` as "fatal" — the same
   conflation as the bug above. It now sets `fatal` explicitly and checks both
   paths.
+- A skipped fake-binary check used to increment the pass counter before
+  returning, so the suite printed "4 fake-binary checks passed" whether the C
+  fixture had compiled or not — it read as coverage on the player respawn ladder,
+  barge-in and probe-reap paths while skipping all three. Skips are now reported
+  per check and counted separately: `4 passed` on Windows, `3 passed, 1 skipped`
+  on Linux, and `0 passed, 4 skipped` if the fixture stops compiling.
 
 ## [0.9.8] - 2026-12-07
 
