@@ -1701,6 +1701,49 @@ export default function keyRouterExtension(pi: ExtensionAPI): void {
 	}
 
 	/**
+	 * Adopt readings other sessions left in the shared cache, without probing.
+	 *
+	 * Called before a strategy pick and on a provider switch so the first decision
+	 * sees the numbers already on disk. Read-only: it never requests, never claims
+	 * and never writes a cache record. `providerId` narrows it to one pool; omitted
+	 * seeds every pool that reads an endpoint.
+	 */
+	async function seedQuotaFromCache(providerId?: string): Promise<boolean> {
+		if (!config) return false;
+		const pools = [...runtimes.values()].filter(
+			(rt) =>
+				(providerId === undefined || rt.providerId === providerId) &&
+				rt.quota !== undefined &&
+				quotaHasSource(rt.quota, "endpoint"),
+		);
+		if (pools.length === 0) return false;
+		const cache = await quotaCacheStore();
+		if (!cache) return false;
+		const now = Date.now();
+		let seeded = false;
+		for (const rt of pools) {
+			const cfg = rt.quota;
+			if (!cfg) continue;
+			for (const entry of rt.keys) {
+				const origin = cache.mod.endpointOrigin(
+					interpolate(cfg.endpoint?.url ?? "", {
+						key: entry.value,
+						credential: entry.credential as Record<string, unknown> | undefined,
+						env: process.env,
+					}),
+				);
+				if (!origin) continue;
+				const shared = cache.store.load(rt.providerId, entry.name, origin, now)?.snapshot;
+				if (!shared || shared.fetchedAt <= (entry.quota?.fetchedAt ?? 0)) continue;
+				entry.quota = mergeSnapshots(entry.quota, shared, shared.fetchedAt);
+				entry.quotaExhaustedUntil = exhaustionDeadline(entry.quota, now, EXHAUSTION_CAP_MS);
+				seeded = true;
+			}
+		}
+		return seeded;
+	}
+
+	/**
 	 * Render — or clear — the quota status line for the provider in effect.
 	 *
 	 * The line follows the ACTIVE pool only: switching models hands the footer to
@@ -2054,6 +2097,10 @@ export default function keyRouterExtension(pi: ExtensionAPI): void {
 		// inside `activate` matters — `activate` short-circuits for every already-
 		// bootstrapped provider, and `/login` is exactly the case that got skipped.
 		await reconcileCredentials();
+		// Adopt any readings another session left on disk before the strategy ranks
+		// the pool. Local file reads only: no network, and a pass already in flight
+		// still refines these numbers afterwards.
+		await seedQuotaFromCache(activeProviderId(ctx));
 		// Non-failover strategies pick their entry for the coming turn here, at the
 		// only boundary where a swap is safe.
 		await advanceForStrategy(ctx);
@@ -2079,6 +2126,9 @@ export default function keyRouterExtension(pi: ExtensionAPI): void {
 	// nothing beyond the pools that are genuinely stale, and the render comes first
 	// because the number we already have beats a blank line while a probe runs.
 	pi.on("model_select", async (_event, ctx) => {
+		// The shared cache answers before the footer is drawn; the live probe follows
+		// in the background and refines the numbers without holding anything up.
+		await seedQuotaFromCache(activeProviderId(ctx));
 		renderQuotaFooter(ctx);
 		refreshQuotaInBackground(ctx);
 	});
@@ -2525,6 +2575,9 @@ export default function keyRouterExtension(pi: ExtensionAPI): void {
 					);
 					return;
 				}
+				// Show the latest shared readings without probing, even for a pool that
+				// is not the one in effect; `--all` is the form that talks to providers.
+				await seedQuotaFromCache();
 				// Awaited on purpose: the table the user gets must be the one they waited
 				// for. Everywhere else the refresh is fire-and-forget.
 				if (flags.includes("--all")) await refreshQuota(ctx, { force: true, all: true });

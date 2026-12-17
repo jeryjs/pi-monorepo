@@ -919,8 +919,8 @@ const advanceLines = (events, strategy) =>
 // The shared quota cache lives in the leases folder (see quota-cache.ts). These
 // helpers write what ANOTHER session would have left there, before pi starts.
 const quotaCacheDir = () => join(AGENT_DIR, "extensions", ".pi-keyrouter-leases");
-const quotaCacheFile = (entry, suffix) => join(quotaCacheDir(), `krtest.${entry}${suffix}`);
-const seedQuotaCache = async (entry, usedPct, resetInMs) => {
+const quotaCacheFile = (entry, suffix, providerId = "krtest") => join(quotaCacheDir(), `${providerId}.${entry}${suffix}`);
+const seedQuotaCache = async (entry, usedPct, resetInMs, providerId = "krtest") => {
 	const { mkdirSync } = await import("node:fs");
 	mkdirSync(quotaCacheDir(), { recursive: true });
 	const now = Date.now();
@@ -931,8 +931,8 @@ const seedQuotaCache = async (entry, usedPct, resetInMs) => {
 		fetchedAt: now,
 	};
 	writeFileSync(
-		quotaCacheFile(entry, ".quota-cache.json"),
-		JSON.stringify({ v: 1, providerId: "krtest", entry, origin: new URL(BASE).origin, snapshot, attemptedAt: now }),
+		quotaCacheFile(entry, ".quota-cache.json", providerId),
+		JSON.stringify({ v: 1, providerId, entry, origin: new URL(BASE).origin, snapshot, attemptedAt: now }),
 		"utf8",
 	);
 };
@@ -1794,6 +1794,27 @@ const cases = [
 				["no usage request was made — the shared cache answered despite leases:false", usageHits(log).length === 0, JSON.stringify(usageHits(log).map((entry) => entry.key))],
 				["both entries were seeded from the cache (trace)", traceHas(trace, "later: cache seeded") && traceHas(trace, "sooner: cache seeded"), trace.join(" | ")],
 				["the table carries both readings, ranked soonest-reset first", !/no reading yet/.test(table) && order.join() === "sooner,later", table],
+			];
+		},
+	},
+	{
+		// `/keyrouter quota <pool>` on a pool that is not serving: it must show what
+		// another session cached instead of `no reading yet`, with no network.
+		name: "quota-table-seeds-inactive-pool-from-cache",
+		config: "quota-two-pools",
+		rpc: true,
+		before: async () => {
+			await seedQuotaCache("X", 10, 2 * 3600_000, "kralt");
+			await seedQuotaCache("Y", 90, 3600_000, "kralt");
+		},
+		prompts: ["/keyrouter quota kralt"],
+		plan: QUOTA_SORT_PLAN,
+		expect: ({ events, log }) => {
+			const table = lastNotify(events, "keyrouter: quota");
+			const order = tableRowOrder(table, ["X", "Y"]);
+			return [
+				["the inactive pool made no usage request", usageHitsFor(log, `${QUOTA_USAGE_PATH}/alt`).length === 0, JSON.stringify(usageHits(log).map((entry) => entry.path))],
+				["the table shows cached readings and ranks them", !/no reading yet/.test(table) && order.join() === "Y,X", table],
 			];
 		},
 	},
