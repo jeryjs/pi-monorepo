@@ -18,6 +18,28 @@ from the repository history directly.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and the project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.13.1] — 2026-12-17
+
+### Fixed
+
+- **`leases: false` no longer disables the shared quota cache.** The cache was gated on `leases`, so the
+  pools that set it to let concurrent sessions share one credential (e.g. a weekly-reset pool where RPM
+  is not the limit) lost cross-session readings entirely. The cache still lives in
+  `~/.pi/agent/extensions/.pi-keyrouter-leases/`; a missing folder or module still degrades to no cache.
+- **Strategy picks advance only the provider in effect.** Inactive pools no longer rotate at every turn
+  boundary or rewrite their persisted `active`. A `quota-first` pool with no readings no longer falls
+  into round-robin while idle.
+- **`/keyrouter account` pins are sticky.** A manual pick is respected by every strategy until a failure
+  rotation (401/403/429), another manual pick, `/keyrouter reload`, `/keyrouter reset` or a new session
+  clears it. The next turn-boundary pick could previously move off it immediately.
+
+### Added
+
+- **Cached quota readings are seeded without probing.** On a provider switch, before the turn-boundary
+  strategy pick, and in `/keyrouter quota` (including a pool that is not in effect), readings another
+  session left on disk are adopted so the first decision — and the table — use the last-known numbers.
+  `--all` remains the form that contacts providers.
+
 ## [1.13.0] — 2026-12-15
 
 ### Added
@@ -809,6 +831,7 @@ The last release of the original line, and the version this fork started from.
   `rate-limited` or `unauthorized` with a cooldown, plus clearing the override
   and surfacing the real error once all keys are exhausted.
 
+[1.13.1]: https://github.com/jeryjs/pi-monorepo/compare/pi-keyrouter@1.13.0...pi-keyrouter@1.13.1
 [1.13.0]: https://github.com/jeryjs/pi-monorepo/compare/pi-keyrouter@1.12.0...pi-keyrouter@1.13.0
 [1.12.0]: https://github.com/jeryjs/pi-monorepo/compare/pi-keyrouter@1.11.0...pi-keyrouter@1.12.0
 [1.11.0]: https://github.com/jeryjs/pi-monorepo/compare/pi-keyrouter@1.10.0...pi-keyrouter@1.11.0

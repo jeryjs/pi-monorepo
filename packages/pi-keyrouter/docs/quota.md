@@ -396,8 +396,11 @@ seconds, so sessions opened together do not stampede one bucket; `/keyrouter quo
 While one session is probing an entry it holds a claim file, and the others read its result instead of
 asking too. The record holds the endpoint's origin (scheme, host, port) and the numbers — never the
 resolved URL, a key, or a credential — and a record written for a different endpoint is ignored. A pool
-with `leases: false` does not use the cache, and a folder that cannot be written costs the cache only,
-never a probe. A config reload keeps it.
+with `leases: false` still uses the cache — entry leases and quota readings are independent settings —
+and a folder that cannot be written costs the cache only, never a probe. Cached readings are also adopted
+without probing on a provider switch and before the turn-boundary strategy pick, and `/keyrouter quota`
+shows them for a pool that is not in effect; `/keyrouter quota --all` remains the form that contacts
+providers. A config reload keeps it.
 
 ## Known limitations
 

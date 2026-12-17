@@ -172,6 +172,9 @@ deliberately share the same credential (the lease would otherwise spread them of
 lease directory is not writable. The trade-off is exactly what the lease prevents: concurrent
 processes can pile onto one credential and hit the same rate limit together.
 
+The shared quota cache in the same folder is not a lease: `leases: false` still reads and writes
+`*.quota-cache.json` readings, so pools with entry leases off can still share quota numbers.
+
 ## Compatibility
 
 Versions before 0.80.8 of pi exposed `ModelRegistry.authStorage`. pi 1.0.0 removed it: the
