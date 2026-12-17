@@ -29,7 +29,7 @@ a pool of logins — the wrong one refuses the probe rather than sending it with
 | `rotationTriggers` | — | Extra error patterns that make this pool rotate — see [Provider-specific triggers](#provider-specific-triggers). |
 | `identityPath` | — | Where an account's identity lives inside a credential — see [oauth.md](oauth.md#attributing-a-refreshed-credential). |
 | `sweepRefresh` | `false` | `accounts` pool only: refresh idle accounts at session start — see [oauth.md](oauth.md#2-rotating-between-several-oauth-logins-accounts-pools). |
-| `leases` | `true` | Coordinate with other pi processes by claiming one entry per process — see [Leases](#leases--one-credential-per-concurrent-worker). |
+| `leases` | `true` | Coordinate with other pi processes by claiming one entry per process — entry leases only; the shared quota cache stays active. See [Leases](#leases--one-credential-per-concurrent-worker). |
 | `active` | — | Written by keyrouter: the entry the last session ended on. Leave it out. |
 | `quota` | — | Where this provider's usage numbers live — see [quota.md](quota.md). |
 
@@ -111,10 +111,17 @@ also be changed live with `/keyrouter strategy` (see [commands.md](commands.md))
 | `"random"` | A uniformly random available entry other than the current one, for when a fixed rotation pattern is unwanted. |
 | `"quota-first"` | Serve the entry whose quota is most urgent to spend: the window that resets soonest, or the largest balance. Needs a `quota` block — without one it warns and behaves as `"round-robin"`, as it does while it has no reading to order by. It reads each entry once while it has no reading, so the ordering has numbers to compare, and only the entry in effect after that, so a non-active entry's number ages until something promotes it. See [quota.md](quota.md). |
 
-Two rules that hold for every strategy:
+These rules hold for every strategy:
 
 - **Advancement happens only at turn boundaries, never mid-turn.** A turn is one logical unit of
   work, so every request in it goes out on the entry that was installed when the turn started.
+- **Only the provider in effect advances.** At a turn boundary only the pool serving the current
+  model is considered; inactive pools stay put instead of rotating and rewriting `active` every
+  turn. When a virtual/router model is selected, the last physical provider that actually served
+  that model is treated as in effect.
+- **A manual pin suspends the strategy.** `/keyrouter account <provider> [name|index]` pins the
+  chosen entry until a rotatable failure, reload, reset, another manual pick or a new session;
+  strategy picks leave a pinned pool alone.
 - **Cooldowns still bind.** A strategy spreads load; it never selects an entry that is known to be
   bad. And failure rotation wins: while a rotated-in replacement is still waiting for its retry
   turn, the strategy does not move away from it.

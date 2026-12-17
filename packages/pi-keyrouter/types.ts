@@ -138,11 +138,12 @@ export interface ProviderConfig {
 	sweepRefresh?: boolean;
 	/**
 	 * Coordinate this pool with other pi processes through lease files. On by
-	 * default. Set false to make this provider ignore leases entirely: it neither
+	 * default. Set false to make this provider ignore entry leases: it neither
 	 * claims an entry nor skips an entry another process has claimed, and its
-	 * idle-account sweep no longer takes the provider-wide sweep claim. Disable
-	 * it when several processes must deliberately share one credential, or when
-	 * the lease directory cannot be written. Applies to both pool kinds.
+	 * idle-account sweep no longer takes the provider-wide sweep claim. The shared
+	 * quota cache (`*.quota-cache.json`) is independent and still used. Disable
+	 * leases when several processes must deliberately share one credential, or
+	 * when the lease directory cannot be written. Applies to both pool kinds.
 	 */
 	leases?: boolean;
 }

@@ -120,7 +120,7 @@ import {
 // that module: a pool with no quota never loads it.
 import type { QuotaProbes } from "./quota-probe.ts";
 // Same rule for the shared cache: loaded with a dynamic import, by `refreshQuota`
-// only, so a config with no endpoint quota never evaluates it.
+// and `seedQuotaFromCache`, so a config with no endpoint quota never evaluates it.
 import type { QuotaCacheRecord } from "./quota-cache.ts";
 import type {
 	AccountEntry,
@@ -383,6 +383,37 @@ export default function keyRouterExtension(pi: ExtensionAPI): void {
 	 */
 	let probes: QuotaProbes | undefined;
 	let uiCtx: ExtensionUIContext | undefined;
+	/**
+	 * The last physical provider that actually served a response, paired with the
+	 * selected model's key. A virtual/router model reports the router's own provider
+	 * in `ctx.model`, while assistant messages name the physical provider, so this
+	 * lets strategy/quota hook the pool behind the router. Keyed by model so a
+	 * switch to a different model never borrows the previous model's pool.
+	 */
+	let lastServed: { providerId: string; modelKey: string } | undefined;
+
+	function selectedModelKey(ctx: ExtensionContext): string {
+		return `${ctx.model?.provider ?? ""}/${ctx.model?.id ?? ""}`;
+	}
+
+	/**
+	 * The managed pool serving the current model. The selected model's provider wins
+	 * when it names a pool directly; otherwise the last physical provider that served
+	 * this same model is used (a virtual/router model's real pool). A provider that
+	 * is not managed still returns its id here — callers simply find no runtime.
+	 */
+	function servingProviderId(ctx: ExtensionContext): string | undefined {
+		const direct = activeProviderId(ctx);
+		if (direct && runtimes.has(direct)) return direct;
+		if (
+			lastServed &&
+			lastServed.modelKey === selectedModelKey(ctx) &&
+			runtimes.has(lastServed.providerId)
+		) {
+			return lastServed.providerId;
+		}
+		return direct;
+	}
 	/** Providers whose config error we have already reported once. */
 	const skipReported = new Set<string>();
 	/**
@@ -1257,7 +1288,7 @@ export default function keyRouterExtension(pi: ExtensionAPI): void {
 	 */
 	async function advanceForStrategy(ctx: ExtensionContext): Promise<void> {
 		if (!config) return;
-		const activeId = activeProviderId(ctx);
+		const activeId = servingProviderId(ctx);
 		if (!activeId) return;
 		const now = Date.now();
 		let promoted = false;
@@ -1661,19 +1692,23 @@ export default function keyRouterExtension(pi: ExtensionAPI): void {
 	//     passed both the `rt.quota` test and `quotaHasSource(cfg, "endpoint")`. A
 	//     headers-only pool therefore never evaluates the networking module, and a
 	//     quota-free config never even gets that far;
-	//   - four hook call sites, each a guard plus a `rt.quota` miss:
+	//   - hook call sites, each a guard plus a `rt.quota` miss:
 	//     `captureHeaderQuota` per response, `refreshQuotaInBackground` per turn
 	//     and at session start (it leaves through `hasEndpointQuota`, a loop of
-	//     misses), and `renderQuotaFooter` on `model_select`. Nothing else in the
-	//     file calls into this section.
+	//     misses), `renderQuotaFooter` on `model_select`, and the read-only
+	//     `seedQuotaFromCache` on `model_select`, before the turn-boundary strategy
+	//     pick and in `/keyrouter quota`. Nothing else in the file calls into this
+	//     section.
 	//
 	// Two rules hold for everything below:
 	//   - every function here starts from the pool's `rt.quota` and bails out
 	//     without it: `renderQuotaFooter` clears the status key it alone owns and
 	//     returns, `captureHeaderQuota` returns before parsing anything,
 	//     `refreshQuota` skips the pool, and the background caller leaves early;
-	//   - nothing here is ever awaited by a pi hook that is waiting on us: a
-	//     reading only influences the NEXT decision.
+	//   - no NETWORK work is awaited by a pi hook that is waiting on us: a reading
+	//     only influences the NEXT decision. `seedQuotaFromCache` does local file
+	//     reads only and may be awaited by the hooks (`before_agent_start`,
+	//     `model_select`, `/keyrouter quota`).
 
 	/** The probe engine, loaded on first use so a quota-free config never pays for it. */
 	function probeEngine(): Promise<QuotaProbes> {
@@ -1772,7 +1807,7 @@ export default function keyRouterExtension(pi: ExtensionAPI): void {
 	 */
 	function renderQuotaFooter(ctx: ExtensionContext): void {
 		try {
-			const providerId = activeProviderId(ctx);
+			const providerId = servingProviderId(ctx);
 			const rt = providerId ? runtimes.get(providerId) : undefined;
 			const cfg = rt?.quota;
 			const snapshot = rt && rt.currentIndex >= 0 ? rt.keys[rt.currentIndex]?.quota : undefined;
@@ -1802,7 +1837,7 @@ export default function keyRouterExtension(pi: ExtensionAPI): void {
 	 * response that just happened, which makes it fresher than any probe.
 	 */
 	function captureHeaderQuota(ctx: ExtensionContext, headers: Record<string, string>): void {
-		const providerId = activeProviderId(ctx);
+		const providerId = servingProviderId(ctx);
 		const rt = providerId ? runtimes.get(providerId) : undefined;
 		const cfg = rt?.quota;
 		if (!rt || !cfg || rt.currentIndex < 0) return;
@@ -1867,7 +1902,7 @@ export default function keyRouterExtension(pi: ExtensionAPI): void {
 		opts?: { force?: boolean; all?: boolean },
 	): Promise<void> {
 		if (!config) return;
-		const activeId = activeProviderId(ctx);
+		const activeId = servingProviderId(ctx);
 		let refreshed = false;
 		for (const rt of runtimes.values()) {
 			const cfg = rt.quota;
@@ -2118,7 +2153,8 @@ export default function keyRouterExtension(pi: ExtensionAPI): void {
 		// Adopt any readings another session left on disk before the strategy ranks
 		// the pool. Local file reads only: no network, and a pass already in flight
 		// still refines these numbers afterwards.
-		await seedQuotaFromCache(activeProviderId(ctx));
+		const seeded = await seedQuotaFromCache(servingProviderId(ctx));
+		if (seeded) renderQuotaFooter(ctx);
 		// Non-failover strategies pick their entry for the coming turn here, at the
 		// only boundary where a swap is safe.
 		await advanceForStrategy(ctx);
@@ -2127,7 +2163,7 @@ export default function keyRouterExtension(pi: ExtensionAPI): void {
 	// A provider request holds its pool entry for as long as it is in flight, so
 	// a rotation never walks onto a credential that is already serving one.
 	pi.on("before_provider_request", async (_event, ctx) => {
-		const providerId = activeProviderId(ctx);
+		const providerId = servingProviderId(ctx);
 		if (!providerId) return;
 		const rt = runtimes.get(providerId);
 		if (!rt || rt.currentIndex < 0) return;
@@ -2146,7 +2182,7 @@ export default function keyRouterExtension(pi: ExtensionAPI): void {
 	pi.on("model_select", async (_event, ctx) => {
 		// The shared cache answers before the footer is drawn; the live probe follows
 		// in the background and refines the numbers without holding anything up.
-		await seedQuotaFromCache(activeProviderId(ctx));
+		await seedQuotaFromCache(servingProviderId(ctx));
 		renderQuotaFooter(ctx);
 		refreshQuotaInBackground(ctx);
 	});
@@ -2156,7 +2192,7 @@ export default function keyRouterExtension(pi: ExtensionAPI): void {
 	pi.on("after_provider_response", async (event, ctx) => {
 		// The request is done with the credential: its lease is released. The
 		// turn-end backstop covers a request that never produced a response.
-		const leaseProvider = activeProviderId(ctx);
+		const leaseProvider = servingProviderId(ctx);
 		if (leaseProvider) {
 			const leased = runtimes.get(leaseProvider);
 			if (leased && leased.busy.length > 0) leased.busy.shift();
@@ -2166,7 +2202,7 @@ export default function keyRouterExtension(pi: ExtensionAPI): void {
 		// whose quota headers matter most. Synchronous and fetch-free by design.
 		if (config) captureHeaderQuota(ctx, event.headers);
 		if (!config || !event.status || event.status >= 400) return;
-		const providerId = activeProviderId(ctx);
+		const providerId = servingProviderId(ctx);
 		if (!providerId) return;
 		const rt = runtimes.get(providerId);
 		if (!rt || rt.currentIndex < 0) return;
@@ -2179,12 +2215,16 @@ export default function keyRouterExtension(pi: ExtensionAPI): void {
 	pi.on("message_end", async (event, ctx) => {
 		if (!config) return;
 		const msg = event.message;
-		// Only intercept assistant error messages
+		// Only intercept assistant messages
 		if (msg.role !== "assistant") return;
+		const msgProvider = messageProviderId(msg);
+		if (msgProvider) {
+			lastServed = { providerId: msgProvider, modelKey: selectedModelKey(ctx) };
+		}
 		if (msg.stopReason !== "error") {
 			// A successful response means the current key already served: no retry
 			// is owed, so drop any pending continuation request.
-			const okProvider = messageProviderId(msg) ?? activeProviderId(ctx);
+			const okProvider = msgProvider ?? servingProviderId(ctx);
 			const okRuntime = okProvider ? runtimes.get(okProvider) : undefined;
 			if (okRuntime) {
 				okRuntime.pendingContinue = false;
@@ -2198,7 +2238,7 @@ export default function keyRouterExtension(pi: ExtensionAPI): void {
 		// Attribute the failure to the provider that ACTUALLY served the request:
 		// the assistant message names the physical provider, while `ctx.model` can
 		// name a virtual model (whose provider is the router's, not the key holder's).
-		const providerId = messageProviderId(msg) ?? activeProviderId(ctx);
+		const providerId = msgProvider ?? servingProviderId(ctx);
 		if (!providerId) return;
 		const rt = runtimes.get(providerId);
 		if (!rt) return; // not a managed provider
@@ -2260,11 +2300,11 @@ export default function keyRouterExtension(pi: ExtensionAPI): void {
 		if (currentKey) {
 			markBad(currentKey, reason, config.cooldownMs, Date.now());
 		}
-		// A failure rotation is the one automatic move allowed to leave a pinned
-		// entry; the pin ends there so the strategy can normalise next turn.
+		// A rotatable failure is the one automatic event allowed to release a pinned
+		// entry; the pin ends here so the strategy can normalise next turn.
 		if (rt.pinned) {
 			rt.pinned = false;
-			trace(`unpin ${providerId} (failure rotation)`);
+			trace(`unpin ${providerId} (failure)`);
 		}
 
 		// Find the next available entry (different from the current one).
@@ -2758,12 +2798,17 @@ export default function keyRouterExtension(pi: ExtensionAPI): void {
 				if (!entry) return;
 				const previous = rt.currentIndex >= 0 ? rt.keys[rt.currentIndex]?.name : undefined;
 				if (idx === rt.currentIndex) {
+					markOk(entry);
 					rt.pinned = true;
+					rt.pendingContinue = false;
+					recordUse(entry);
+					takeLease(rt, idx);
 					trace(`pin ${providerId} ${entry.name} (/${rt.kind === "oauth" ? "account" : "key"})`);
 					ctx.ui.notify(
-						`🔑 keyrouter: ${providerId} is already using ${entry.name}; pinned until a failure rotation, reload or new session.`,
+						`🔑 keyrouter: ${providerId} is already using ${entry.name}; pinned until a failure, reload, reset, another manual pick or a new session.`,
 						"info",
 					);
+					refreshQuotaInBackground(ctx);
 					return;
 				}
 
@@ -2799,7 +2844,7 @@ export default function keyRouterExtension(pi: ExtensionAPI): void {
 				ctx.ui.notify(
 					`🔑 keyrouter: ${providerId} now using ${noun} ${entry.name}` +
 						(idx === 0 ? " (pool default)" : "") +
-						`. Pinned until a failure rotation, reload or new session.`,
+						`. Pinned until a failure, reload, reset, another manual pick or a new session.`,
 					"info",
 				);
 				// Pinning an entry is the other moment the reading in front of the user

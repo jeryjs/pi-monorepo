@@ -580,6 +580,30 @@ CONFIGS["strategy-active-only"] = {
 		{ name: "kralt", strategy: "round-robin", keys: [{ name: "X", value: "sk-alt-x" }, { name: "Y", value: "sk-alt-y" }] },
 	],
 };
+// Same quota-first pair with the SECOND entry already in effect: a cache seeded
+// before the pick keeps `sooner`, while a missing seed degrades to round-robin
+// and would advance to `later`. That makes the before_agent_start seed observable.
+CONFIGS["quota-cache-seed-before-pick"] = QUOTA_SORT_POOL("quota-first", { active: "sooner" });
+// Switching from krtest to kralt with a cached reading for kralt: model_select must
+// seed the footer before the command response and without any usage request.
+CONFIGS["quota-switch-cache"] = {
+	...POOL(["A", "sk-a"]),
+	providers: [
+		{ name: "krtest", keys: [{ name: "A", value: "sk-a" }, { name: "B", value: "sk-b" }] },
+		{
+			name: "kralt",
+			strategy: "quota-first",
+			active: "sooner",
+			keys: [{ name: "later", value: "sk-alt-later" }, { name: "sooner", value: "sk-alt-sooner" }],
+			quota: {
+				from: ["endpoint"],
+				endpoint: { url: `${BASE}/__quota/usage/alt`, ttlMs: 60_000, authFrom: "key" },
+				quotas: [{ id: "requests", primary: true, usedPct: "used_pct", resetAt: "reset_at", resetFormat: "duration" }],
+				footer: true,
+			},
+		},
+	],
+};
 
 // ---------------------------------------------------------------------------
 // fake server
@@ -828,6 +852,17 @@ async function runPiRpc(prompts, extraEnv, opts = {}) {
 			timedOut = true;
 			child.kill("SIGTERM");
 		};
+		const waitResponse = async (before, command) => {
+			const deadline = Date.now() + PI_TIMEOUT_MS;
+			while (Date.now() < deadline) {
+				if (events.slice(before).some((event) => event.type === "response" && event.command === command)) {
+					return;
+				}
+				await sleep(40);
+			}
+			timedOut = true;
+			child.kill("SIGTERM");
+		};
 		(async () => {
 			// Let session_start finish (bootstrap + its FORCED quota pass) first.
 			await sleep(500);
@@ -838,10 +873,16 @@ async function runPiRpc(prompts, extraEnv, opts = {}) {
 					await sleep(50);
 				}
 			}
+			if (opts.afterBoot) await opts.afterBoot();
 			for (const prompt of prompts) {
 				const before = events.length;
-				send({ id: `p${before}`, type: "prompt", message: prompt });
-				await waitPrompt(before);
+				if (typeof prompt === "string") {
+					send({ id: `p${before}`, type: "prompt", message: prompt });
+					await waitPrompt(before);
+				} else {
+					send({ id: `p${before}`, ...prompt });
+					await waitResponse(before, prompt.type);
+				}
 				// `turn_end` fires a fire-and-forget refresh; let it finish before the
 				// next prompt and before the parent counts server hits.
 				await sleep(400);
@@ -1679,8 +1720,7 @@ const cases = [
 		],
 	},
 	{
-		// A failure rotation is allowed to move off a pinned key; doing so clears the
-		// pin so later turns rank normally.
+		// A rotatable failure releases the pin, whether or not an alternative entry rotated in.
 		name: "account-pin-is-cleared-by-failure-rotation",
 		config: "strategy-active-only",
 		rpc: true,
@@ -1689,7 +1729,7 @@ const cases = [
 		expect: ({ trace, keys }) => [
 			["the pinned key was tried first", keys[0] === "sk-b", JSON.stringify(keys)],
 			["the 429 rotated B -> A", traceHas(trace, "rotate krtest B -> A"), trace.join(" | ")],
-			["the rotation cleared the pin (trace)", traceHas(trace, "unpin krtest (failure rotation)"), trace.join(" | ")],
+			["the failure cleared the pin (trace)", traceHas(trace, "unpin krtest (failure)"), trace.join(" | ")],
 			["the retry succeeded on sk-a", keys.includes("sk-a"), JSON.stringify(keys)],
 		],
 	},
@@ -1890,6 +1930,55 @@ const cases = [
 			return [
 				["the inactive pool made no usage request", usageHitsFor(log, `${QUOTA_USAGE_PATH}/alt`).length === 0, JSON.stringify(usageHits(log).map((entry) => entry.path))],
 				["the table shows cached readings and ranks them", !/no reading yet/.test(table) && order.join() === "Y,X", table],
+			];
+		},
+	},
+	{
+		// The before_agent_start seed: claims keep the session_start pass off the
+		// network, then cache records appear after boot. The pick must see them; without
+		// the seed, quota-first has no readings and round-robin advances sooner -> later.
+		name: "quota-seed-before-pick-uses-cache-first-turn",
+		config: "quota-cache-seed-before-pick",
+		rpc: true,
+		before: async () => {
+			await claimQuotaEntry("later");
+			await claimQuotaEntry("sooner");
+		},
+		afterBoot: async () => {
+			await seedQuotaCache("later", 10, 2 * 3600_000);
+			await seedQuotaCache("sooner", 90, 3600_000);
+			rmSync(quotaCacheFile("later", ".quota-claim"), { force: true });
+			rmSync(quotaCacheFile("sooner", ".quota-claim"), { force: true });
+		},
+		prompts: ["Reply with exactly: PONG"],
+		plan: QUOTA_SORT_PLAN,
+		expect: ({ trace, keys, log, pi }) => [
+			["pi finished", pi.code === 0],
+			["no strategy swap: the cache seeded sooner as the better match", !traceHas(trace, "advance krtest"), trace.join(" | ")],
+			["the first request used sooner", keys.length === 1 && keys[0] === "sk-sooner", JSON.stringify(keys)],
+			["no usage request was made", usageHits(log).length === 0, JSON.stringify(usageHits(log).map((entry) => entry.key))],
+		],
+	},
+	{
+		// model_select seeds the shared cache before drawing the footer: the status text
+		// must already be there when the set_model command responds, not merely later
+		// from the fire-and-forget refresh.
+		name: "quota-seed-on-model-select-before-response",
+		config: "quota-switch-cache",
+		rpc: true,
+		before: async () => {
+			await seedQuotaCache("later", 10, 2 * 3600_000, "kralt");
+			await seedQuotaCache("sooner", 90, 3600_000, "kralt");
+		},
+		prompts: [{ type: "set_model", provider: "kralt", modelId: "fake-gpt" }],
+		plan: QUOTA_SORT_PLAN,
+		expect: ({ events, log }) => {
+			const responseIndex = events.findIndex((event) => event.type === "response" && event.command === "set_model");
+			const statusIndex = events.findIndex((event, index) => index < responseIndex && event.type === "extension_ui_request" && event.method === "setStatus" && event.statusKey === "keyrouter-quota" && typeof event.statusText === "string" && event.statusText.length > 0);
+			return [
+				["set_model succeeded", responseIndex !== -1],
+				["the cached pool made no usage request", usageHitsFor(log, `${QUOTA_USAGE_PATH}/alt`).length === 0, JSON.stringify(usageHits(log).map((entry) => entry.path))],
+				["the footer was seeded before the set_model response", responseIndex !== -1 && statusIndex !== -1, `response=${responseIndex} statusBefore=${statusIndex}`],
 			];
 		},
 	},
@@ -2153,6 +2242,7 @@ async function main() {
 			? await runPiRpc(c.prompts ?? ["Reply with exactly: PONG"], c.env ?? {}, {
 					// A case-level option; the driver polls the server log for it.
 					bootUsageHits: c.bootUsageHits,
+					...(c.afterBoot ? { afterBoot: c.afterBoot } : {}),
 					...(c.oauth ? OAUTH_RUN_OPTS(c) : {}),
 				})
 			: await runPi(c.env ?? {}, c.oauth ? OAUTH_RUN_OPTS(c) : undefined);
