@@ -18,6 +18,34 @@ from the repository history directly.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and the project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.13.2] — 2026-12-17
+
+### Fixed
+
+- **Router/virtual models keep rotating their physical pool.** `advanceForStrategy` now uses the last
+  physical provider that actually served the selected model (from assistant messages), so a virtual
+  router model no longer makes `round-robin`/`quota-first`/etc. behave like `failover`. Strategy,
+  quota seeding/probing, footer rendering and header capture all follow the same resolved pool; a
+  switch to a different model never borrows the previous model's pool.
+- **Re-pinning the entry already in effect behaves like a real pick.** It now clears the entry's
+  cooldown, drops any pending retry, records use and takes the lease, matching `/keyrouter account` on
+  a different entry.
+- **The quota footer is redrawn when the turn-boundary cache seed adds readings.**
+- **Pin docs and edge cases:** a pin is released by any rotatable failure (not only 401/403/429), even
+  if there was no alternative entry to rotate to; `/keyrouter add` and `/keyrouter remove` also clear
+  it because they reload the pool.
+
+### Added
+
+- **Discriminating tests for the cache seed paths.** A case keeps the session_start pass off the
+  network and writes cache records after boot to prove the `before_agent_start` seed affects the first
+  pick; another uses `set_model` to prove `model_select` seeds the footer before the command responds.
+
+### Changed
+
+- Comments and docs updated for the cache's new loaders and awaited local seed, active-provider
+  strategy scope, pin behaviour, and the `leases` field's quota-cache independence.
+
 ## [1.13.1] — 2026-12-17
 
 ### Fixed
@@ -29,9 +57,10 @@ and the project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - **Strategy picks advance only the provider in effect.** Inactive pools no longer rotate at every turn
   boundary or rewrite their persisted `active`. A `quota-first` pool with no readings no longer falls
   into round-robin while idle.
-- **`/keyrouter account` pins are sticky.** A manual pick is respected by every strategy until a failure
-  rotation (401/403/429), another manual pick, `/keyrouter reload`, `/keyrouter reset` or a new session
-  clears it. The next turn-boundary pick could previously move off it immediately.
+- **`/keyrouter account` pins are sticky.** A manual pick is respected by every strategy until a
+  rotatable failure, another manual pick, `/keyrouter reload`, `/keyrouter reset`, `/keyrouter add`,
+  `/keyrouter remove` or a new session clears it. The next turn-boundary pick could previously move
+  off it immediately.
 
 ### Added
 
@@ -831,6 +860,7 @@ The last release of the original line, and the version this fork started from.
   `rate-limited` or `unauthorized` with a cooldown, plus clearing the override
   and surfacing the real error once all keys are exhausted.
 
+[1.13.2]: https://github.com/jeryjs/pi-monorepo/compare/pi-keyrouter@1.13.1...pi-keyrouter@1.13.2
 [1.13.1]: https://github.com/jeryjs/pi-monorepo/compare/pi-keyrouter@1.13.0...pi-keyrouter@1.13.1
 [1.13.0]: https://github.com/jeryjs/pi-monorepo/compare/pi-keyrouter@1.12.0...pi-keyrouter@1.13.0
 [1.12.0]: https://github.com/jeryjs/pi-monorepo/compare/pi-keyrouter@1.11.0...pi-keyrouter@1.12.0
