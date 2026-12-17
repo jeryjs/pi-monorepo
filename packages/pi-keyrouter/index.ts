@@ -1831,11 +1831,11 @@ export default function keyRouterExtension(pi: ExtensionAPI): void {
 			// worker, so a burst of entries loads it once.
 			let enginePromise: Promise<QuotaProbes> | undefined;
 			const engineFor = (): Promise<QuotaProbes> => (enginePromise ??= probeEngine());
-			// Off for a pool with `leases: false` — that setting already means "do not
-			// coordinate through files in the leases folder". Also off when the module
-			// cannot load or the folder cannot be used: a cache failure is never a probe
-			// failure.
-			const cache = rt.leases ? await quotaCacheStore() : undefined;
+			// The shared cache is independent of entry leases: `leases: false` is about
+			// which credential a process may use, not about sharing readings. It stays
+			// off only when the module cannot load or the folder cannot be used: a cache
+			// failure is never a probe failure.
+			const cache = await quotaCacheStore();
 			cache?.store.prune(Date.now());
 			// The pool's error is aggregated over the WHOLE pass: one entry failing
 			// must not be overwritten by the next entry succeeding, and the FIRST

@@ -518,6 +518,13 @@ for (const level of ["quiet", "silent"]) {
 	CONFIGS[`quota-first-${level}`] = { ...CONFIGS["quota-sort-quota-first"], notifications: level };
 	CONFIGS[`round-robin-${level}`] = { ...CONFIGS["quota-promote-refresh"], notifications: level };
 }
+// Same quota-first pool with entry leases off: the shared quota cache is not a lease
+// and must still seed and record readings for it.
+const QUOTA_NO_LEASES = QUOTA_SORT_POOL("quota-first");
+CONFIGS["quota-sort-quota-first-no-leases"] = {
+	...QUOTA_NO_LEASES,
+	providers: QUOTA_NO_LEASES.providers.map((provider) => ({ ...provider, leases: false })),
+};
 
 // Parallel quota probes: four quota-first entries whose usage route answers after a
 // fixed delay, so the spacing between the requests' ARRIVALS at the server says
@@ -1769,6 +1776,28 @@ const cases = [
 		},
 	},
 	{
+		// Same shared-cache seed on a pool with `leases: false`: the setting is about
+		// entry claims, not about sharing quota readings.
+		name: "quota-cache-seeds-a-pool-with-leases-off",
+		config: "quota-sort-quota-first-no-leases",
+		rpc: true,
+		before: async () => {
+			await seedQuotaCache("later", 10, 2 * 3600_000);
+			await seedQuotaCache("sooner", 90, 3600_000);
+		},
+		prompts: ["Reply with exactly: PONG", "/keyrouter quota"],
+		plan: QUOTA_SORT_PLAN,
+		expect: ({ events, log, trace }) => {
+			const table = lastNotify(events, "keyrouter: quota");
+			const order = tableRowOrder(table, ["later", "sooner"]);
+			return [
+				["no usage request was made — the shared cache answered despite leases:false", usageHits(log).length === 0, JSON.stringify(usageHits(log).map((entry) => entry.key))],
+				["both entries were seeded from the cache (trace)", traceHas(trace, "later: cache seeded") && traceHas(trace, "sooner: cache seeded"), trace.join(" | ")],
+				["the table carries both readings, ranked soonest-reset first", !/no reading yet/.test(table) && order.join() === "sooner,later", table],
+			];
+		},
+	},
+	{
 		// Another session is asking RIGHT NOW (a live process holds each entry's claim).
 		// This one must not ask as well, and must leave the other's claim alone.
 		name: "quota-cache-claim-held-by-another-session-means-no-network",
@@ -1793,7 +1822,7 @@ const cases = [
 		// What a probe leaves behind for the NEXT session: the numbers, the endpoint's
 		// origin, a timestamp — and nothing a credential could be in.
 		name: "quota-cache-records-what-a-probe-learned",
-		config: "quota-sort-quota-first",
+		config: "quota-sort-quota-first-no-leases",
 		rpc: true,
 		bootUsageHits: 2,
 		prompts: ["Reply with exactly: PONG"],
