@@ -1237,6 +1237,10 @@ export default function keyRouterExtension(pi: ExtensionAPI): void {
 	 * `swapToEntry`. Cooldowns still bind — a strategy spreads load; it never
 	 * walks the pool onto an entry known to be bad.
 	 *
+	 * Only the pool of the provider in effect is advanced: an inactive pool is not
+	 * spending quota, and rotating it would only rewrite its persisted `active` on
+	 * every turn.
+	 *
 	 * Skipped while `pendingContinue` is set: a failure rotation is waiting for
 	 * its retry to run on the entry it just installed, and advancing again would
 	 * discard that choice before it was ever used. Also skipped while a
@@ -1246,9 +1250,12 @@ export default function keyRouterExtension(pi: ExtensionAPI): void {
 	 */
 	async function advanceForStrategy(ctx: ExtensionContext): Promise<void> {
 		if (!config) return;
+		const activeId = activeProviderId(ctx);
+		if (!activeId) return;
 		const now = Date.now();
 		let promoted = false;
 		for (const rt of runtimes.values()) {
+			if (rt.providerId !== activeId) continue;
 			if (rt.strategy === "failover") continue;
 			if (rt.currentIndex < 0 || rt.keys.length < 2) continue; // not bootstrapped / nothing to advance to
 			if (rt.pendingContinue) continue;

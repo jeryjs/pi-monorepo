@@ -571,6 +571,15 @@ CONFIGS["quota-error-order"] = {
 		},
 	],
 };
+// Two round-robin pools: only the provider in effect (krtest) may advance at a turn
+// boundary; the inactive kralt pool must stay where it was bootstrapped.
+CONFIGS["strategy-active-only"] = {
+	...POOL(["A", "sk-a"], ["B", "sk-b"]),
+	providers: [
+		{ name: "krtest", strategy: "round-robin", keys: [{ name: "A", value: "sk-a" }, { name: "B", value: "sk-b" }] },
+		{ name: "kralt", strategy: "round-robin", keys: [{ name: "X", value: "sk-alt-x" }, { name: "Y", value: "sk-alt-y" }] },
+	],
+};
 
 // ---------------------------------------------------------------------------
 // fake server
@@ -1615,6 +1624,24 @@ const cases = [
 					!trace.some((line) => line.startsWith("quota kralt")),
 					trace.filter((line) => line.startsWith("quota ")).join(" | "),
 				],
+			];
+		},
+	},
+	{
+		// Only the provider in effect picks at the turn boundary; an inactive pool
+		// must not keep rotating/rewriting its saved `active` behind the scene.
+		name: "strategy-advance-limited-to-provider-in-effect",
+		config: "strategy-active-only",
+		rpc: true,
+		prompts: ["Reply with exactly: PONG"],
+		plan: { default: "ok", text: "PONG" },
+		expect: ({ trace, keys, pi, configAfter }) => {
+			const kralt = configAfter?.providers?.find((provider) => provider.name === "kralt");
+			return [
+				["pi printed PONG", pi.code === 0 && /PONG/.test(pi.stdout)],
+				["the active pool advanced A -> B", traceHas(trace, "advance krtest A -> B"), trace.join(" | ")],
+				["the inactive pool did not advance", !traceHas(trace, "advance kralt") && kralt?.active === "X", `${trace.join(" | ")} /// ${JSON.stringify(kralt)}`],
+				["the request went out on the advanced key", keys.includes("sk-b"), JSON.stringify(keys)],
 			];
 		},
 	},
