@@ -35,16 +35,17 @@ available choices:
 ```
 /keyrouter account cline         → cline (oauth) — active: work
                                    Choose one: /keyrouter account cline <work|home>
-/keyrouter account cline home    → cline now using account home. Rotation continues from here.
-/keyrouter account cline 1       → cline now using account work (pool default).
+/keyrouter account cline home    → cline now using account home. Pinned until a failure rotation, reload or new session.
+/keyrouter account cline 1       → cline now using account work (pool default). Pinned until a failure rotation, reload or new session.
 ```
 
 A pinned credential has its **cooldown cleared** — a manual pick is deliberate, so it must not be
-one the automatic picker would immediately skip — and any pending retry is dropped. Rotation then
-continues from the pinned position on the next failure, so this is a nudge rather than a lock.
-Installs go through exactly the same path as automatic rotation, including capturing pi's rotated
-blob before leaving the previous credential. The pin is also saved as the pool's `active`, so it
-survives a restart.
+one the automatic picker would immediately skip — and any pending retry is dropped. The pin is
+**sticky**: strategy picks leave that pool alone, turn boundary or otherwise. Only a failure
+rotation (401/403/429), another manual pick, `/keyrouter reload`, `/keyrouter reset`, or a new
+session clears it. Installs go through exactly the same path as automatic rotation, including
+capturing pi's rotated blob before leaving the previous credential. The pin is also saved as the
+pool's `active`, so it survives a restart even though the sticky state itself does not.
 
 `strategy` shows or changes how a pool picks its next entry at a turn boundary. With no arguments
 it lists every pool; naming only the pool reports it; naming a pool and a value sets it:

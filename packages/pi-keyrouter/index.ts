@@ -316,6 +316,12 @@ interface ProviderRuntime {
 	 */
 	identityPath?: string | undefined;
 	/**
+	 * Set by `/keyrouter account`: the user chose this entry explicitly, so
+	 * strategy picks leave the pool alone. Runtime state only — a failure
+	 * rotation, `/keyrouter reload`, `/keyrouter reset` or a new session clears it.
+	 */
+	pinned: boolean;
+	/**
 	 * Set after a rotation that no request has used yet. pi does not retry
 	 * 401/403 (or quota/refresh failures), so `agent_before_settle` must ask for
 	 * the one more request that makes the swap useful. Cleared when consumed.
@@ -455,6 +461,7 @@ export default function keyRouterExtension(pi: ExtensionAPI): void {
 				),
 			),
 			injecting: false,
+			pinned: false,
 			pendingContinue: false,
 			continuations: 0,
 			claimedName: undefined,
@@ -1257,6 +1264,10 @@ export default function keyRouterExtension(pi: ExtensionAPI): void {
 		for (const rt of runtimes.values()) {
 			if (rt.providerId !== activeId) continue;
 			if (rt.strategy === "failover") continue;
+			if (rt.pinned) {
+				trace(`advance skip ${rt.providerId} (pinned)`);
+				continue;
+			}
 			if (rt.currentIndex < 0 || rt.keys.length < 2) continue; // not bootstrapped / nothing to advance to
 			if (rt.pendingContinue) continue;
 			if (rt.kind === "oauth" && !storeApi) continue;
@@ -2249,6 +2260,12 @@ export default function keyRouterExtension(pi: ExtensionAPI): void {
 		if (currentKey) {
 			markBad(currentKey, reason, config.cooldownMs, Date.now());
 		}
+		// A failure rotation is the one automatic move allowed to leave a pinned
+		// entry; the pin ends there so the strategy can normalise next turn.
+		if (rt.pinned) {
+			rt.pinned = false;
+			trace(`unpin ${providerId} (failure rotation)`);
+		}
 
 		// Find the next available entry (different from the current one).
 		const nextIdx = pickNextKey(rt.keys, rt.currentIndex + 1, Date.now(), leasedIndices(rt));
@@ -2665,7 +2682,10 @@ export default function keyRouterExtension(pi: ExtensionAPI): void {
 				releaseLeases();
 				// Forget the saved position too, or the next session would resume
 				// straight back onto the key this command just handed back.
-				for (const rt of runtimes.values()) setActive(rt, -1);
+				for (const rt of runtimes.values()) {
+					rt.pinned = false;
+					setActive(rt, -1);
+				}
 				injected.clear();
 				installedAccounts.clear();
 				activationNotified = false;
@@ -2738,7 +2758,12 @@ export default function keyRouterExtension(pi: ExtensionAPI): void {
 				if (!entry) return;
 				const previous = rt.currentIndex >= 0 ? rt.keys[rt.currentIndex]?.name : undefined;
 				if (idx === rt.currentIndex) {
-					ctx.ui.notify(`🔑 keyrouter: ${providerId} is already using ${entry.name}.`, "info");
+					rt.pinned = true;
+					trace(`pin ${providerId} ${entry.name} (/${rt.kind === "oauth" ? "account" : "key"})`);
+					ctx.ui.notify(
+						`🔑 keyrouter: ${providerId} is already using ${entry.name}; pinned until a failure rotation, reload or new session.`,
+						"info",
+					);
 					return;
 				}
 
@@ -2763,6 +2788,7 @@ export default function keyRouterExtension(pi: ExtensionAPI): void {
 				// pending continuation — the user is not waiting on a retry.
 				markOk(entry);
 				setActive(rt, idx);
+				rt.pinned = true;
 				rt.pendingContinue = false;
 				recordUse(entry);
 				// The claim follows the credential this process now uses, so other
@@ -2773,7 +2799,7 @@ export default function keyRouterExtension(pi: ExtensionAPI): void {
 				ctx.ui.notify(
 					`🔑 keyrouter: ${providerId} now using ${noun} ${entry.name}` +
 						(idx === 0 ? " (pool default)" : "") +
-						`. Rotation continues from here.`,
+						`. Pinned until a failure rotation, reload or new session.`,
 					"info",
 				);
 				// Pinning an entry is the other moment the reading in front of the user

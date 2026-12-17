@@ -1646,6 +1646,54 @@ const cases = [
 		},
 	},
 	{
+		// `/keyrouter account` is a sticky pin: round-robin must not advance the pool
+		// off the chosen entry on the next turn boundaries.
+		name: "account-pin-is-sticky-across-turns",
+		config: "strategy-active-only",
+		rpc: true,
+		prompts: ["/keyrouter account krtest B", "Reply with exactly: PONG", "Reply with exactly: PONG"],
+		plan: { default: "ok", text: "PONG" },
+		expect: ({ trace, keys, pi, configAfter }) => {
+			const chats = keys;
+			const krtest = configAfter?.providers?.find((provider) => provider.name === "krtest");
+			return [
+				["pi finished both prompts", pi.code === 0],
+				["both requests used the pinned key B", chats.length === 2 && chats.every((key) => key === "sk-b"), JSON.stringify(chats)],
+				["the strategy skipped the pinned pool (trace)", traceCount(trace, "advance skip krtest (pinned)") === 2, trace.join(" | ")],
+				["the saved active stayed on B", krtest?.active === "B", JSON.stringify(krtest)],
+			];
+		},
+	},
+	{
+		// The pin is runtime state: `/keyrouter reload` clears it and the strategy
+		// picks normally again (round-robin advances B -> A on the next prompt).
+		name: "account-pin-is-cleared-by-reload",
+		config: "strategy-active-only",
+		rpc: true,
+		prompts: ["/keyrouter account krtest B", "/keyrouter reload", "Reply with exactly: PONG"],
+		plan: { default: "ok", text: "PONG" },
+		expect: ({ trace, keys, pi }) => [
+			["pi finished", pi.code === 0],
+			["after reload the strategy advanced B -> A", traceHas(trace, "advance krtest B -> A"), trace.join(" | ")],
+			["the request used sk-a", keys.includes("sk-a"), JSON.stringify(keys)],
+		],
+	},
+	{
+		// A failure rotation is allowed to move off a pinned key; doing so clears the
+		// pin so later turns rank normally.
+		name: "account-pin-is-cleared-by-failure-rotation",
+		config: "strategy-active-only",
+		rpc: true,
+		prompts: ["/keyrouter account krtest B", "Reply with exactly: PONG"],
+		plan: { byKey: { "sk-b": 429 }, default: "ok", text: "PONG" },
+		expect: ({ trace, keys }) => [
+			["the pinned key was tried first", keys[0] === "sk-b", JSON.stringify(keys)],
+			["the 429 rotated B -> A", traceHas(trace, "rotate krtest B -> A"), trace.join(" | ")],
+			["the rotation cleared the pin (trace)", traceHas(trace, "unpin krtest (failure rotation)"), trace.join(" | ")],
+			["the retry succeeded on sk-a", keys.includes("sk-a"), JSON.stringify(keys)],
+		],
+	},
+	{
 		// A quota-first pool whose best entry is NOT the one it starts on (`later`
 		// leads the pool and trails the ordering). The first turn boundary swaps onto
 		// `sooner`, and that swap is the line under test: shown at "all" (the config's
