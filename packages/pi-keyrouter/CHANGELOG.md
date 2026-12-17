@@ -18,6 +18,38 @@ from the repository history directly.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and the project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.13.3] — 2026-12-17
+
+### Fixed
+
+- **Router responses are never attributed to a guessed pool.** `after_provider_response` carries no
+  provider id, so header capture, success marking and the busy list now stay with non-virtual
+  selected providers only (the pre-1.13.2 no-op for router models). A virtual/router model resolves
+  to a pool only when one physical provider has been observed serving it; a router seen using more
+  than one physical provider is ambiguous and resolves to no pool. This closes the cross-pool
+  header/cooldown misattribution possible in 1.13.2.
+- **Physical-provider history is per selected model and per session.** Switching models preserves
+  each router model's mapping instead of overwriting a single slot, and the history is cleared on
+  session start/shutdown. Failed routing (whose message names the virtual provider) no longer
+  poisons the mapping.
+- **Re-pinning a keys pool entry after exhaustion reinstalls it.** When the pool had run out and
+  cleared its override without moving the current index, `/keyrouter account <provider> <same>` now
+  installs the key again instead of reporting "already using" while pi is on its own credential.
+
+### Added
+
+- **Router end-to-end coverage.** A virtual-model fixture exercises the first-turn unmanaged window,
+  turn-2 pool advance, switching to another pool without borrowing, per-model history, and a
+  two-pool router that must not cross-attribute headers or success. The model-select cache-seed test
+  now asserts a seed-only trace marker (mutation-checked), and the seed-before-pick test waits for
+  both held-claim trace lines instead of relying on the boot sleep.
+
+### Changed
+
+- Documented the router first-turn blind spot and ambiguous multi-provider routers, and refreshed
+  the note on header capture for router models. The 1.13.1 pin bullet below is annotated as clarified
+  in 1.13.2 rather than silently rewritten.
+
 ## [1.13.2] — 2026-12-17
 
 ### Fixed
@@ -60,7 +92,8 @@ and the project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - **`/keyrouter account` pins are sticky.** A manual pick is respected by every strategy until a
   rotatable failure, another manual pick, `/keyrouter reload`, `/keyrouter reset`, `/keyrouter add`,
   `/keyrouter remove` or a new session clears it. The next turn-boundary pick could previously move
-  off it immediately.
+  off it immediately. (Clarified in 1.13.2: any rotatable failure releases the pin, even when the
+  pool had no alternative entry to rotate to, and add/remove clear it through reload.)
 
 ### Added
 
