@@ -76,7 +76,11 @@ timers, and a probe is only ever considered at pi's own moments. `/keyrouter quo
 on-demand full read: one request per entry, when you ask for it.
 
 **What is read, and what ages.** Probing follows the provider in effect, and inside that pool the entry
-in effect:
+in effect. When a virtual/router model is selected, the provider in effect is the single physical
+provider observed serving that model; its first turn has none, and a router observed serving more
+than one physical provider is treated as ambiguous (no pool is probed as in effect). Per-response
+header capture and success bookkeeping stay with non-virtual selected providers, so a router
+response is never attributed to a guessed pool:
 
 - only the pool of the provider **in effect** is probed at all — a pool that is serving no request has
   no use for a fresher number;

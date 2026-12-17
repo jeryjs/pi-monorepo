@@ -317,8 +317,9 @@ interface ProviderRuntime {
 	identityPath?: string | undefined;
 	/**
 	 * Set by `/keyrouter account`: the user chose this entry explicitly, so
-	 * strategy picks leave the pool alone. Runtime state only — a failure
-	 * rotation, `/keyrouter reload`, `/keyrouter reset` or a new session clears it.
+	 * strategy picks leave the pool alone. Runtime state only — a rotatable failure,
+	 * `/keyrouter reload` (including add/remove), `/keyrouter reset`, another manual
+	 * pick or a new session clears it (another pick moves the pin to its entry).
 	 */
 	pinned: boolean;
 	/**
@@ -358,6 +359,9 @@ interface ProviderRuntime {
 /** Hidden custom-message type used to request the extra retry turn. */
 const CONTINUATION_CUSTOM_TYPE = "pi-keyrouter.retry";
 
+/** pi's API id for virtual/router catalog entries (see pi's virtual-models.ts). */
+const VIRTUAL_MODEL_API = "pi-virtual";
+
 /** Footer status key for the quota reading (`ctx.ui.setStatus`). */
 const QUOTA_STATUS_KEY = "keyrouter-quota";
 
@@ -384,35 +388,58 @@ export default function keyRouterExtension(pi: ExtensionAPI): void {
 	let probes: QuotaProbes | undefined;
 	let uiCtx: ExtensionUIContext | undefined;
 	/**
-	 * The last physical provider that actually served a response, paired with the
-	 * selected model's key. A virtual/router model reports the router's own provider
-	 * in `ctx.model`, while assistant messages name the physical provider, so this
-	 * lets strategy/quota hook the pool behind the router. Keyed by model so a
-	 * switch to a different model never borrows the previous model's pool.
+	 * Physical providers observed serving each selected model key.
+	 *
+	 * A virtual/router model reports its own provider in `ctx.model`, while assistant
+	 * messages name the physical provider that answered. Keyed by selected model so
+	 * switching models never borrows another model's pool. The value is the single
+	 * physical provider seen for that model, or `null` once more than one provider has
+	 * answered for it (an ambiguous router). Ambiguous entries are never resolved to a
+	 * pool: per-response data and turn-boundary decisions are never attributed from a guess.
 	 */
-	let lastServed: { providerId: string; modelKey: string } | undefined;
+	const servedByModel = new Map<string, string | null>();
 
 	function selectedModelKey(ctx: ExtensionContext): string {
 		return `${ctx.model?.provider ?? ""}/${ctx.model?.id ?? ""}`;
 	}
 
+	function recordServedProvider(modelKey: string, providerId: string): void {
+		const previous = servedByModel.get(modelKey);
+		if (previous === undefined) {
+			servedByModel.set(modelKey, providerId);
+		} else if (previous !== providerId) {
+			servedByModel.set(modelKey, null);
+		}
+	}
+
 	/**
-	 * The managed pool serving the current model. The selected model's provider wins
-	 * when it names a pool directly; otherwise the last physical provider that served
-	 * this same model is used (a virtual/router model's real pool). A provider that
-	 * is not managed still returns its id here — callers simply find no runtime.
+	 * The managed pool serving the current model, for turn-boundary decisions.
+	 *
+	 * The selected model's provider wins when it names a pool directly; otherwise a
+	 * virtual/router model resolves only when one physical provider has been observed
+	 * serving it (its first turn has no resolution). A provider that is not managed
+	 * still returns its id here — callers simply find no runtime.
 	 */
 	function servingProviderId(ctx: ExtensionContext): string | undefined {
 		const direct = activeProviderId(ctx);
 		if (direct && runtimes.has(direct)) return direct;
-		if (
-			lastServed &&
-			lastServed.modelKey === selectedModelKey(ctx) &&
-			runtimes.has(lastServed.providerId)
-		) {
-			return lastServed.providerId;
-		}
+		const physical = servedByModel.get(selectedModelKey(ctx));
+		if (physical && runtimes.has(physical)) return physical;
 		return direct;
+	}
+
+	/**
+	 * The provider a response can be attributed to without guessing.
+	 *
+	 * `after_provider_response` carries no provider, and a virtual/router model's
+	 * selected provider is not necessarily the physical one that answered. Header
+	 * capture, success marking and the busy list therefore stay with non-virtual
+	 * selected providers only, matching the pre-router behaviour and never filing one
+	 * pool's response under another.
+	 */
+	function responseProviderId(ctx: ExtensionContext): string | undefined {
+		if (ctx.model?.api === VIRTUAL_MODEL_API) return undefined;
+		return activeProviderId(ctx);
 	}
 	/** Providers whose config error we have already reported once. */
 	const skipReported = new Set<string>();
@@ -1773,10 +1800,11 @@ export default function keyRouterExtension(pi: ExtensionAPI): void {
 		const cache = await quotaCacheStore();
 		if (!cache) return false;
 		const now = Date.now();
-		let seeded = false;
+		let anySeeded = false;
 		for (const rt of pools) {
 			const cfg = rt.quota;
 			if (!cfg) continue;
+			let poolSeeded = false;
 			for (const entry of rt.keys) {
 				const origin = cache.mod.endpointOrigin(
 					interpolate(cfg.endpoint?.url ?? "", {
@@ -1790,10 +1818,12 @@ export default function keyRouterExtension(pi: ExtensionAPI): void {
 				if (!shared || shared.fetchedAt <= (entry.quota?.fetchedAt ?? 0)) continue;
 				entry.quota = mergeSnapshots(entry.quota, shared, shared.fetchedAt);
 				entry.quotaExhaustedUntil = exhaustionDeadline(entry.quota, now, EXHAUSTION_CAP_MS);
-				seeded = true;
+				poolSeeded = true;
+				anySeeded = true;
 			}
+			if (poolSeeded) trace(`seed ${rt.providerId} from cache`);
 		}
-		return seeded;
+		return anySeeded;
 	}
 
 	/**
@@ -1837,7 +1867,7 @@ export default function keyRouterExtension(pi: ExtensionAPI): void {
 	 * response that just happened, which makes it fresher than any probe.
 	 */
 	function captureHeaderQuota(ctx: ExtensionContext, headers: Record<string, string>): void {
-		const providerId = servingProviderId(ctx);
+		const providerId = responseProviderId(ctx);
 		const rt = providerId ? runtimes.get(providerId) : undefined;
 		const cfg = rt?.quota;
 		if (!rt || !cfg || rt.currentIndex < 0) return;
@@ -2119,6 +2149,8 @@ export default function keyRouterExtension(pi: ExtensionAPI): void {
 	}
 
 	pi.on("session_start", async (_event, ctx) => {
+		// A new session starts with no physical router history.
+		servedByModel.clear();
 		// Reconcile BEFORE the bootstrap installs anything. The install replaces
 		// whatever pi holds, so a `/login` left behind by a force-killed session — one
 		// where no shutdown handler ever ran — would be destroyed before anything could
@@ -2163,7 +2195,7 @@ export default function keyRouterExtension(pi: ExtensionAPI): void {
 	// A provider request holds its pool entry for as long as it is in flight, so
 	// a rotation never walks onto a credential that is already serving one.
 	pi.on("before_provider_request", async (_event, ctx) => {
-		const providerId = servingProviderId(ctx);
+		const providerId = responseProviderId(ctx);
 		if (!providerId) return;
 		const rt = runtimes.get(providerId);
 		if (!rt || rt.currentIndex < 0) return;
@@ -2192,7 +2224,7 @@ export default function keyRouterExtension(pi: ExtensionAPI): void {
 	pi.on("after_provider_response", async (event, ctx) => {
 		// The request is done with the credential: its lease is released. The
 		// turn-end backstop covers a request that never produced a response.
-		const leaseProvider = servingProviderId(ctx);
+		const leaseProvider = responseProviderId(ctx);
 		if (leaseProvider) {
 			const leased = runtimes.get(leaseProvider);
 			if (leased && leased.busy.length > 0) leased.busy.shift();
@@ -2202,7 +2234,7 @@ export default function keyRouterExtension(pi: ExtensionAPI): void {
 		// whose quota headers matter most. Synchronous and fetch-free by design.
 		if (config) captureHeaderQuota(ctx, event.headers);
 		if (!config || !event.status || event.status >= 400) return;
-		const providerId = servingProviderId(ctx);
+		const providerId = responseProviderId(ctx);
 		if (!providerId) return;
 		const rt = runtimes.get(providerId);
 		if (!rt || rt.currentIndex < 0) return;
@@ -2218,8 +2250,10 @@ export default function keyRouterExtension(pi: ExtensionAPI): void {
 		// Only intercept assistant messages
 		if (msg.role !== "assistant") return;
 		const msgProvider = messageProviderId(msg);
-		if (msgProvider) {
-			lastServed = { providerId: msgProvider, modelKey: selectedModelKey(ctx) };
+		// Failed routing leaves the virtual model's own provider on the message;
+		// only a physical response names a provider that can serve future requests.
+		if (msgProvider && msg.api !== VIRTUAL_MODEL_API) {
+			recordServedProvider(selectedModelKey(ctx), msgProvider);
 		}
 		if (msg.stopReason !== "error") {
 			// A successful response means the current key already served: no retry
@@ -2439,6 +2473,7 @@ export default function keyRouterExtension(pi: ExtensionAPI): void {
 			}
 		}
 		probes?.clear();
+		servedByModel.clear();
 		runtimes.clear();
 		skipReported.clear();
 		permanentSkip.clear();
@@ -2797,7 +2832,11 @@ export default function keyRouterExtension(pi: ExtensionAPI): void {
 				const entry = rt.keys[idx];
 				if (!entry) return;
 				const previous = rt.currentIndex >= 0 ? rt.keys[rt.currentIndex]?.name : undefined;
-				if (idx === rt.currentIndex) {
+				// A keys pool that ran out cleared its override without moving the
+				// current index. Re-pinning that same entry must install it again, not
+				// report "already using" while pi is on the user's own credential.
+				const installed = rt.kind === "keys" ? injected.has(providerId) : rt.injecting;
+				if (idx === rt.currentIndex && installed) {
 					markOk(entry);
 					rt.pinned = true;
 					rt.pendingContinue = false;

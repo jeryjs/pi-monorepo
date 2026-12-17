@@ -50,6 +50,8 @@ const SERVER_LOG = join(ARTIFACTS, "server.log");
 const EXTENSION_ENTRY = join(ROOT, "index.ts");
 /** The OAuth-only fixture provider, loaded in addition to the extension. */
 const OAUTH_PROVIDER = join(HERE, "fixture", "oauth-provider.ts");
+/** The virtual/router fixture provider for router-model cases. */
+const ROUTER_PROVIDER = join(HERE, "fixture", "router-provider.ts");
 /** Written by the fixture's refreshToken hook ("did pi refresh, and when"). */
 const OAUTH_LOG = join(ARTIFACTS, "oauth.log");
 /** The REAL user auth.json. The suite asserts this is byte-identical. */
@@ -69,6 +71,13 @@ const OAUTH_RUN_OPTS = (c) => ({
 		KR_OAUTH_LOG: OAUTH_LOG,
 		...(c.drift ? { KR_OAUTH_DRIFT_ACCOUNT: c.drift } : {}),
 	},
+});
+
+/** Extra pi CLI options for router/virtual-model cases. */
+const ROUTER_RUN_OPTS = (c) => ({
+	extensions: [ROUTER_PROVIDER],
+	provider: "krvirtual",
+	model: c.routerModel ?? "auto",
 });
 
 /**
@@ -599,6 +608,60 @@ CONFIGS["quota-switch-cache"] = {
 				from: ["endpoint"],
 				endpoint: { url: `${BASE}/__quota/usage/alt`, ttlMs: 60_000, authFrom: "key" },
 				quotas: [{ id: "requests", primary: true, usedPct: "used_pct", resetAt: "reset_at", resetFormat: "duration" }],
+				footer: true,
+			},
+		},
+	],
+};
+// Two managed pools behind one router that alternates between them. Header quota
+// makes cross-attribution observable: a response from kralt must never leave a
+// reading or success mark on krtest's entry.
+CONFIGS["router-two-pools"] = {
+	...POOL(["A", "sk-a"], ["B", "sk-b"]),
+	providers: [
+		{
+			name: "krtest",
+			keys: [{ name: "A", value: "sk-a" }, { name: "B", value: "sk-b" }],
+			quota: {
+				from: ["headers"],
+				headers: {
+					requestsLeft: "x-ratelimit-remaining-requests",
+					requestsReset: "x-ratelimit-reset-requests",
+				},
+				quotas: [
+					{
+						id: "requests",
+						primary: true,
+						kind: "count",
+						unit: "count",
+						remaining: "requestsLeft",
+						resetAt: "requestsReset",
+						resetFormat: "duration",
+					},
+				],
+				footer: true,
+			},
+		},
+		{
+			name: "kralt",
+			keys: [{ name: "X", value: "sk-alt-x" }, { name: "Y", value: "sk-alt-y" }],
+			quota: {
+				from: ["headers"],
+				headers: {
+					requestsLeft: "x-ratelimit-remaining-requests",
+					requestsReset: "x-ratelimit-reset-requests",
+				},
+				quotas: [
+					{
+						id: "requests",
+						primary: true,
+						kind: "count",
+						unit: "count",
+						remaining: "requestsLeft",
+						resetAt: "requestsReset",
+						resetFormat: "duration",
+					},
+				],
 				footer: true,
 			},
 		},
@@ -1945,6 +2008,23 @@ const cases = [
 			await claimQuotaEntry("sooner");
 		},
 		afterBoot: async () => {
+			// Wait until the session_start pass has actually evaluated both entries
+			// and recorded the held claims. Without this, a slow machine could let the
+			// pass dispatch after the cache/claim writes and adopt the readings itself,
+			// making the seed test pass by accident.
+			const deadline = Date.now() + 8000;
+			let claimsObserved = false;
+			while (Date.now() < deadline) {
+				const lines = readTrace();
+				claimsObserved = ["later", "sooner"].every((name) =>
+					lines.some((line) => line.includes(`quota krtest ${name}: another session is probing it`)),
+				);
+				if (claimsObserved) break;
+				await sleep(40);
+			}
+			if (!claimsObserved) {
+				throw new Error("session_start pass did not record both held claims before afterBoot");
+			}
 			await seedQuotaCache("later", 10, 2 * 3600_000);
 			await seedQuotaCache("sooner", 90, 3600_000);
 			rmSync(quotaCacheFile("later", ".quota-claim"), { force: true });
@@ -1972,12 +2052,13 @@ const cases = [
 		},
 		prompts: [{ type: "set_model", provider: "kralt", modelId: "fake-gpt" }],
 		plan: QUOTA_SORT_PLAN,
-		expect: ({ events, log }) => {
+		expect: ({ events, log, trace }) => {
 			const responseIndex = events.findIndex((event) => event.type === "response" && event.command === "set_model");
 			const statusIndex = events.findIndex((event, index) => index < responseIndex && event.type === "extension_ui_request" && event.method === "setStatus" && event.statusKey === "keyrouter-quota" && typeof event.statusText === "string" && event.statusText.length > 0);
 			return [
 				["set_model succeeded", responseIndex !== -1],
 				["the cached pool made no usage request", usageHitsFor(log, `${QUOTA_USAGE_PATH}/alt`).length === 0, JSON.stringify(usageHits(log).map((entry) => entry.path))],
+				["the seed path itself ran (not just the background refresh)", traceHas(trace, "seed kralt from cache"), trace.join(" | ")],
 				["the footer was seeded before the set_model response", responseIndex !== -1 && statusIndex !== -1, `response=${responseIndex} statusBefore=${statusIndex}`],
 			];
 		},
@@ -2086,6 +2167,115 @@ const cases = [
 				["no quota probe was attempted", !trace.some((line) => line.startsWith("quota ")), trace.join(" | ")],
 			];
 		},
+	},
+	{
+		// The router's first turn has no physical-provider history yet, so it runs
+		// unmanaged. The response names krtest; turn 2's boundary can then advance
+		// krtest's pool. A single erroneous advance on turn 1 would use sk-b first.
+		name: "router-model-first-turn-unmanaged-then-advances",
+		config: "strategy-active-only",
+		rpc: true,
+		router: true,
+		prompts: ["Reply with exactly: PONG", "Reply with exactly: PONG"],
+		plan: { default: "ok", text: "PONG" },
+		expect: ({ keys, trace, pi }) => [
+			["pi finished both prompts", pi.code === 0],
+			["turn 1 used krtest's first key", keys[0] === "sk-a", JSON.stringify(keys)],
+			["turn 2 advanced krtest A -> B and used B", keys[1] === "sk-b" && traceHas(trace, "advance krtest A -> B"), trace.join(" | ")],
+			["exactly one krtest advance total", trace.filter((line) => line.startsWith("advance krtest")).length === 1, trace.join(" | ")],
+			["the inactive kralt pool did not advance", !traceHas(trace, "advance kralt")],
+		],
+	},
+	{
+		// Switching from the router model (which used krtest) to a direct kralt
+		// model must never make krtest advance: the selected model's own provider wins.
+		name: "router-model-switch-does-not-borrow-pool",
+		config: "strategy-active-only",
+		rpc: true,
+		router: true,
+		prompts: [
+			"Reply with exactly: PONG",
+			{ type: "set_model", provider: "kralt", modelId: "fake-gpt" },
+			"Reply with exactly: PONG",
+		],
+		plan: { default: "ok", text: "PONG" },
+		expect: ({ keys, trace, pi }) => [
+			["pi finished", pi.code === 0],
+			["the router's first request used krtest A", keys[0] === "sk-a", JSON.stringify(keys)],
+			["after the switch kralt advanced X -> Y and used Y", keys[1] === "sk-alt-y" && traceHas(trace, "advance kralt X -> Y"), trace.join(" | ")],
+			["the router's krtest mapping did not advance krtest", !traceHas(trace, "advance krtest"), trace.join(" | ")],
+			["exactly two chat requests", keys.length === 2, JSON.stringify(keys)],
+		],
+	},
+	{
+		// Physical-provider history is per selected model key: auto's krtest mapping
+		// survives a detour through auto-alt (kralt), and each router's first turn is
+		// still unmanaged. A single global slot would lose auto's mapping.
+		name: "router-model-keeps-each-model-mapping",
+		config: "strategy-active-only",
+		rpc: true,
+		router: true,
+		prompts: [
+			"Reply with exactly: PONG",
+			{ type: "set_model", provider: "krvirtual", modelId: "auto-alt" },
+			"Reply with exactly: PONG",
+			"Reply with exactly: PONG",
+			{ type: "set_model", provider: "krvirtual", modelId: "auto" },
+			"Reply with exactly: PONG",
+		],
+		plan: { default: "ok", text: "PONG" },
+		expect: ({ keys, trace, pi }) => [
+			["pi finished", pi.code === 0],
+			["each model resolved to its own pool and preserved its history", JSON.stringify(keys) === JSON.stringify(["sk-a", "sk-alt-x", "sk-alt-y", "sk-b"]), JSON.stringify(keys)],
+			["kralt advanced once after auto-alt's first response", traceHas(trace, "advance kralt X -> Y"), trace.join(" | ")],
+			["auto's preserved mapping advanced krtest when switched back", traceHas(trace, "advance krtest A -> B"), trace.join(" | ")],
+		],
+	},
+	{
+		// A router spanning two managed pools alternates krtest -> kralt. kralt's
+		// response headers must not be filed under krtest or mark krtest's key ok.
+		name: "router-two-pools-no-cross-attribution",
+		config: "router-two-pools",
+		rpc: true,
+		router: true,
+		routerModel: "two-pool",
+		prompts: ["Reply with exactly: PONG", "Reply with exactly: PONG", "/keyrouter quota krtest"],
+		plan: {
+			byKey: {
+				"sk-a": { status: 200, headers: { "x-ratelimit-remaining-requests": "9", "x-ratelimit-reset-requests": "6m0s" } },
+				"sk-alt-x": { status: 200, headers: { "x-ratelimit-remaining-requests": "0", "x-ratelimit-reset-requests": "6m0s" } },
+			},
+			default: { status: 200, headers: { "x-ratelimit-remaining-requests": "0", "x-ratelimit-reset-requests": "6m0s" } },
+			text: "PONG",
+		},
+		expect: ({ events, keys, trace, log, pi }) => {
+			const table = lastNotify(events, "keyrouter: quota");
+			return [
+				["pi finished", pi.code === 0],
+				["the router alternated krtest -> kralt", JSON.stringify(keys) === JSON.stringify(["sk-a", "sk-alt-x"]), JSON.stringify(keys)],
+				["krtest's table has no reading from either response", /no reading yet/.test(table) && !/remaining 0/.test(table), table],
+				["kralt's response did not clear or mark krtest's key ok", !traceHas(trace, "success krtest key=A") && !traceHas(trace, "success krtest"), trace.join(" | ")],
+				["ZERO usage requests (the source is headers only)", usageHits(log).length === 0, JSON.stringify(usageHits(log).map((entry) => entry.key))],
+			];
+		},
+	},
+	{
+		// A keys pool that ran out keeps its index but clears the override. Re-pinning
+		// that same entry must reinstall it, so the next prompt uses sk-a again instead
+		// of silently staying on pi's baseline key.
+		name: "account-repin-after-exhaustion-reinstalls-key",
+		config: "single",
+		rpc: true,
+		prompts: ["Reply with exactly: PONG", "/keyrouter account krtest A", "Reply with exactly: PONG"],
+		plan: { sequence: [429], default: "ok", text: "PONG" },
+		expect: ({ keys, trace, pi }) => [
+			["pi finished", pi.code === 0],
+			["first request used the pool key", keys[0] === "sk-a", JSON.stringify(keys)],
+			["exhaustion handed pi's baseline key back", keys.slice(1, -1).some((key) => key === BASELINE_KEY), JSON.stringify(keys)],
+			["after re-pin the last request used sk-a again", keys[keys.length - 1] === "sk-a", JSON.stringify(keys)],
+			["re-pin went through the install path", traceHas(trace, "manual krtest A -> A"), trace.join(" | ")],
+			["no 'already using' pin line", !traceHas(trace, "pin krtest A"), trace.join(" | ")],
+		],
 	},
 	...oauthCases,
 	];
@@ -2244,6 +2434,7 @@ async function main() {
 					bootUsageHits: c.bootUsageHits,
 					...(c.afterBoot ? { afterBoot: c.afterBoot } : {}),
 					...(c.oauth ? OAUTH_RUN_OPTS(c) : {}),
+					...(c.router ? ROUTER_RUN_OPTS(c) : {}),
 				})
 			: await runPi(c.env ?? {}, c.oauth ? OAUTH_RUN_OPTS(c) : undefined);
 		const log = await serverRequestLog();

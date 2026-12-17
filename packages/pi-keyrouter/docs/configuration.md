@@ -117,8 +117,11 @@ These rules hold for every strategy:
   work, so every request in it goes out on the entry that was installed when the turn started.
 - **Only the provider in effect advances.** At a turn boundary only the pool serving the current
   model is considered; inactive pools stay put instead of rotating and rewriting `active` every
-  turn. When a virtual/router model is selected, the last physical provider that actually served
-  that model is treated as in effect.
+  turn. When a virtual/router model is selected, the single physical provider observed serving
+  that model is treated as in effect once a response has named it. Its first turn runs unmanaged,
+  and a router seen serving more than one physical provider is ambiguous — no pool is treated as
+  in effect for it, so nothing is advanced, probed or attributed by guesswork. Per-response header
+  capture and success/busy bookkeeping stay with non-virtual selected providers only.
 - **A manual pin suspends the strategy.** `/keyrouter account <provider> [name|index]` pins the
   chosen entry until a rotatable failure, reload, reset, another manual pick or a new session;
   strategy picks leave a pinned pool alone.
