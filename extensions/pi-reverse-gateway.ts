@@ -916,6 +916,12 @@ class ChatSink implements Sink {
 class ResponsesSink implements Sink {
 	private sequence = 0;
 	private readonly items = new Map<number, { id: string; kind: "text" | "tool" }>();
+	// VS Code's OpenAI Responses processor accumulates `output_text.delta` for the live
+	// answer, then builds its terminal completion from the full text in
+	// `response.completed.response.output`. If we also put the whole answer there, the
+	// client renders it twice. Once deltas have gone out, terminal text is redundant;
+	// keep the snapshot text only for the no-delta fallback case.
+	private textDeltaSeen = false;
 
 	constructor(
 		private readonly res: ServerResponse,
@@ -970,6 +976,7 @@ class ResponsesSink implements Sink {
 	}
 	textDelta(index: number, delta: string): void {
 		if (!this.items.has(index)) this.textStart(index);
+		this.textDeltaSeen = true;
 		this.emit("response.output_text.delta", {
 			item_id: `msg_${this.id}_${index}`,
 			output_index: index,
@@ -1039,7 +1046,7 @@ class ResponsesSink implements Sink {
 				id: entry.id,
 				status: "completed",
 				role: "assistant",
-				content: [{ type: "output_text", text: textOfMessage(message), annotations: [] }],
+				content: [{ type: "output_text", text: this.textDeltaSeen ? "" : textOfMessage(message), annotations: [] }],
 			};
 		} else {
 			return undefined;
@@ -1056,7 +1063,7 @@ class ResponsesSink implements Sink {
 		this.emit("response.completed", {
 			response: this.response("completed", {
 				output,
-				output_text: textOfMessage(message),
+				output_text: this.textDeltaSeen ? "" : textOfMessage(message),
 				usage: {
 					input_tokens: message.usage.input + message.usage.cacheRead + message.usage.cacheWrite,
 					input_tokens_details: { cached_tokens: message.usage.cacheRead },
