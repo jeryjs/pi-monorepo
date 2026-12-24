@@ -18,6 +18,23 @@ from the repository history directly.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and the project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.13.4] — 2026-12-24
+
+### Fixed
+
+- **Expired quota windows no longer look like the most urgent entry.** A snapshot whose primary window
+  `resetAt` is at or before now is now treated as stale/unrankable by `quota-first`, `isRankableBucket`
+  and the `/keyrouter quota` ordering. Previously a cached snapshot from before a rollover carried a
+  `resetAt` in the past, which sorted ahead of fresh windows and could pin a new turn onto a key whose
+  window had just reset (the cause of a 6d-remaining TokenHarbor key being chosen after its weekly
+  window rolled over). When every entry is stale, `quota-first` falls back to round-robin until a probe
+  refreshes the readings.
+
+### Changed
+
+- `compareQuotaUrgency` accepts an optional `now` (defaulting to the wall clock) so callers and tests
+  rank against the same instant as the picker.
+
 ## [1.13.3] — 2026-12-17
 
 ### Fixed
@@ -893,6 +910,8 @@ The last release of the original line, and the version this fork started from.
   `rate-limited` or `unauthorized` with a cooldown, plus clearing the override
   and surfacing the real error once all keys are exhausted.
 
+[1.13.4]: https://github.com/jeryjs/pi-monorepo/compare/pi-keyrouter@1.13.3...pi-keyrouter@1.13.4
+[1.13.3]: https://github.com/jeryjs/pi-monorepo/compare/pi-keyrouter@1.13.2...pi-keyrouter@1.13.3
 [1.13.2]: https://github.com/jeryjs/pi-monorepo/compare/pi-keyrouter@1.13.1...pi-keyrouter@1.13.2
 [1.13.1]: https://github.com/jeryjs/pi-monorepo/compare/pi-keyrouter@1.13.0...pi-keyrouter@1.13.1
 [1.13.0]: https://github.com/jeryjs/pi-monorepo/compare/pi-keyrouter@1.12.0...pi-keyrouter@1.13.0

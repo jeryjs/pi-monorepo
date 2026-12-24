@@ -376,7 +376,7 @@ function rotationRank(index: number, currentIndex: number, length: number): numb
  *   0  the picker would serve this bucket — `isRankableBucket`, so the table and
  *      the picker cannot end up disagreeing about what is rankable
  *   1  it cannot serve: spent (`exhausted`, or `usedPct` at 100), a balance with no
- *      remaining, or a window with no reset instant
+ *      remaining, or a window with no reset instant (or one already in the past)
  *
  * (An entry with NO reading at all ranks below both; `compareQuotaUrgency`
  * handles that absent case before ever getting here.)
@@ -384,8 +384,8 @@ function rotationRank(index: number, currentIndex: number, length: number): numb
  * `unlimited` outranks `exhausted`, exactly as in `readBucket` and
  * `exhaustionDeadline`: an unlimited allowance cannot be spent.
  */
-function quotaBucketTier(bucket: QuotaBucket): number {
-	return isRankableBucket(bucket) ? 0 : 1;
+function quotaBucketTier(bucket: QuotaBucket, now: number): number {
+	return isRankableBucket(bucket, now) ? 0 : 1;
 }
 
 /**
@@ -405,12 +405,13 @@ function quotaBucketTier(bucket: QuotaBucket): number {
 export function compareQuotaUrgency(
 	a: QuotaBucket | undefined,
 	b: QuotaBucket | undefined,
+	now: number = Date.now(),
 ): number {
 	if (a === undefined || b === undefined) {
 		if (a === b) return 0;
 		return a === undefined ? 1 : -1;
 	}
-	const tier = quotaBucketTier(a) - quotaBucketTier(b);
+	const tier = quotaBucketTier(a, now) - quotaBucketTier(b, now);
 	if (tier !== 0) return tier;
 	// A window's remainder expires and a balance's does not, so any window worth
 	// spending comes before any balance.
@@ -524,12 +525,13 @@ function pickQuotaFirst(
 			}
 			// Every other kind is front-ranked only when the reading says when it
 			// refills AND that there is something left to spend.
-			// A window is front-ranked only when the reading says when it refills.
-			// That is a different question from "has it anything left" below: a reset
-			// instant is what the ranking is BY, and without one there is nothing to
-			// compare it with, whatever its numbers say.
+			// A window is front-ranked only when the reading says when it refills,
+			// and that instant is still ahead. A resetAt already at or before `now`
+			// belongs to the window that just rolled over: the reading is stale and
+			// must not rank ahead of a fresh window as the most urgent. This is the
+			// same rule `isRankableBucket` applies for the quota table.
 			const resetAt = bucket.resetAt;
-			if (resetAt === undefined) continue;
+			if (resetAt === undefined || resetAt <= now) continue;
 			// A missing `usedPct` is not 0% used: it means "no percentage in this
 			// reading", which is why `compareWindowUrgency` falls through to the
 			// other currencies instead of scoring it as an empty window.

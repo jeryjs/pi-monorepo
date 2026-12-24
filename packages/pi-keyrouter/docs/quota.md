@@ -90,7 +90,9 @@ response is never attributed to a guessed pool:
   non-active entry is never re-read.
 
 So a non-active entry's reading ages on purpose: ordering is as of the last time each entry was read,
-not as of now. The worst case is bounded by the 429 path that has always existed — an entry promoted on
+not as of now. A window whose `resetAt` is already at or before now is stale — the reading belongs to
+the window that just rolled over, not the next one — and is treated as unranked (like a reading with no
+reset time) until a fresh probe replaces it. The worst case is bounded by the 429 path that has always existed — an entry promoted on
 an old number can turn out emptier than the reading said, the request that proves it fails, and
 keyrouter rotates off it and cools it down like any other rate limit. What you get for that trade is
 the request not being made: a config with two providers spends the probe quota of the one you are

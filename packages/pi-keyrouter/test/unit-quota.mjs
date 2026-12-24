@@ -1610,6 +1610,49 @@ const balanceSnap = (remaining) => ({
 		"quota-first: never selects an entry the provider says is spent",
 		pickStrategyNext(benchedBest, 0, "quota-first", NOW) === 0,
 	);
+
+	// A reading can outlive its window: a cached snapshot from before a rollover
+	// carries a resetAt in the past, which used to sort FIRST and make the key
+	// whose window had just rolled over look like the most urgent entry. A stale
+	// window must be unranked exactly like a missing resetAt, not treated as
+	// "resetting soonest".
+	const staleVsFresh = [
+		slot("stale_soonest", { quota: windowSnap(-MINUTE, 90) }),
+		slot("fresh_later", { quota: windowSnap(2 * HOUR, 10) }),
+	];
+	check(
+		"quota-first: an expired resetAt is stale and does not beat a fresh window",
+		pickStrategyNext(staleVsFresh, 0, "quota-first", NOW) === 1,
+		String(pickStrategyNext(staleVsFresh, 0, "quota-first", NOW)),
+	);
+	const freshThenStale = [
+		slot("fresh", { quota: windowSnap(2 * HOUR, 10) }),
+		slot("stale", { quota: windowSnap(-MINUTE, 90) }),
+	];
+	check(
+		"quota-first: ...even when the stale entry is current and the fresh one is earlier in pool order",
+		pickStrategyNext(freshThenStale, 1, "quota-first", NOW) === 0,
+		String(pickStrategyNext(freshThenStale, 1, "quota-first", NOW)),
+	);
+	const boundaryStale = [
+		slot("just_reset", { quota: windowSnap(0, 99) }),
+		slot("fresh", { quota: windowSnap(HOUR, 10) }),
+	];
+	check(
+		"quota-first: resetAt == now is already stale (the window has rolled over)",
+		pickStrategyNext(boundaryStale, 0, "quota-first", NOW) === 1,
+		String(pickStrategyNext(boundaryStale, 0, "quota-first", NOW)),
+	);
+	const allStale = [
+		slot("stale_a", { quota: windowSnap(-2 * MINUTE, 10) }),
+		slot("stale_b", { quota: windowSnap(-MINUTE, 10) }),
+	];
+	check(
+		"quota-first: when every window is stale it falls back to round-robin",
+		pickStrategyNext(allStale, 0, "quota-first", NOW) ===
+			pickStrategyNext(allStale, 0, "round-robin", NOW),
+		String(pickStrategyNext(allStale, 0, "quota-first", NOW)),
+	);
 }
 
 // ---------------------------------------------------------------------------
@@ -2485,6 +2528,10 @@ check(
 
 const quotaBucket = (extra) => ({ id: "a", kind: "window", unit: "percent", ...extra });
 const resetsOf = (buckets) => buckets.map((bucket) => bucket.resetAt);
+// Every ordering check below passes the fixed NOW explicitly: a stale-window rule
+// that consulted the wall clock would start failing these fixtures once NOW is in
+// the past, and a unit test must not depend on when it is run.
+const urgency = (a, b) => compareQuotaUrgency(a, b, NOW);
 
 const byReset = [
 	quotaBucket({ resetAt: NOW + 3 * HOUR, usedPct: 10 }),
@@ -2493,8 +2540,8 @@ const byReset = [
 ];
 check(
 	"urgency: windows sort by soonest reset (3h/1h/5m -> 5m, 1h, 3h)",
-	sameShape(resetsOf([...byReset].sort(compareQuotaUrgency)), [NOW + 5 * MINUTE, NOW + HOUR, NOW + 3 * HOUR]),
-	JSON.stringify(resetsOf([...byReset].sort(compareQuotaUrgency))),
+	sameShape(resetsOf([...byReset].sort(urgency)), [NOW + 5 * MINUTE, NOW + HOUR, NOW + 3 * HOUR]),
+	JSON.stringify(resetsOf([...byReset].sort(urgency))),
 );
 
 const equalResets = [
@@ -2503,12 +2550,12 @@ const equalResets = [
 ];
 check(
 	"urgency: equal resets put the higher usedPct first",
-	compareQuotaUrgency(equalResets[0], equalResets[1]) > 0 &&
-		compareQuotaUrgency(equalResets[1], equalResets[0]) < 0,
+	urgency(equalResets[0], equalResets[1]) > 0 &&
+		urgency(equalResets[1], equalResets[0]) < 0,
 );
 check(
 	"urgency: ...so the sort keeps the FULLER window in front",
-	sameShape([...equalResets].sort(compareQuotaUrgency).map((bucket) => bucket.usedPct), [80, 30]),
+	sameShape([...equalResets].sort(urgency).map((bucket) => bucket.usedPct), [80, 30]),
 );
 
 const equalRemaining = [
@@ -2517,22 +2564,22 @@ const equalRemaining = [
 ];
 check(
 	"urgency: equal resets with NO usedPct put the smaller remaining first",
-	compareQuotaUrgency(equalRemaining[0], equalRemaining[1]) > 0 &&
-		sameShape([...equalRemaining].sort(compareQuotaUrgency).map((bucket) => bucket.remaining), [5, 50]),
+	urgency(equalRemaining[0], equalRemaining[1]) > 0 &&
+		sameShape([...equalRemaining].sort(urgency).map((bucket) => bucket.remaining), [5, 50]),
 );
 
 const window = quotaBucket({ resetAt: NOW + HOUR, usedPct: 10 });
 const balanceBucket = quotaBucket({ kind: "balance", unit: "usd", remaining: 999 });
 check(
 	"urgency: any usable window sorts before any balance",
-	compareQuotaUrgency(window, balanceBucket) < 0 && compareQuotaUrgency(balanceBucket, window) > 0,
+	urgency(window, balanceBucket) < 0 && urgency(balanceBucket, window) > 0,
 );
 const smallBalance = quotaBucket({ kind: "balance", unit: "usd", remaining: 5 });
 const largeBalance = quotaBucket({ kind: "balance", unit: "usd", remaining: 50 });
 check(
 	"urgency: balances put the LARGER remaining first",
-	compareQuotaUrgency(smallBalance, largeBalance) > 0 &&
-		sameShape([smallBalance, largeBalance].sort(compareQuotaUrgency).map((bucket) => bucket.remaining), [50, 5]),
+	urgency(smallBalance, largeBalance) > 0 &&
+		sameShape([smallBalance, largeBalance].sort(urgency).map((bucket) => bucket.remaining), [50, 5]),
 );
 
 // Spent, however soon it resets: a soon reset is not a reason to serve an
@@ -2542,11 +2589,11 @@ const spentByPercent = quotaBucket({ resetAt: NOW + MINUTE, usedPct: 100 });
 const roomy = quotaBucket({ resetAt: NOW + 2 * HOUR, usedPct: 10 });
 check(
 	"urgency: a spent bucket sorts AFTER a usable one whose reset is later",
-	compareQuotaUrgency(spentByFlag, roomy) > 0 && compareQuotaUrgency(spentByPercent, roomy) > 0,
+	urgency(spentByFlag, roomy) > 0 && urgency(spentByPercent, roomy) > 0,
 );
 check(
 	"urgency: ...so the usable window leads the sort",
-	[spentByFlag, roomy].sort(compareQuotaUrgency)[0] === roomy,
+	[spentByFlag, roomy].sort(urgency)[0] === roomy,
 );
 
 // The regression: unlimited outranks the 100% reading, so the bucket races.
@@ -2554,11 +2601,11 @@ const unlimitedFull = quotaBucket({ resetAt: NOW + MINUTE, usedPct: 100, unlimit
 const meteredLate = quotaBucket({ resetAt: NOW + HOUR, usedPct: 50 });
 check(
 	"urgency: unlimited:true with usedPct:100 is NOT spent — it sorts among the usable by reset",
-	compareQuotaUrgency(unlimitedFull, meteredLate) < 0 && compareQuotaUrgency(meteredLate, unlimitedFull) > 0,
+	urgency(unlimitedFull, meteredLate) < 0 && urgency(meteredLate, unlimitedFull) > 0,
 );
 check(
 	"urgency: ...and still outranks a metered bucket at the same reset (no spent penalty)",
-	compareQuotaUrgency(
+	urgency(
 		quotaBucket({ resetAt: NOW + MINUTE, usedPct: 100, unlimited: true }),
 		quotaBucket({ resetAt: NOW + MINUTE, usedPct: 50 }),
 	) < 0,
@@ -2566,15 +2613,15 @@ check(
 
 check(
 	"urgency: undefined (no reading) sorts last",
-	compareQuotaUrgency(undefined, roomy) > 0 && compareQuotaUrgency(roomy, undefined) < 0,
+	urgency(undefined, roomy) > 0 && urgency(roomy, undefined) < 0,
 );
-check("urgency: two absent readings compare equal", compareQuotaUrgency(undefined, undefined) === 0);
+check("urgency: two absent readings compare equal", urgency(undefined, undefined) === 0);
 const noReset = quotaBucket({ usedPct: 10 });
 check(
 	"urgency: a window with no resetAt sorts with the unrankable, never first",
-	compareQuotaUrgency(noReset, roomy) > 0 &&
-		compareQuotaUrgency(roomy, noReset) < 0 &&
-		compareQuotaUrgency(noReset, undefined) < 0,
+	urgency(noReset, roomy) > 0 &&
+		urgency(roomy, noReset) < 0 &&
+		urgency(noReset, undefined) < 0,
 );
 
 check(
@@ -2628,39 +2675,57 @@ check("isBucketSpent: remaining 5 is NOT spent", isBucketSpent(quotaBucket({ rem
 	// comparator applied before it started delegating.
 	const rankableWindow = quotaBucket({ resetAt: NOW + HOUR, usedPct: 10 });
 	const unrankableWindow = quotaBucket({ usedPct: 10 });
+	const staleWindow = quotaBucket({ resetAt: NOW - MINUTE, usedPct: 90 });
+	const boundaryWindow = quotaBucket({ resetAt: NOW, usedPct: 10 });
 	const rankableBalance = quotaBucket({ kind: "balance", unit: "usd", remaining: 5 });
 	const unrankableBalance = quotaBucket({ kind: "balance", unit: "usd" });
 	const spentWithReset = quotaBucket({ resetAt: NOW + MINUTE, usedPct: 100, exhausted: true });
 	const spentByPercentOnly = quotaBucket({ resetAt: NOW + MINUTE, usedPct: 100 });
-	check("isRankableBucket: a window with a resetAt is rankable", isRankableBucket(rankableWindow) === true);
-	check("isRankableBucket: a window with NO resetAt is not", isRankableBucket(unrankableWindow) === false);
-	check("isRankableBucket: a balance with a remaining is rankable", isRankableBucket(rankableBalance) === true);
-	check("isRankableBucket: a balance with no remaining is not", isRankableBucket(unrankableBalance) === false);
+	check("isRankableBucket: a window with a FUTURE resetAt is rankable", isRankableBucket(rankableWindow, NOW) === true);
+	check("isRankableBucket: a window with NO resetAt is not", isRankableBucket(unrankableWindow, NOW) === false);
+	check(
+		"isRankableBucket: a window whose resetAt is already past is stale and not rankable",
+		isRankableBucket(staleWindow, NOW) === false,
+	);
+	check(
+		"isRankableBucket: resetAt == now is stale too (the window has rolled over)",
+		isRankableBucket(boundaryWindow, NOW) === false,
+	);
+	check("isRankableBucket: a balance with a remaining is rankable", isRankableBucket(rankableBalance, NOW) === true);
+	check("isRankableBucket: a balance with no remaining is not", isRankableBucket(unrankableBalance, NOW) === false);
 	check(
 		"isRankableBucket: a spent bucket is not rankable, however soon it resets",
-		isRankableBucket(spentWithReset) === false && isRankableBucket(spentByPercentOnly) === false,
+		isRankableBucket(spentWithReset, NOW) === false && isRankableBucket(spentByPercentOnly, NOW) === false,
 	);
-	check("isRankableBucket: a bucket with neither signal is not", isRankableBucket(quotaBucket({})) === false);
-	check("isRankableBucket: 'no reading at all' is not rankable", isRankableBucket(undefined) === false);
+	check("isRankableBucket: a bucket with neither signal is not", isRankableBucket(quotaBucket({}), NOW) === false);
+	check("isRankableBucket: 'no reading at all' is not rankable", isRankableBucket(undefined, NOW) === false);
 	check(
 		"isRankableBucket: unlimited outranks usedPct 100, so it IS rankable",
-		isRankableBucket(unlimitedFull) === true,
+		isRankableBucket(unlimitedFull, NOW) === true,
+	);
+	check(
+		"urgency: an expired window sorts after a fresh one, even though its old resetAt is sooner",
+		urgency(staleWindow, rankableWindow) > 0 &&
+			urgency(rankableWindow, staleWindow) < 0 &&
+			[staleWindow, rankableWindow].sort(urgency)[0] === rankableWindow,
 	);
 
 	// The tier `compareQuotaUrgency` used BEFORE it delegated to `isRankableBucket`,
 	// spelled out from the rule the comparator documents: 1 for anything an ordering
-	// cannot rank (spent, a balance with no remaining, a window with no reset instant),
-	// 0 otherwise. A change to the delegation that is not a change to this rule would
-	// reorder the quota table without failing a single ordering case above, so the
-	// equivalence is asserted here rather than assumed.
+	// cannot rank (spent, a balance with no remaining, a window with no reset instant
+	// or one already in the past), 0 otherwise. A change to the delegation that is not
+	// a change to this rule would reorder the quota table without failing a single
+	// ordering case above, so the equivalence is asserted here rather than assumed.
 	const referenceTier = (bucket) => {
 		if (isBucketSpent(bucket)) return 1;
 		if (bucket.kind === "balance") return bucket.remaining === undefined ? 1 : 0;
-		return bucket.resetAt === undefined ? 1 : 0;
+		return bucket.resetAt === undefined || bucket.resetAt <= NOW ? 1 : 0;
 	};
 	const tieredSet = [
 		rankableWindow,
 		unrankableWindow,
+		staleWindow,
+		boundaryWindow,
 		rankableBalance,
 		unrankableBalance,
 		spentWithReset,
@@ -2671,8 +2736,8 @@ check("isBucketSpent: remaining 5 is NOT spent", isBucketSpent(quotaBucket({ rem
 	];
 	check(
 		"isRankableBucket: agrees with the documented tier rule on every shape",
-		tieredSet.every((bucket) => isRankableBucket(bucket) === (referenceTier(bucket) === 0)),
-		JSON.stringify(tieredSet.map((bucket) => [bucket.kind, bucket.resetAt, bucket.remaining, isRankableBucket(bucket)])),
+		tieredSet.every((bucket) => isRankableBucket(bucket, NOW) === (referenceTier(bucket) === 0)),
+		JSON.stringify(tieredSet.map((bucket) => [bucket.kind, bucket.resetAt, bucket.remaining, isRankableBucket(bucket, NOW)])),
 	);
 	const tierMismatches = [];
 	for (const a of tieredSet) {
@@ -2681,8 +2746,8 @@ check("isBucketSpent: remaining 5 is NOT spent", isBucketSpent(quotaBucket({ rem
 			// Only pairs the TIERS separate: within a tier the comparator ranks by reset,
 			// usedPct or remaining, which is what the cases above already pin.
 			if (expected === 0) continue;
-			if (Math.sign(compareQuotaUrgency(a, b)) !== expected) {
-				tierMismatches.push([a.kind, b.kind, expected, Math.sign(compareQuotaUrgency(a, b))]);
+			if (Math.sign(urgency(a, b)) !== expected) {
+				tierMismatches.push([a.kind, a.resetAt, b.kind, b.resetAt, expected, Math.sign(urgency(a, b))]);
 			}
 		}
 	}
@@ -2691,7 +2756,7 @@ check("isBucketSpent: remaining 5 is NOT spent", isBucketSpent(quotaBucket({ rem
 		tierMismatches.length === 0,
 		JSON.stringify(tierMismatches),
 	);
-	const sortedTiers = [...tieredSet].sort(compareQuotaUrgency).map(referenceTier);
+	const sortedTiers = [...tieredSet].sort(urgency).map(referenceTier);
 	check(
 		"urgency: ...and a full sort never lets a rankable bucket follow an unrankable one",
 		sortedTiers.every((tier, index) => index === 0 || sortedTiers[index - 1] <= tier),

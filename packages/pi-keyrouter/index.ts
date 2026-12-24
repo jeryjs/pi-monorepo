@@ -2714,12 +2714,12 @@ export default function keyRouterExtension(pi: ExtensionAPI): void {
 					// position — it does NOT line up with the 1-based `/keyrouter account
 					// <index>` operand, which still counts entries in config order. The ▶ marks
 					// the entry in effect.
-					const rankable = rows.filter((row) => isRankableBucket(primaryBucket(row.snapshot))).length;
+					const rankable = rows.filter((row) => isRankableBucket(primaryBucket(row.snapshot), now)).length;
 					if (rankable >= 2) {
 						// `sort` is stable, so entries the comparator cannot separate keep their
 						// pool order (see `compareQuotaUrgency`).
 						rows.sort((left, right) =>
-							compareQuotaUrgency(primaryBucket(left.snapshot), primaryBucket(right.snapshot)),
+							compareQuotaUrgency(primaryBucket(left.snapshot), primaryBucket(right.snapshot), now),
 						);
 					}
 					lines.push(...formatQuotaTable(rows, now));

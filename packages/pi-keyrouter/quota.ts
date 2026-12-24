@@ -842,16 +842,19 @@ export function isBucketSpent(bucket: QuotaBucket | undefined): boolean {
  *
  *   - a spent allowance cannot be ranked: there is nothing left to spend;
  *   - a `balance` is ranked by what is left, so it needs `remaining`;
- *   - a window is ranked by when it refills, so it needs `resetAt`.
+ *   - a window is ranked by when it refills, so it needs a `resetAt` still
+ *     in the FUTURE. A reset instant at or before `now` belongs to a window
+ *     that has already rolled over; its reading is stale and must not sort
+ *     ahead of fresh windows as if it were the most urgent.
  *
  * False for an absent bucket as well: "no reading" is the least rankable state
  * there is, and saying so here keeps every caller from spelling that case out.
  */
-export function isRankableBucket(bucket: QuotaBucket | undefined): boolean {
+export function isRankableBucket(bucket: QuotaBucket | undefined, now: number = Date.now()): boolean {
 	if (!bucket) return false;
 	if (isBucketSpent(bucket)) return false;
 	if (bucket.kind === "balance") return bucket.remaining !== undefined;
-	return bucket.resetAt !== undefined;
+	return bucket.resetAt !== undefined && bucket.resetAt > now;
 }
 
 /** The bucket used for ordering, footer and exhaustion checks. */
