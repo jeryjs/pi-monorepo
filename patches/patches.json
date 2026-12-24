@@ -115,7 +115,7 @@
     {
       "id": "ext-precompile",
       "name": "Precompile selected TypeScript extensions",
-      "description": "Bundles listed TypeScript extensions into one JS file each (bare imports stay external so pi's jiti alias/virtual-module resolution is unchanged) and repoints pi.extensions at it. pi then loads one file instead of a jiti TS graph. Measured ~40% off extension load in this environment.",
+      "description": "Bundles listed TypeScript extensions into one ESM JS file each (.mjs, bare imports stay external so pi's jiti alias/virtual-module resolution is unchanged) and repoints pi.extensions at it. pi then loads one file instead of a jiti TS graph. Measured ~40% off extension load in this environment.",
       "module": "./all-patches/ext-precompile/index.js",
       "enabled": true,
       "priority": 140,
@@ -128,7 +128,7 @@
         "performance",
         "extensions"
       ],
-      "notes": "Task/build step (no pi dist transform). Default list covers validated npm extension packages; add npm names or absolute package dirs (e.g. keel's extension packages) via PI_EXT_PRECOMPILE_PACKAGES. Rebuilds only when sources are newer than the bundle; revert (node mainrunner.js revert ext-precompile) restores each package's original pi.extensions from .pi-ext-bundle.json. pi-md-export is excluded because its default export does not survive CJS interop."
+      "notes": "Task/build step (no pi dist transform). Default list covers validated npm extension packages; add npm names or absolute package dirs (e.g. keel's extension packages) via PI_EXT_PRECOMPILE_PACKAGES. Rebuilds only when sources are newer than the bundle or an older CJS bundle is found; revert (node mainrunner.js revert ext-precompile) restores each package's original pi.extensions from .pi-ext-bundle.json. CRITICAL: output MUST stay ESM (format: 'esm', dist/pi-ext-bundle.mjs) — never switch back to CJS. CJS bundles require('@earendil-works/pi-coding-agent'), which pulls settings-defaults.js through pi jiti's CJS pipeline where the prefix alias for '@earendil-works/pi-ai' mangles '@earendil-works/pi-ai/utils/retry' into '<...>/pi-ai-extension-view.js/utils/retry' and breaks every bundled extension with MODULE_NOT_FOUND. See header comment in all-patches/ext-precompile/index.js and docs/pi-startup-optimizations.md."
     },
     {
       "id": "hook-stream",

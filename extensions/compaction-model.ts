@@ -36,7 +36,7 @@ import {
 
 /** Ordered failover chain. The first model that produces a summary wins. */
 const CANDIDATES: Array<{ provider: string; id: string }> = [
-	{ provider: "r-gemini", id: "models/gemini-3.6-flash" },
+	{ provider: "r-gemini", id: "models/gemini-4-helium" },
 	// Nemotron 3 Ultra 550B - 1M ctx / 65.5K out, free natively on NIM.
 	{ provider: "nvidia", id: "nvidia/nemotron-3-ultra-550b-a55b" },
 	// Same model through Kilo's free gateway.

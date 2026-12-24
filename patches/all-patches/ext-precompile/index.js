@@ -10,22 +10,34 @@
 //   * `packages: "external"` keeps every bare import (`@earendil-works/pi-coding-agent`, `typebox`,
 //     `yaml`, `node:*`, …) external, so it still resolves through pi's jiti alias/virtual-module
 //     machinery exactly as before — no shim is needed and the host module instance is preserved.
-//   * `import.meta.url` is shimmed to the bundle's own URL so extensions that compute paths from it
-//     keep working.
-// The package's `pi.extensions` is repointed at `./dist/pi-ext-bundle.js`; the original entry is
+//   * Output is ESM (`.mjs`, format: "esm"), NOT CJS. pi loads extensions through jiti with a
+//     prefix-based alias map that maps `@earendil-works/pi-ai` to `pi-ai-extension-view.js`.
+//     A CJS bundle's `require("@earendil-works/pi-coding-agent")` pulls `settings-defaults.js`
+//     through jiti's CJS pipeline, and its `@earendil-works/pi-ai/utils/retry` subpath gets
+//     mangled to `pi-ai-extension-view.js/utils/retry` (module not found). An ESM bundle's
+//     top-level `import` statements go through jiti's ESM path where pi-ai subpaths resolve
+//     normally — same speed win, no broken extensions.
+//     The `.mjs` extension is required because some target packages have no `"type": "module"`.
+//   * `import.meta.url` is native to ESM (no CJS shim needed). `__dirname`/`__filename` are
+//     mapped to Node's `import.meta.dirname`/`import.meta.filename`.
+// The package's `pi.extensions` is repointed at `./dist/pi-ext-bundle.mjs`; the original entry is
 // stored in `.pi-ext-bundle.json` so revert is exact. Each package is rebuilt only when its sources
-// are newer than the bundle, so normal startups are no-ops.
+// are newer than the bundle (or when an older CJS/format-1 bundle is found), so normal startups
+// are no-ops.
 //
-// Excluded by design: extensions whose entry is not a single `.ts` file, or whose default export
-// does not survive CJS interop (e.g. pi-md-export as of this version). Those are left untouched.
+// Excluded by design: extensions whose entry is not a single `.ts` file. (CJS used to also break
+// packages whose default export didn't survive CJS interop, e.g. pi-md-export; ESM output
+// preserves default exports, so that restriction no longer applies.)
 import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { basename, dirname, isAbsolute, join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { agentDirOf } from "../_shared/pi-packages.js";
 
-const BUNDLE_REL = ["dist", "pi-ext-bundle.js"];
-const BUNDLE_POINT = "./dist/pi-ext-bundle.js";
+const BUNDLE_REL = ["dist", "pi-ext-bundle.mjs"];
+const BUNDLE_POINT = "./dist/pi-ext-bundle.mjs";
+const LEGACY_BUNDLE_REL = ["dist", "pi-ext-bundle.js"];
+const BUNDLE_FORMAT = "esm";
 const SIDECAR = ".pi-ext-bundle.json";
 
 // Packages validated to bundle and load cleanly (relative to <agentDir>/npm/node_modules).
@@ -111,7 +123,8 @@ function stateOf(pkgDir) {
   const bundle = join(pkgDir, ...BUNDLE_REL);
   const hasBundle = existsSync(bundle);
   const stale = !hasBundle || newestMtime(pkgDir) > statSync(bundle).mtimeMs;
-  return { ok: bundled && hasBundle && !stale && sidecar !== null, bundled, hasBundle, stale, entry, entryRel, sidecarFile, sidecar, pjFile, json };
+  const formatOk = sidecar?.format === BUNDLE_FORMAT;
+  return { ok: bundled && hasBundle && !stale && sidecar !== null && formatOk, bundled, hasBundle, stale, formatOk, entry, entryRel, sidecarFile, sidecar, pjFile, json };
 }
 
 function build(pkgDir, st, esbuild) {
@@ -121,23 +134,23 @@ function build(pkgDir, st, esbuild) {
     entryPoints: [st.entry],
     bundle: true,
     platform: "node",
-    format: "cjs",
+    format: "esm",
     target: "node22",
     packages: "external",
     outfile: out,
     logLevel: "silent",
-    banner: { js: 'const __import_meta_url = require("node:url").pathToFileURL(__filename).href;' },
-    define: { "import.meta.url": "__import_meta_url" },
+    define: { __dirname: "import.meta.dirname", __filename: "import.meta.filename" },
   });
-  if (!st.sidecar) {
-    writeFileSync(
-      st.sidecarFile,
-      JSON.stringify({ entry: st.entryRel, originalExtensions: st.json.pi.extensions }, null, 2) + "\n",
-    );
-  }
+  const originalExtensions = st.sidecar?.originalExtensions ?? st.json.pi.extensions;
+  writeFileSync(
+    st.sidecarFile,
+    JSON.stringify({ entry: st.entryRel, originalExtensions, format: BUNDLE_FORMAT }, null, 2) + "\n",
+  );
   const json = st.json;
   json.pi = { ...(json.pi ?? {}), extensions: [BUNDLE_POINT] };
   writeFileSync(st.pjFile, `${JSON.stringify(json, null, 2)}\n`);
+  // Clean up a previous CJS bundle so it can't be loaded by mistake.
+  rmSync(join(pkgDir, ...LEGACY_BUNDLE_REL), { force: true });
   return out;
 }
 
@@ -152,6 +165,7 @@ function revert(pkgDir) {
     writeFileSync(pjFile, `${JSON.stringify(json, null, 2)}\n`);
   }
   rmSync(join(pkgDir, ...BUNDLE_REL), { force: true });
+  rmSync(join(pkgDir, ...LEGACY_BUNDLE_REL), { force: true });
   rmSync(sidecarFile, { force: true });
   return true;
 }
@@ -160,8 +174,8 @@ export default {
   id: "ext-precompile",
   name: "Precompile selected TypeScript extensions",
   description:
-    "Bundles listed TypeScript extensions into one JS file each (bare imports stay external) and repoints pi.extensions at it, so pi loads one file instead of a jiti TS graph. Measured ~40% off extension load on this machine.",
-  version: "1.0.0",
+    "Bundles listed TypeScript extensions into one ESM JS file each (bare imports stay external) and repoints pi.extensions at it, so pi loads one file instead of a jiti TS graph. Measured ~40% off extension load on this machine.",
+  version: "1.1.0",
   tags: ["pi", "startup", "performance", "extensions"],
   params: [{ key: "packages", env: "PI_EXT_PRECOMPILE_PACKAGES", default: [], type: "list" }],
   taskLabel: "precompile",
@@ -205,7 +219,7 @@ export default {
       }
       if (ctx.mode === "verify") {
         if (!st.ok) {
-          notes.push(`${name}: ${st.bundled ? "bundle stale/missing" : "not precompiled"}`);
+          notes.push(`${name}: ${st.bundled ? "bundle stale/missing/legacy format" : "not precompiled"}`);
           changed = true;
         }
         continue;

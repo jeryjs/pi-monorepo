@@ -110,6 +110,27 @@ async refreshCatalog(options = {}) {
 
 ---
 
+### 3b. Extension Precompile (ext-precompile) — ESM output only (CJS regression guard)
+
+**Patch:** `all-patches/ext-precompile/index.js` (task/build step, priority 140)
+**Output:** `<pkg>/dist/pi-ext-bundle.mjs` per listed extension; `package.json` `pi.extensions` repointed to it; original entry saved in `.pi-ext-bundle.json`.
+
+**What it does:** esbuild-bundles each listed extension's TS entry into one JS file (`bundle: true, platform: "node", target: "node22", packages: "external"`) so pi's jiti loads one plain ESM file instead of a whole TS import graph. Rebuilds only when sources are newer than the bundle.
+
+**CRITICAL — output must be ESM, never CJS:** the original version used `format: "cjs"` to `dist/pi-ext-bundle.js`. That broke every bundled extension (8 of them: pi-subagents-lite, pi-better-btw-plus, pi-updater, @k3_2o/pi-move, pi-image-view, @jeryjs/pi-keyrouter, pi-ephemeral, @arcanemachine/pi-stash) with:
+`Failed to load extension: Cannot find module '.../@earendil-works/pi-coding-agent/dist/core/extensions/pi-ai-extension-view.js/utils/retry'`.
+Why: a CJS bundle calls `require("@earendil-works/pi-coding-agent")`, which loads `settings-defaults.js` through jiti's CJS pipeline; jiti's alias map maps `@earendil-works/pi-ai` to `pi-ai-extension-view.js` as a **prefix**, so the subpath `@earendil-works/pi-ai/utils/retry` resolves to `.../pi-ai-extension-view.js/utils/retry` → MODULE_NOT_FOUND. ESM bundles use top-level `import` statements, which go through jiti's ESM path where pi-ai subpaths resolve correctly.
+
+**Rules for future edits to this patch:**
+- Keep `format: "esm"` and the `.mjs` extension (two target packages lack `"type": "module"`).
+- Keep `packages: "external"` so bare imports resolve to the host's shared module instances (no duplicate pi SDK copies).
+- Keep the sidecar `format: "esm"` field so old CJS installs are detected and rebuilt automatically.
+- Verify after any change with the pi SDK loader (30 extensions, 0 errors) and check `/keyrouter` appears.
+
+**Measured (2026-12-16, pi SDK 1.10.0 loader, fresh process, full resource reload):** bundled ESM median ~925ms vs unbundled TS sources ~1050ms (~12% faster here; larger share on heavier extension sets / cold jiti TS transforms). All 30 extensions load with 0 errors in both cases.
+
+---
+
 ### 3. Hermes Precompiled Bundle — Kill jiti/Babel at Startup
 
 **Source:** `pi-hermes-memory/src/index.ts` (56 TypeScript files, ~800 KB)  
